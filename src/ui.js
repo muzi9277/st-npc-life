@@ -1010,6 +1010,10 @@ export function mountUi(host, engine) {
           <div class="nl4-card-head">
             <h3 class="nl4-h3">🌍 世界近况（公共局势 · 最多 5 条活跃）</h3>
             <div class="nl4-row-gap">
+              <select class="nl4-input nl4-select-sm" data-lw="playerRole" title="切换主角定位（自动/常规 或 反派/恶役）" style="width:auto">
+                <option value="auto" ${(lw.playerRole || "auto") === "auto" ? "selected" : ""}>常规视角</option>
+                <option value="villain" ${lw.playerRole === "villain" ? "selected" : ""}>反派 / 恶役视角</option>
+              </select>
               <span class="nl4-muted">上帝视角</span>
               <label class="nl4-switch" title="临时切换是否显示未揭晓的死亡/变故剧透">
                 <input type="checkbox" data-lw="godView" ${lw.godView ? "checked" : ""}>
@@ -1112,7 +1116,7 @@ export function mountUi(host, engine) {
                     diag.bossAlerts.length
                       ? diag.bossAlerts
                           .slice(0, 3)
-                          .map((b) => `<div><span class="nl4-badge nl4-ix-danger">幕后警戒</span> <b>${esc(b.npc)}</b>：势力关注度 ${esc(b.pressure)} / ${esc(b.threshold)}</div>`)
+                          .map((b) => `<div><span class="nl4-badge nl4-ix-danger">对立关注</span> <b>${esc(b.npc)}</b>：势力关注度 ${esc(b.pressure)} / ${esc(b.threshold)}</div>`)
                           .join("")
                       : ""
                   }
@@ -1145,19 +1149,21 @@ export function mountUi(host, engine) {
         </div>
 
         <div class="nl4-box">
-          <b>🎬 幕后支线导演（进行中 / 近期大事件）</b>
+          <b>🎬 幕后支线导演（⭐ 核心主导 · 近期大事件）</b>
           <div class="nl4-card-list" style="margin-top:8px">
             ${(() => {
               const allArcs = Array.isArray(w.arcs) ? w.arcs : [];
               const activeArcs = allArcs.filter((a) => a && a.status === "active");
-              const recentDone = allArcs.filter((a) => a && a.status !== "active").slice(0, 3);
+              const finishedArcs = allArcs.filter((a) => a && a.status !== "active");
+              const recentDone = finishedArcs.slice(0, 3);
+              const olderDone = finishedArcs.slice(3, 15);
               if (!activeArcs.length && !recentDone.length) {
-                return '<div class="nl4-muted">暂无幕后支线。开启后会自动挑 1~2 名离场或沉寂角色，贴合世界书与人设展开多拍个人大事件并在出场时交棒主剧情。</div>';
+                return '<div class="nl4-muted">暂无幕后支线。开启后由 ⭐ 核心角色优先展开多拍个人大事件，🔹 常驻角色可结伴/帮忙联动，完结余韵会长期保留并渗入正文。</div>';
               }
               const renderArcCard = (a, isActive) => {
                 const statusBadge = isActive
                   ? `<span class="nl4-badge nl4-badge-scene">第 ${esc(a.step)}/${esc(a.totalSteps)} 拍</span>`
-                  : `<span class="nl4-badge">${a.status === "handover" ? "已交棒" : "已落幕"}</span>`;
+                  : `<span class="nl4-badge">${a.status === "handover" ? "已交棒" : a.surfacedOnStage ? "已落幕·已消化" : "余韵保留中"}</span>`;
                 return `<div class="nl4-card">
                   <div class="nl4-card-head">
                     <div class="nl4-row-gap">${statusBadge}<b>${esc(a.npc)}${a.partner ? ` × ${esc(a.partner)}` : ""}</b>${a.motif ? `<span class="nl4-badge">${esc(a.motif)}</span>` : ""}${a.title ? `<span>「${esc(a.title)}」</span>` : ""}${a.location ? ` <span class="nl4-muted">@${esc(a.location)}</span>` : ""}</div>
@@ -1167,7 +1173,30 @@ export function mountUi(host, engine) {
                   ${a.fallout ? `<div class="nl4-ix-fallout"><b>余波：</b>${esc(a.fallout)}</div>` : ""}
                 </div>`;
               };
-              return [...activeArcs.map((a) => renderArcCard(a, true)), ...recentDone.map((a) => renderArcCard(a, false))].join("");
+              const olderHtml = olderDone.length
+                ? `<details style="margin-top:6px"><summary class="nl4-muted" style="cursor:pointer">📜 更多已落幕支线档案（${olderDone.length} 条）</summary><div class="nl4-card-list" style="margin-top:6px">${olderDone.map((a) => renderArcCard(a, false)).join("")}</div></details>`
+                : "";
+              return [...activeArcs.map((a) => renderArcCard(a, true)), ...recentDone.map((a) => renderArcCard(a, false)), olderHtml].join("");
+            })()}
+          </div>
+        </div>
+
+        <div class="nl4-box">
+          <b>📣 坊间传闻与风声（自动扩散 · 自然渗入正文）</b>
+          <div class="nl4-list-mini" style="margin-top:8px">
+            ${(() => {
+              const rumors = Array.isArray(w.rumors) ? [...w.rumors].reverse().slice(0, 6) : [];
+              const surfacedSet = new Set(w.encounterMeta?.surfacedRumorIds || []);
+              if (!rumors.length) {
+                return '<div class="nl4-muted">暂无传闻。支线动态、公开事件或角色主动散布的消息会按区域与关系网扩散，并在合适时机渗入正文。</div>';
+              }
+              return rumors
+                .map((r) => {
+                  const tag = r.isSecret ? "暗风声" : surfacedSet.has(r.id) ? "已入正文" : "待渗入";
+                  const heardCount = Array.isArray(r.heardBy) ? r.heardBy.length : 0;
+                  return `<div><span class="nl4-badge">${esc(tag)}</span> ${r.location ? `<b>@${esc(r.location)}</b> ` : ""}${esc(r.content)} <span class="nl4-muted">（已传 ${esc(r.hops || 0)} 跳 / ${esc(heardCount)} 人知晓）</span></div>`;
+                })
+                .join("");
             })()}
           </div>
         </div>
@@ -1475,14 +1504,23 @@ export function mountUi(host, engine) {
             })}
             ${renderToggleRow({ title: "启用 NPC 幕后交集（0 额外请求）", desc: "允许离场或关联 NPC 在剧情外私下碰面/传信/交易，并仅写入参与者知情账本", attrs: 'data-lw="npcInteractionsEnabled"', checked: lw.npcInteractionsEnabled !== false })}
             ${renderControlRow({
-              title: "幕后支线导演（大事件活动）",
-              desc: "自动替闲置离场角色结合人设与世界书编排 2~4 拍个人大事件，出场时顺势交棒主剧情（0 额外请求）",
+              title: "幕后支线导演（三层生态驱动）",
+              desc: "⭐ 核心角色优先主导 2~4 拍个人大事件，🔹 常驻角色可结伴同行/帮忙联动，▫️ 边缘角色仅低频背景活动（0 额外请求）",
               controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="arcIntensity">
                 <option value="off" ${lw.arcIntensity === "off" ? "selected" : ""}>关闭 · 纯生活流</option>
                 <option value="normal" ${(lw.arcIntensity || "normal") === "normal" ? "selected" : ""}>标准 · 推荐（同时最多 1 条）</option>
                 <option value="lively" ${lw.arcIntensity === "lively" ? "selected" : ""}>群像大戏（同时最多 2 条）</option>
               </select>`
             })}
+            ${renderControlRow({
+              title: "主角定位（叙事视角）",
+              desc: "反派/恶役视角下，弱势角色懂畏惧顺从与私下求援，对立正道/官方会派探子搜证，己方手下存在争功甩锅心理",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="playerRole">
+                <option value="auto" ${(lw.playerRole || "auto") === "auto" ? "selected" : ""}>自动 / 常规（阵营中立）</option>
+                <option value="villain" ${lw.playerRole === "villain" ? "selected" : ""}>反派 / 恶役 / 幕后黑手</option>
+              </select>`
+            })}
+            ${renderToggleRow({ title: "后台风声与隔空动态透入正文", desc: "按世界观媒介在公共场合/闲聊间隙把坊间传闻、熟人顺口提及与隔空传信自然揉进正文（每轮至多 1 条，带冷却不刷屏）", attrs: 'data-lw="proseSurfacingEnabled"', checked: lw.proseSurfacingEnabled !== false })}
             ${renderControlRow({
               title: "世界阻力 / 真实度",
               desc: "柔和几乎 0 额外消耗；写实/硬核让 NPC 按利益算计、拒绝或设局，幕后也会遇真实挫折",

@@ -1,4 +1,4 @@
-export const VERSION = "4.3.2";
+export const VERSION = "4.4.0";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -20,7 +20,7 @@ export const MAX_RUMORS = 20;
 export const MAX_QUEUE = 12;
 export const MAX_WORLD_TRENDS = 5;
 export const MAX_INTERACTIONS = 15;
-export const MAX_ARCS = 12;
+export const MAX_ARCS = 20;
 export const MAX_RELATIONS = 30;
 
 export const WB_FIELD_DEFS = [
@@ -47,6 +47,7 @@ export const WB_PRESETS = {
 
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
 export const NPC_TIERS = ["core", "normal", "minor"];
+export const PLAYER_ROLES = ["auto", "villain"];
 export const REASONING_EFFORT_LEVELS = ["default", "off", "low", "medium", "high", "max"];
 export const ISOLATED_MODES = ["off", "core", "all"];
 
@@ -122,6 +123,8 @@ export function createDefaultSettings() {
       arcIntensity: "normal", // "off" | "normal" | "lively": off-stage multi-beat arc director
       encounterFrequency: "normal", // "off" | "low" | "normal" | "high"
       worldFriction: "gentle", // "gentle" | "realistic" | "hardcore"
+      playerRole: "auto", // "auto" | "villain"
+      proseSurfacingEnabled: true,
       isolatedMode: "off", // "off" | "core" | "all"
       isolatedNpcCalls: false,
       isolatedMaxNpcs: 3,
@@ -152,6 +155,8 @@ export function createEmptyChatState() {
     storyTime: "",
     playerLocation: "",
     lastProcessedFloor: -1,
+    lastProcessedSwipe: -1,
+    lastProcessedHash: "",
     updateCount: 0,
     lastUpdateAt: 0,
     npcs: {}, // { [name]: NpcCard }
@@ -167,7 +172,8 @@ export function createEmptyChatState() {
         nextArcFloor: -1,
         recentMotifs: [],
         npcRecentTitles: {},
-        npcActivityTrack: {}
+        npcActivityTrack: {},
+        recentCoop: { sig: "", streak: 0, lastFloor: -1 }
       },
       clocks: [],
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }
@@ -180,7 +186,11 @@ export function createEmptyChatState() {
         lastInScene: [],
         lastInSceneFloor: -1,
         secretRepeat: {},
-        lastGlobalEncounterFloor: -1
+        mindRepeat: {},
+        lastGlobalEncounterFloor: -1,
+        lastAmbientSurfaceFloor: -1,
+        surfacedRumorIds: [],
+        surfacedOutreachIds: []
       }
     }
   };

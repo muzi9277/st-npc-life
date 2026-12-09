@@ -59,6 +59,7 @@ function mergeSettings(raw) {
       : "normal";
   const validArcIntensity =
     lwRaw.arcIntensity === "off" || lwRaw.arcIntensity === "lively" ? lwRaw.arcIntensity : "normal";
+  const validPlayerRole = lwRaw.playerRole === "villain" ? "villain" : "auto";
   const rawDepth = Number(lwRaw.stageInjectDepth);
   const stageInjectDepth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(5, Math.round(rawDepth))) : 1;
   const stageInjectRole = lwRaw.stageInjectRole === "user" ? "user" : "system";
@@ -119,6 +120,8 @@ function mergeSettings(raw) {
       arcIntensity: validArcIntensity,
       encounterFrequency: validFreq,
       worldFriction: validFriction,
+      playerRole: validPlayerRole,
+      proseSurfacingEnabled: lwRaw.proseSurfacingEnabled !== false,
       isolatedMode: validIsolatedMode,
       isolatedNpcCalls: validIsolatedMode !== "off",
       isolatedMaxNpcs
@@ -334,11 +337,24 @@ export function normalizeChatState(raw) {
       }
     }
   }
+  const cleanMindRepeat = {};
+  if (em.mindRepeat && typeof em.mindRepeat === "object") {
+    for (const [k, v] of Object.entries(em.mindRepeat)) {
+      if (k && v && typeof v === "object" && v.hash) {
+        cleanMindRepeat[k] = {
+          hash: String(v.hash),
+          count: Math.max(1, Math.round(Number(v.count) || 1))
+        };
+      }
+    }
+  }
   return {
     ...base,
     storyTime: String(raw.storyTime || ""),
     playerLocation: String(raw.playerLocation || "").trim(),
     lastProcessedFloor: Number.isFinite(Number(raw.lastProcessedFloor)) ? Number(raw.lastProcessedFloor) : -1,
+    lastProcessedSwipe: Number.isSafeInteger(Number(raw.lastProcessedSwipe)) ? Number(raw.lastProcessedSwipe) : -1,
+    lastProcessedHash: String(raw.lastProcessedHash || ""),
     updateCount: Number(raw.updateCount) || 0,
     lastUpdateAt: Number(raw.lastUpdateAt) || 0,
     snapshotFloors: Array.isArray(raw.snapshotFloors)
@@ -409,9 +425,19 @@ export function normalizeChatState(raw) {
           : [],
         lastInSceneFloor: Number.isSafeInteger(Number(em.lastInSceneFloor)) ? Number(em.lastInSceneFloor) : -1,
         secretRepeat: cleanSecretRepeat,
+        mindRepeat: cleanMindRepeat,
         lastGlobalEncounterFloor: Number.isSafeInteger(Number(em.lastGlobalEncounterFloor))
           ? Number(em.lastGlobalEncounterFloor)
-          : -1
+          : -1,
+        lastAmbientSurfaceFloor: Number.isSafeInteger(Number(em.lastAmbientSurfaceFloor))
+          ? Number(em.lastAmbientSurfaceFloor)
+          : -1,
+        surfacedRumorIds: Array.isArray(em.surfacedRumorIds)
+          ? Array.from(new Set(em.surfacedRumorIds.map((x) => String(x || "").trim()).filter(Boolean))).slice(-40)
+          : [],
+        surfacedOutreachIds: Array.isArray(em.surfacedOutreachIds)
+          ? Array.from(new Set(em.surfacedOutreachIds.map((x) => String(x || "").trim()).filter(Boolean))).slice(-30)
+          : []
       },
       arcs: Array.isArray(w.arcs)
         ? w.arcs
@@ -431,6 +457,9 @@ export function normalizeChatState(raw) {
               fallout: String(a.fallout || "").trim(),
               location: String(a.location || "").trim(),
               surfacedOnStage: Boolean(a.surfacedOnStage),
+              surfaceCount: Math.max(0, Math.round(Number(a.surfaceCount) || 0)),
+              completedFloor: Number.isSafeInteger(Number(a.completedFloor)) ? Number(a.completedFloor) : -1,
+              outreachSent: Boolean(a.outreachSent),
               startedFloor: Number.isSafeInteger(Number(a.startedFloor)) ? Number(a.startedFloor) : -1,
               lastStepFloor: Number.isSafeInteger(Number(a.lastStepFloor)) ? Number(a.lastStepFloor) : -1,
               lastStoryTime: String(a.lastStoryTime || "").trim()
@@ -466,7 +495,12 @@ export function normalizeChatState(raw) {
             ? am.recentMotifs.map((x) => String(x || "").trim()).filter(Boolean).slice(-6)
             : [],
           npcRecentTitles: cleanTitles,
-          npcActivityTrack: cleanTrack
+          npcActivityTrack: cleanTrack,
+          recentCoop: {
+            sig: String(am.recentCoop?.sig || "").trim(),
+            streak: Math.max(0, Math.round(Number(am.recentCoop?.streak) || 0)),
+            lastFloor: Number.isSafeInteger(Number(am.recentCoop?.lastFloor)) ? Number(am.recentCoop.lastFloor) : -1
+          }
         };
       })()
     }
@@ -530,6 +564,8 @@ export function saveFloorSnapshot(host, state, floorId) {
   const payload = {
     floor: floorId,
     storyTime: clean.storyTime,
+    lastProcessedSwipe: clean.lastProcessedSwipe,
+    lastProcessedHash: clean.lastProcessedHash,
     npcs: deepClone(clean.npcs),
     world: deepClone(clean.world)
   };
@@ -568,6 +604,10 @@ export function rollbackToLatestValidFloor(host, currentState, maxValidFloor = n
       state.world = normalizeChatState({ world: snap.world }).world;
       state.storyTime = String(snap.storyTime || "");
       state.lastProcessedFloor = f;
+      state.lastProcessedSwipe = Number.isSafeInteger(Number(snap.lastProcessedSwipe))
+        ? Number(snap.lastProcessedSwipe)
+        : -1;
+      state.lastProcessedHash = String(snap.lastProcessedHash || "");
       state.snapshotFloors = validFloors.slice().sort((a, b) => a - b);
       return { rolledBack: true, floor: f, state: saveChatState(host, state) };
     }
