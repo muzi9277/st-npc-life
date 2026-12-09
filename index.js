@@ -1,6 +1,7 @@
 import { VERSION } from "./src/constants.js";
 import { createHostAdapter } from "./src/host.js";
 import { createNpcLifeEngine } from "./src/engine.js";
+import { cleanReplyText, extractNarrativeForPresence, fastHash } from "./src/text.js";
 import { mountUi } from "./src/ui.js";
 
 function waitForSillyTavern(timeoutMs = 60000, intervalMs = 250) {
@@ -98,16 +99,57 @@ async function boot() {
 
   let lastAutoTriggeredKey = "";
   let autoTimer = null;
+  let recentGeneration = { active: false, chatId: "", startedAt: 0, endedAt: 0, type: "" };
+
+  const isWithinRealGenerationWindow = (chatId) => {
+    if (!chatId || recentGeneration.chatId !== chatId) return false;
+    if (recentGeneration.active) return true;
+    const now = Date.now();
+    if (recentGeneration.endedAt > 0 && now - recentGeneration.endedAt <= 12000) return true;
+    if (recentGeneration.startedAt > 0 && now - recentGeneration.startedAt <= 180000) return true;
+    return false;
+  };
+
+  const buildProcessedKeyFromState = (chatId, cs) => {
+    if (!chatId || !cs || Number(cs.lastProcessedFloor) < 0) return "";
+    const sw = Number.isSafeInteger(Number(cs.lastProcessedSwipe)) ? Number(cs.lastProcessedSwipe) : -1;
+    return `${chatId}|${cs.lastProcessedFloor}|${sw}|${cs.lastProcessedHash || ""}`;
+  };
 
   const scheduleAutoUpdate = (source) => {
     const s = engine.getSettings();
     if (!s.enabled || !s.autoUpdate) return;
+    const curChatId = host.chat.currentChatId();
+    // Block DOM re-renders caused by preset switch, regex refresh, background tab restore, or message edits
+    if (source === "CHARACTER_MESSAGE_RENDERED" && !isWithinRealGenerationWindow(curChatId)) {
+      return;
+    }
+    if (source === "MESSAGE_RECEIVED") {
+      recentGeneration.active = false;
+      recentGeneration.endedAt = Date.now();
+    }
     if (autoTimer) clearTimeout(autoTimer);
     autoTimer = setTimeout(async () => {
       autoTimer = null;
       const latest = host.chat.getRecentAssistantMessages(1)[0];
       if (!latest) return;
-      const key = `${host.chat.currentChatId()}|${latest.message_id}|${latest.swipe_id ?? 0}|${latest.message.length}`;
+      const activeChatId = host.chat.currentChatId();
+      const swipeId = Number.isSafeInteger(Number(latest.swipe_id)) ? Number(latest.swipe_id) : 0;
+      const latestClean = cleanReplyText(latest.message, 0);
+      const contentHash = fastHash(extractNarrativeForPresence(latestClean) || latestClean);
+
+      const cs = engine.getChatState();
+      if (Number(cs?.lastProcessedFloor) >= 0) {
+        if (latest.message_id < Number(cs.lastProcessedFloor)) return;
+        if (
+          latest.message_id === Number(cs.lastProcessedFloor) &&
+          (swipeId === Number(cs.lastProcessedSwipe) || (Boolean(cs.lastProcessedHash) && contentHash === cs.lastProcessedHash))
+        ) {
+          return;
+        }
+      }
+
+      const key = `${activeChatId}|${latest.message_id}|${swipeId}|${contentHash}`;
       if (key === lastAutoTriggeredKey) return;
       lastAutoTriggeredKey = key;
 
@@ -135,11 +177,31 @@ async function boot() {
     host.events.on(ev.CHARACTER_MESSAGE_RENDERED, () => scheduleAutoUpdate("CHARACTER_MESSAGE_RENDERED"));
   }
 
-  // 2. Before main generation -> filter quiet/dryRun/impersonate, single-flight dual-channel prompt injection
+  // 2. Before main generation -> filter quiet/dryRun/impersonate, track real generation window, single-flight prompt injection
   host.events.on(ev.GENERATION_STARTED, async (type, _params, dryRun) => {
     if (dryRun || type === "quiet" || type === "impersonate") return;
+    recentGeneration = {
+      active: true,
+      chatId: host.chat.currentChatId(),
+      startedAt: Date.now(),
+      endedAt: 0,
+      type: String(type || "")
+    };
     await engine.handleBeforeGeneration({ type: String(type || ""), dryRun: Boolean(dryRun) });
   });
+
+  if (ev.GENERATION_ENDED) {
+    host.events.on(ev.GENERATION_ENDED, () => {
+      recentGeneration.active = false;
+      recentGeneration.endedAt = Date.now();
+    });
+  }
+  if (ev.GENERATION_STOPPED) {
+    host.events.on(ev.GENERATION_STOPPED, () => {
+      recentGeneration.active = false;
+      recentGeneration.endedAt = Date.now();
+    });
+  }
 
   // 3. Swipe / delete -> unified rollback for BOTH NPC cards & living-world/clocks!
   host.events.on(ev.MESSAGE_DELETED, async () => {
@@ -153,20 +215,23 @@ async function boot() {
     await engine.handleRollback(Math.max(-1, lastId - 1));
   });
 
-  // 4. Switch chat & app ready -> reload independent v4 chat state & ensure orb/menu mounted
+  // 4. Switch chat & app ready -> reload independent v4 chat state & refresh injections ONLY (never trigger isolated API calls)
   if (ev.APP_READY) {
     host.events.on(ev.APP_READY, () => {
+      recentGeneration = { active: false, chatId: "", startedAt: 0, endedAt: 0, type: "" };
       ui.ensureMounted?.();
-      engine.reloadForCurrentChat();
-      engine.handleBeforeGeneration().catch(() => {});
+      const cs = engine.reloadForCurrentChat();
+      lastAutoTriggeredKey = buildProcessedKeyFromState(host.chat.currentChatId(), cs);
+      engine.refreshPromptInjections().catch(() => {});
     });
   }
 
   host.events.on(ev.CHAT_CHANGED, () => {
-    lastAutoTriggeredKey = "";
+    recentGeneration = { active: false, chatId: "", startedAt: 0, endedAt: 0, type: "" };
     ui.ensureMounted?.();
-    engine.reloadForCurrentChat();
-    engine.handleBeforeGeneration().catch(() => {});
+    const cs = engine.reloadForCurrentChat();
+    lastAutoTriggeredKey = buildProcessedKeyFromState(host.chat.currentChatId(), cs);
+    engine.refreshPromptInjections().catch(() => {});
   });
 
   globalThis.__npcLifeV4 = {
