@@ -1,5 +1,6 @@
 import {
   CLOCK_OUTCOMES,
+  NPC_ACTIVITY_MODES,
   NPC_STANCES,
   NPC_TIERS,
   PLUGIN_NAME,
@@ -14,7 +15,7 @@ import {
   isSubApiConfigured,
   testSubApiConnection
 } from "./api.js";
-import { createClock, isDeceased, reviveOrUndoClock } from "./clocks.js";
+import { addClockWithRules, isDeceased, reviveOrUndoClock } from "./clocks.js";
 import { getEffectiveSystemPrompt } from "./engine.js";
 import {
   diagnoseEncounterStatus,
@@ -812,6 +813,12 @@ export function mountUi(host, engine) {
                   ${TIER_DEFS.map((t) => `<option value="${esc(t.key)}" ${resolveNpcTier(card) === t.key ? "selected" : ""}>${esc(t.label)}</option>`).join("")}
                 </select>
               </label>
+              <label>活动模式
+                <select class="nl4-input" data-edit="活动模式">
+                  <option value="">自动识别</option>
+                  ${NPC_ACTIVITY_MODES.map((m) => `<option value="${esc(m)}" ${card["活动模式"] === m ? "selected" : ""}>${esc(m)}</option>`).join("")}
+                </select>
+              </label>
               <label>位置<input class="nl4-input" data-edit="位置" value="${esc(card["位置"])}"></label>
               <label>当前状态<input class="nl4-input" data-edit="当前状态" value="${esc(card["当前状态"])}"></label>
               <label class="nl4-span-2">当前在做<input class="nl4-input" data-edit="当前在做" value="${esc(card["当前在做"])}"></label>
@@ -897,6 +904,7 @@ export function mountUi(host, engine) {
 
             <dl class="nl4-dl">
               <dt>身份锚点</dt><dd>${esc(card["身份锚点"] || "—")}</dd>
+              <dt>活动模式</dt><dd>${esc(card["活动模式"] || "自动识别")}</dd>
               <dt>生活状态</dt><dd>${esc(card["生活状态"] || "—")}</dd>
               <dt>心事</dt><dd>${esc(card["心事"] || "—")}</dd>
               <dt>藏起来的打算</dt><dd>${(() => {
@@ -975,8 +983,10 @@ export function mountUi(host, engine) {
     const clocksHtml = clocks.length
       ? clocks
           .map((c) => {
+            const isWorld = c.scope === "world" || c.outcome === "world_event";
             const meta = CLOCK_OUTCOMES[c.outcome] || CLOCK_OUTCOMES.dead;
-            const hiddenSpoiler = c.status === "triggered" && !c.revealed && !lw.godView;
+            const hiddenSpoiler = !isWorld && c.status === "triggered" && !c.revealed && !lw.godView;
+            const remDays = Math.max(0, (Number(c.deadlineDays) || 14) - (Number(c.elapsedDays) || 0));
             const statusText = hiddenSpoiler
               ? "状态未知（沉浸防剧透中，开启上帝视角或回现场揭晓）"
               : c.status === "triggered"
@@ -985,12 +995,17 @@ export function mountUi(host, engine) {
                   ? "已暂停"
                   : c.status === "resolved"
                     ? "已解除"
-                    : `倒计时 ${c.elapsedDays} / ${c.deadlineDays} 天（后果：${meta.icon}${meta.label}）`;
+                    : `已过 ${c.elapsedDays} / ${c.deadlineDays} 天（剩余 ${remDays} 天 · 后果：${meta.icon}${meta.label}）`;
+            const scopeBadge = isWorld
+              ? c.origin === "dynamic"
+                ? `<span class="nl4-badge nl4-ix-trade">🌍 动态大事${c.faction ? `·${esc(c.faction)}` : ""}</span>`
+                : '<span class="nl4-badge nl4-badge-scene">🌍 主线倒计时</span>'
+              : '<span class="nl4-badge">⏳ 单人危机</span>';
 
             return `
               <div class="nl4-card">
                 <div class="nl4-card-head">
-                  <div><b>${esc(c.npc)}</b> · ${esc(c.title)} ${c.location ? `<span class="nl4-muted">@${esc(c.location)}</span>` : ""}</div>
+                  <div class="nl4-row-gap">${scopeBadge}${c.npc ? `<b>${esc(c.npc)}</b> · ` : ""}${esc(c.title)}${c.location ? ` <span class="nl4-muted">@${esc(c.location)}</span>` : ""}</div>
                   <div class="nl4-row-gap">
                     ${c.status === "triggered" ? `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="revive-clock" data-id="${esc(c.id)}">复活 / 撤销</button>` : ""}
                     ${c.status === "active" || c.status === "paused" ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="toggle-clock" data-id="${esc(c.id)}">${c.status === "paused" ? "恢复" : "暂停"}</button>` : ""}
@@ -1002,7 +1017,13 @@ export function mountUi(host, engine) {
               </div>`;
           })
           .join("")
-      : `<div class="nl4-muted">暂无命运钟。可手动添加、扫描世界书，或开启「正文危机自动挂钟」。</div>`;
+      : `<div class="nl4-muted">暂无命运钟。可手动添加（支持主线/动态世界钟与单人危机）、扫描世界书，或开启自动挂钟。</div>`;
+
+    const activeDynCount = clocks.filter(
+      (c) => c && (c.scope === "world" || c.outcome === "world_event") && c.origin === "dynamic" && c.status !== "resolved" && c.status !== "triggered"
+    ).length;
+    const maxDynCap = Number.isFinite(Number(lw.maxDynamicWorldClocks)) ? Number(lw.maxDynamicWorldClocks) : 1;
+    const arbSummary = w.arbiterMeta?.lastSummary || "";
 
     return `
       <div class="nl4-section">
@@ -1040,18 +1061,29 @@ export function mountUi(host, engine) {
 
         <div class="nl4-box">
           <div class="nl4-card-head">
-            <h3 class="nl4-h3">⏳ 命运钟（死亡 / 危急 / 失踪 / 离开 / 背叛）</h3>
-            <button type="button" class="nl4-btn nl4-btn-sm" data-act="scan-clocks" ${busyText ? "disabled" : ""}>扫描世界书危机</button>
+            <h3 class="nl4-h3">⏳ 命运钟 & 🎭 幕后群像推演</h3>
+            <div class="nl4-row-gap">
+              <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="run-arbiter" ${busyText ? "disabled" : ""} title="物理隔离主角正文，推演一幕离场人物生活与互动">🎭 推演一幕群像</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="scan-clocks" ${busyText ? "disabled" : ""}>扫描世界书危机</button>
+            </div>
           </div>
+          <div class="nl4-muted" style="margin-top:4px;font-size:12px">动态大事钟活跃槽位：${esc(activeDynCount)} / ${esc(maxDynCap)}（主线倒计时不限数量）${arbSummary ? ` ｜ 最近群像推演：${esc(arbSummary)}` : ""}</div>
           <div class="nl4-card-list" style="margin-top:8px">${clocksHtml}</div>
           <details style="margin-top:8px">
             <summary class="nl4-muted" style="cursor:pointer">＋ 手动添加命运钟</summary>
             <div class="nl4-form-grid" style="margin:8px 0">
-              <label>角色名 *<input class="nl4-input" id="nl4-clk-npc" placeholder="如：林霜"></label>
-              <label>地点<input class="nl4-input" id="nl4-clk-loc" placeholder="如：地下室"></label>
-              <label>危机原因 *<input class="nl4-input" id="nl4-clk-title" placeholder="如：被囚禁断粮"></label>
+              <label>命运钟类型
+                <select class="nl4-input" id="nl4-clk-scope">
+                  <option value="npc">⏳ 单人危机（需填角色）</option>
+                  <option value="world_main">🌍 主线倒计时（不限数·不受安抚重置）</option>
+                  <option value="world_dynamic">🌍 动态大事钟（占动态槽）</option>
+                </select>
+              </label>
+              <label>角色 / 发起方（世界钟可留空）<input class="nl4-input" id="nl4-clk-npc" placeholder="如：林霜"></label>
+              <label>地点<input class="nl4-input" id="nl4-clk-loc" placeholder="如：城北药铺 / 地下室"></label>
               <label>期限天数<input class="nl4-input" id="nl4-clk-days" type="number" min="1" value="14"></label>
-              <label>到期后果
+              <label class="nl4-span-2">危机 / 大事标题 *<input class="nl4-input" id="nl4-clk-title" placeholder="如：三日后学院比武 / 被囚断粮"></label>
+              <label>到期后果（单人危机）
                 <select class="nl4-input" id="nl4-clk-outcome">
                   ${Object.entries(CLOCK_OUTCOMES).map(([k, v]) => `<option value="${k}">${v.icon} ${v.label}</option>`).join("")}
                 </select>
@@ -1359,8 +1391,8 @@ export function mountUi(host, engine) {
                 <option value="max" ${api.reasoningEffort === "max" ? "selected" : ""}>极高（Max · 满血）</option>
               </select>`
             })}
-            ${renderControlRow({ title: "请求超时秒数", desc: "超过设定秒数自动中止，避免后台卡死（15~240 秒）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="15" max="240" data-api="timeoutSec" value="${esc(api.timeoutSec)}">` })}
-            ${renderToggleRow({ title: "浏览器直连副 API（推荐）", desc: "开启后直接请求上述端点；若遇跨域 CORS 拦截再关闭改走酒馆转发", attrs: 'data-api="direct"', checked: api.direct !== false })}
+            ${renderControlRow({ title: "请求超时秒数", desc: "超过设定秒数自动中止，避免后台卡死（15~300 秒，默认 180 秒）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="15" max="300" data-api="timeoutSec" value="${esc(api.timeoutSec)}">` })}
+            ${renderToggleRow({ title: "浏览器直连副 API（推荐）", desc: "开启后直接请求上述端点（绝不经过酒馆主接口）；若遇跨域 CORS 拦截再关闭改走酒馆转发，且需新版酒馆助手支持 custom_api（旧版可能静默走主接口）", attrs: 'data-api="direct"', checked: api.direct !== false })}
           </div>
           <details style="margin-top:8px">
             <summary class="nl4-muted" style="cursor:pointer">🛠️ 进阶兼容（关深度思考 / 附加请求体参数 / 温度开关）</summary>
@@ -1531,19 +1563,34 @@ export function mountUi(host, engine) {
               </select>`
             })}
             ${renderToggleRow({ title: "启用轻量「世界近况」（0 额外请求）", desc: "记录封城/天灾/祭典等公共大事并同轮喂给幕后 NPC，保持大环境连贯", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
-            ${renderToggleRow({ title: "启用命运钟与真实死亡后果", desc: "按剧情天数推进危机倒计时；死亡自动生成现场遗留痕迹并严防诈尸", attrs: 'data-lw="fateClocks"', checked: lw.fateClocks })}
-            ${renderToggleRow({ title: "正文危机自动挂命运钟（0 额外请求）", desc: "正文出现中毒/囚禁断粮/重伤垂危等限时危机时，由主更新顺带挂钟", attrs: 'data-lw="autoCreateClocksFromProse"', checked: lw.autoCreateClocksFromProse !== false })}
             ${renderControlRow({
-              title: "按角色隔离侧写（进阶防全知）",
-              desc: "每轮按单个角色隔离上下文独立请求副 API（开启会增加本轮请求次数，请留意下方每轮副 API 请求上限）",
-              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="isolatedMode">
-                <option value="off" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "off" ? "selected" : ""}>关闭隔离侧写（默认 · 省请求）</option>
-                <option value="core" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "core" ? "selected" : ""}>仅 ⭐ 核心角色隔离侧写（推荐）</option>
-                <option value="all" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "all" ? "selected" : ""}>全部角色隔离侧写（上限 10 人）</option>
+              title: "🎭 离场群像自动推演（0 正文防全知）",
+              desc: "满足离场人数门槛（≥2 核心 或 ≥1 核心+2 常驻）且剧情推进时，主更新专注在场，离场角色交由独立无正文群像推演，绝不重复覆盖",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="arbiterMode">
+                <option value="off" ${(lw.arbiterMode || "off") === "off" ? "selected" : ""}>关闭（默认 · 0 额外请求，可手动点推演）</option>
+                <option value="auto" ${lw.arbiterMode === "auto" ? "selected" : ""}>智能自动（隔 3 轮 · 满足离场门槛）</option>
+                <option value="slow" ${lw.arbiterMode === "slow" ? "selected" : ""}>慢节奏自动（隔 5 轮 · 满足离场门槛）</option>
               </select>`
             })}
-            ${renderControlRow({ title: "隔离侧写单轮人数上限", desc: "限制开启隔离侧写时每轮最多更新多少个角色（1~10 人；人数多时请同步调大下方每轮请求硬上限）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="10" data-lw="isolatedMaxNpcs" value="${esc(lw.isolatedMaxNpcs)}">` })}
+            ${renderToggleRow({ title: "启用命运钟与真实死亡后果", desc: "支持公历与「第 X 天」推进；世界钟不受照顾词重置，死亡自动生成现场遗留痕迹", attrs: 'data-lw="fateClocks"', checked: lw.fateClocks })}
+            ${renderToggleRow({ title: "正文危机自动挂命运钟（0 额外请求）", desc: "正文出现限时危机或全局倒计时时由主更新顺带收录（走动态大事槽位上限）", attrs: 'data-lw="autoCreateClocksFromProse"', checked: lw.autoCreateClocksFromProse !== false })}
+            ${renderControlRow({ title: "动态大事钟同时活跃上限", desc: "世界书/手动主线倒计时不限数；此项限制角色自主产出的动态大事钟上限（默认 1 个结束才出下一个，0=关闭自动产出）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw="maxDynamicWorldClocks" value="${esc(lw.maxDynamicWorldClocks ?? 1)}">` })}
             ${renderToggleRow({ title: "自动增量扫描世界书危机", desc: "按条目哈希增量提取世界书里的潜伏命运钟（默认关，可去活世界页手动扫）", attrs: 'data-lw="autoScanWorldbook"', checked: lw.autoScanWorldbook })}
+            <details style="margin-top:6px">
+              <summary class="nl4-muted" style="cursor:pointer">🧪 旧版实验项：按角色隔离侧写（已由上方群像推演替代，默认关）</summary>
+              <div class="nl4-setting-list" style="margin-top:6px">
+                ${renderControlRow({
+                  title: "按角色隔离侧写（旧版防全知）",
+                  desc: "每轮按单个角色隔离上下文独立请求副 API（开启会增加本轮请求次数，且建议优先使用上方「离场群像自动推演」）",
+                  controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="isolatedMode">
+                    <option value="off" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "off" ? "selected" : ""}>关闭隔离侧写（默认 · 省请求）</option>
+                    <option value="core" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "core" ? "selected" : ""}>仅 ⭐ 核心角色隔离侧写</option>
+                    <option value="all" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "all" ? "selected" : ""}>全部角色隔离侧写（上限 10 人）</option>
+                  </select>`
+                })}
+                ${renderControlRow({ title: "隔离侧写单轮人数上限", desc: "限制开启隔离侧写时每轮最多更新多少个角色（1~10 人；人数多时请同步调大下方每轮请求硬上限）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="10" data-lw="isolatedMaxNpcs" value="${esc(lw.isolatedMaxNpcs)}">` })}
+              </div>
+            </details>
           </div>
         </div>
 
@@ -1884,20 +1931,46 @@ export function mountUi(host, engine) {
     }
 
     if (act === "add-clock") {
-      const npc = panel.querySelector("#nl4-clk-npc")?.value?.trim();
+      const scopeChoice = panel.querySelector("#nl4-clk-scope")?.value || "npc";
+      const isWorld = scopeChoice === "world_main" || scopeChoice === "world_dynamic";
+      const origin = scopeChoice === "world_dynamic" ? "dynamic" : "main";
+      const faction = panel.querySelector("#nl4-clk-faction")?.value || "";
+      const npc = panel.querySelector("#nl4-clk-npc")?.value?.trim() || "";
       const title = panel.querySelector("#nl4-clk-title")?.value?.trim();
-      if (!npc || !title) return notify("warn", "请填写角色名和危机原因");
-      engine.getChatState().world.clocks.push(
-        createClock({
+      if (!title) return notify("warn", "请填写危机或事件标题");
+      if (!isWorld && !npc) return notify("warn", "单人危机命运钟请填写角色名");
+      const res = addClockWithRules(
+        engine.getChatState(),
+        {
+          scope: isWorld ? "world" : "npc",
+          origin,
+          faction,
           npc,
           location: panel.querySelector("#nl4-clk-loc")?.value?.trim() || "",
           title,
           deadlineDays: Number(panel.querySelector("#nl4-clk-days")?.value) || 14,
-          outcome: panel.querySelector("#nl4-clk-outcome")?.value || "dead"
-        })
+          outcome: isWorld ? "world_event" : panel.querySelector("#nl4-clk-outcome")?.value || "dead"
+        },
+        engine.getSettings(),
+        { defaultOrigin: origin, forceAdd: true }
       );
+      if (!res.added) return notify("warn", "未能添加命运钟（可能与现有钟重名）");
       await engine.persistState(null, false);
-      notify("success", `已为「${npc}」添加命运钟`);
+      notify("success", isWorld ? `已添加世界命运钟「${title}」` : `已为「${npc}」添加命运钟`);
+      return;
+    }
+
+    if (act === "run-arbiter") {
+      busyText = "群像推演中…";
+      render();
+      try {
+        const res = await engine.runArbiterNow();
+        if (res.ok) notify("success", `幕后群像推演完成：${res.summary}`);
+        else notify("warn", res.error || res.reason || "幕后群像推演未触发");
+      } finally {
+        busyText = "";
+        render();
+      }
       return;
     }
 
@@ -2329,6 +2402,9 @@ export function mountUi(host, engine) {
         else if (k === "isolatedMode") {
           s.livingWorld.isolatedMode = el.value;
           s.livingWorld.isolatedNpcCalls = el.value !== "off";
+        } else if (k === "maxDynamicWorldClocks") {
+          const val = Number(el.value);
+          s.livingWorld.maxDynamicWorldClocks = Number.isFinite(val) ? Math.max(0, Math.min(5, Math.round(val))) : 1;
         } else if (el.tagName === "SELECT") s.livingWorld[k] = el.value;
         else s.livingWorld[k] = Math.max(1, Math.min(10, Math.round(Number(el.value) || 3)));
         return s;

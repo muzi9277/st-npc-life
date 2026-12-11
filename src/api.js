@@ -248,7 +248,7 @@ async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
   return { text: str, truncated: finishReason === "length", reasoningOnly: false };
 }
 
-async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs = 90000) {
+async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs = 180000) {
   const th = host.getTH?.();
   if (!th || typeof th.generateRaw !== "function") {
     throw new Error("未检测到酒馆转发接口（TavernHelper.generateRaw），请在「接口」开启直连模式");
@@ -264,6 +264,9 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
     key: String(api.key || "").trim(),
     model: String(api.model).trim()
   };
+  if (!customApi.apiurl || !customApi.model) {
+    throw new Error("酒馆转发模式缺少副 API 地址或模型名称，已中止请求以防误走主接口");
+  }
   if (api.sendTemperature !== false) {
     customApi.temperature = Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5;
   }
@@ -340,7 +343,7 @@ export async function callSubApi(host, settings, messages, opts = {}) {
 
   const api = settings.api;
   const route = api.direct !== false ? "直连" : "酒馆转发";
-  const timeoutMs = Math.max(15, Math.min(240, Number(api.timeoutSec) || 90)) * 1000;
+  const timeoutMs = Math.max(15, Math.min(300, Number(api.timeoutSec) || 180)) * 1000;
   let maxTokens = opts.maxTokens != null ? opts.maxTokens : Number(api.maxTokens) || 4096;
 
   const execOnce = async (mt, reasoningVariant = "primary") => {
@@ -425,6 +428,9 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     let reason = err?.name === "AbortError" ? `请求超时（>${Math.round(timeoutMs / 1000)}s）` : String(err?.message || err);
     if (reason.trim() === "<none>" && durationMs >= 100000) {
       reason += "（疑似上游/反代约 120s 网关超时断流，建议压低输入 Token 或调低思考程度）";
+    }
+    if (api.direct === false && /abort|cancel|interrupt|stop|中止|中断/i.test(reason)) {
+      reason += "（酒馆转发模式在开始新一轮正文时可能被酒馆中断；建议在「接口」开启「浏览器直连」实现与主正文真正并行续跑）";
     }
     if (api.direct !== false && /failed to fetch|networkerror|load failed|cors/i.test(reason)) {
       reason += "（疑似浏览器跨域 CORS 拦截，请在「接口」关闭「浏览器直连」改走酒馆转发）";

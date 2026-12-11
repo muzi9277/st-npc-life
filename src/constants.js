@@ -1,4 +1,4 @@
-export const VERSION = "4.4.0";
+export const VERSION = "4.5.0";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -48,6 +48,9 @@ export const WB_PRESETS = {
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
 export const NPC_TIERS = ["core", "normal", "minor"];
 export const PLAYER_ROLES = ["auto", "villain"];
+export const NPC_ACTIVITY_MODES = ["坐镇幕后", "一线奔走", "受制/边缘"];
+export const ARBITER_MODES = ["off", "auto", "slow"];
+export const CLOCK_FACTIONS = ["正义", "中立", "反派"];
 export const REASONING_EFFORT_LEVELS = ["default", "off", "low", "medium", "high", "max"];
 export const ISOLATED_MODES = ["off", "core", "all"];
 
@@ -56,7 +59,8 @@ export const CLOCK_OUTCOMES = {
   critical: { label: "危急", icon: "⚠️", fatal: false },
   missing: { label: "失踪", icon: "🌫️", fatal: false },
   leave: { label: "离开 / 远行", icon: "🧳", fatal: false },
-  betray: { label: "反目 / 背叛", icon: "🗡️", fatal: false }
+  betray: { label: "反目 / 背叛", icon: "🗡️", fatal: false },
+  world_event: { label: "全局大事件", icon: "🌍", fatal: false }
 };
 
 export const GENERIC_TITLES = new Set([
@@ -91,7 +95,7 @@ export function createDefaultSettings() {
       reasoningEffort: "default",
       extraBody: "",
       maxTokens: 4096,
-      timeoutSec: 90
+      timeoutSec: 180
     },
 
     // Prompt & custom segments
@@ -130,9 +134,10 @@ export function createDefaultSettings() {
       isolatedMaxNpcs: 3,
       fateClocks: true,
       autoCreateClocksFromProse: true,
+      maxDynamicWorldClocks: 1, // 0..5 active dynamic world clocks; main clocks remain unlimited
+      arbiterMode: "off", // "off" | "auto" | "slow"
       godView: false,
-      autoScanWorldbook: false,
-      llmRumorRewrite: false
+      autoScanWorldbook: false
     },
 
     // Cost control & token slimming
@@ -154,6 +159,7 @@ export function createEmptyChatState() {
     version: 4,
     storyTime: "",
     playerLocation: "",
+    playerAliases: [],
     lastProcessedFloor: -1,
     lastProcessedSwipe: -1,
     lastProcessedHash: "",
@@ -179,6 +185,12 @@ export function createEmptyChatState() {
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }
       clockScanHashes: [],
       lastStoryDate: "",
+      lastStoryDayNum: 0,
+      arbiterMeta: {
+        lastRunFloor: -1,
+        lastSummary: "",
+        runCount: 0
+      },
       encounterMeta: {
         pinnedNpc: "",
         blockedNpcs: [],
@@ -200,6 +212,7 @@ export function createBlankNpcCard(overrides = {}) {
   return {
     身份锚点: "",
     对主角立场: "",
+    活动模式: "",
     aliases: [],
     tracked: true,
     tier: "normal",

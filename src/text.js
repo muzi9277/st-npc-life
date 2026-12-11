@@ -77,20 +77,32 @@ export function detectInSceneNpcs(text, npcsMap = {}) {
   return inScene;
 }
 
+const COT_TAG_GROUP =
+  "think_nya|think|thinking|thought|thoughts|thought_process|cot|chain_of_thought|reasoning|analysis|reflection|scratchpad|inner_thought|inner_monologue|planning|plan|director_think|director_note|思考|思考过程|思维链|推理|推理过程|构思|剧情规划|导演思考|npc_life_parallel|npc_life_stage";
+const COT_CLOSED_RE = new RegExp(`<\\s*(${COT_TAG_GROUP})(?=[\\s>/])[^>]*>[\\s\\S]*?<\\s*\\/\\s*\\1\\s*>`, "gi");
+const COT_ORPHAN_CLOSE_RE = new RegExp(`^([\\s\\S]*?)<\\s*\\/\\s*(?:${COT_TAG_GROUP})\\s*>`, "i");
+const COT_COMMENT_RE = /<!--\s*(?:cot|think|thinking|thought|reasoning|思考|思考过程|思维链|推理)[\s\S]*?-->/gi;
+
 /**
- * Strip ONLY reasoning/CoT tags and our own parallel block;
- * PRESERVE full story prose AND <status> / <状态栏> / <details> by default!
+ * Strip reasoning/CoT tags (including common SillyTavern preset thinking blocks & prefill-orphan closings)
+ * and our own parallel/stage blocks;
+ * PRESERVE full story prose AND <status> / <状态栏> / <time_loc> / <details> by default!
  * Only truncates if cap > 0 (opt-in by user).
  */
 export function cleanReplyText(text, replyCharCap = 0) {
   let out = String(text || "");
-  out = out
-    .replace(
-      /<\s*(think_nya|think|thinking|thought|reasoning|npc_life_parallel|npc_life_stage)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
-      ""
-    )
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  for (let i = 0; i < 2; i++) {
+    out = out.replace(COT_CLOSED_RE, "");
+  }
+  out = out.replace(COT_COMMENT_RE, "");
+  const orphanMatch = out.match(COT_ORPHAN_CLOSE_RE);
+  if (orphanMatch) {
+    const rest = out.slice(orphanMatch[0].length).trim();
+    if (rest.length >= 20) {
+      out = rest;
+    }
+  }
+  out = out.replace(/\n{3,}/g, "\n\n").trim();
 
   const limitNum = Number(replyCharCap);
   if (!Number.isFinite(limitNum) || limitNum <= 0) return out;
@@ -503,6 +515,12 @@ function parseChineseNum(raw) {
   if (s === "半") return 0.5;
   const map = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
   if (s.length === 1 && s in map) return map[s];
+  if (s.includes("百")) {
+    const [h, rest] = s.split("百");
+    const hundreds = h ? (map[h] ?? 1) : 1;
+    const rem = rest ? parseChineseNum(rest.replace(/^零/, "")) : 0;
+    return Number.isFinite(rem) ? hundreds * 100 + rem : NaN;
+  }
   if (s.includes("十")) {
     const [a, b] = s.split("十");
     const tens = a ? (map[a] ?? 1) : 1;
@@ -513,16 +531,47 @@ function parseChineseNum(raw) {
 }
 
 /**
- * Parse elapsed days from story date difference OR explicit time-skip phrases (uncapped: supports months/years!).
+ * Extract the LATEST explicit narrative day index (e.g. "第 5 天", "第十四日", "Day 12").
  */
-export function parseElapsedDays(prevDateStr, nextDateStr, text = "") {
+export function extractStoryDayNumber(text) {
+  const s = String(text || "");
+  if (!s) return 0;
+  let lastDay = 0;
+  const cnRe = /第\s*([一二两三四五六七八九十百\d]{1,4})\s*[天日]/g;
+  let m;
+  while ((m = cnRe.exec(s)) !== null) {
+    const n = parseChineseNum(m[1]);
+    if (Number.isFinite(n) && n >= 1 && n <= 999) {
+      lastDay = Math.round(n);
+    }
+  }
+  const enRe = /\bDay\s*#?\s*(\d{1,3})\b/gi;
+  while ((m = enRe.exec(s)) !== null) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n >= 1 && n <= 999) {
+      lastDay = Math.round(n);
+    }
+  }
+  return lastDay;
+}
+
+/**
+ * Parse elapsed days from story date difference, day-number difference ("第 X 天"), OR explicit time-skip phrases.
+ */
+export function parseElapsedDays(prevDateStr, nextDateStr, text = "", prevDayNum = 0, nextDayNum = 0) {
+  let dateDiff = 0;
   if (prevDateStr && nextDateStr) {
     const p = Date.parse(prevDateStr);
     const n = Date.parse(nextDateStr);
     if (Number.isFinite(p) && Number.isFinite(n) && n > p) {
-      return Math.round((n - p) / 86400000);
+      dateDiff = Math.round((n - p) / 86400000);
     }
   }
+  const dayNumDiff = prevDayNum > 0 && nextDayNum > prevDayNum ? nextDayNum - prevDayNum : 0;
+  if (dateDiff > 0 || dayNumDiff > 0) {
+    return Math.max(dateDiff, dayNumDiff);
+  }
+
   const s = String(text || "");
   if (!s) return 0;
 

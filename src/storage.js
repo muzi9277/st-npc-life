@@ -1,9 +1,11 @@
 import {
+  ARBITER_MODES,
   ISOLATED_MODES,
   KEYS,
   MAX_ARCS,
   MAX_FLOOR_SNAPSHOTS,
   MAX_RELATIONS,
+  NPC_ACTIVITY_MODES,
   NPC_STANCES,
   NPC_TIERS,
   REASONING_EFFORT_LEVELS,
@@ -41,7 +43,7 @@ export function sanitizeApiProfile(raw = {}, fallbackIdx = 0) {
     reasoningEffort,
     extraBody: String(src.extraBody || "").trim(),
     maxTokens: Number.isFinite(maxTok) && maxTok > 0 ? Math.round(maxTok) : 4096,
-    timeoutSec: Number.isFinite(timeout) ? Math.max(15, Math.min(240, Math.round(timeout))) : 90
+    timeoutSec: Number.isFinite(timeout) ? Math.max(15, Math.min(300, Math.round(timeout))) : 180
   };
 }
 
@@ -60,6 +62,11 @@ function mergeSettings(raw) {
   const validArcIntensity =
     lwRaw.arcIntensity === "off" || lwRaw.arcIntensity === "lively" ? lwRaw.arcIntensity : "normal";
   const validPlayerRole = lwRaw.playerRole === "villain" ? "villain" : "auto";
+  const validArbiterMode = ARBITER_MODES.includes(lwRaw.arbiterMode) ? lwRaw.arbiterMode : "off";
+  const rawMaxDynClk = Number(lwRaw.maxDynamicWorldClocks);
+  const maxDynamicWorldClocks = Number.isFinite(rawMaxDynClk)
+    ? Math.max(0, Math.min(5, Math.round(rawMaxDynClk)))
+    : base.livingWorld.maxDynamicWorldClocks;
   const rawDepth = Number(lwRaw.stageInjectDepth);
   const stageInjectDepth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(5, Math.round(rawDepth))) : 1;
   const stageInjectRole = lwRaw.stageInjectRole === "user" ? "user" : "system";
@@ -122,6 +129,8 @@ function mergeSettings(raw) {
       worldFriction: validFriction,
       playerRole: validPlayerRole,
       proseSurfacingEnabled: lwRaw.proseSurfacingEnabled !== false,
+      arbiterMode: validArbiterMode,
+      maxDynamicWorldClocks,
       isolatedMode: validIsolatedMode,
       isolatedNpcCalls: validIsolatedMode !== "off",
       isolatedMaxNpcs
@@ -159,6 +168,12 @@ export function sanitizeNpcCard(name, raw = {}) {
   }
   const rawStance = String(src["对主角立场"] || src["对主角态度"] || src.stance || "").trim();
   card["对主角立场"] = NPC_STANCES.includes(rawStance) ? rawStance : "";
+  const rawActivityMode = String(src["活动模式"] || src.activityMode || "").trim();
+  card["活动模式"] = NPC_ACTIVITY_MODES.includes(rawActivityMode) ? rawActivityMode : "";
+  if (src.activityModeLocked) card.activityModeLocked = true;
+  if (src.stanceSoftenStreak != null && Number.isFinite(Number(src.stanceSoftenStreak)) && Number(src.stanceSoftenStreak) > 0) {
+    card.stanceSoftenStreak = Math.max(0, Math.round(Number(src.stanceSoftenStreak)));
+  }
   const extraAliases = [];
   if (src["曾用名"]) extraAliases.push(String(src["曾用名"]));
   if (Array.isArray(src.aliases)) extraAliases.push(...src.aliases);
@@ -352,6 +367,9 @@ export function normalizeChatState(raw) {
     ...base,
     storyTime: String(raw.storyTime || ""),
     playerLocation: String(raw.playerLocation || "").trim(),
+    playerAliases: Array.isArray(raw.playerAliases)
+      ? Array.from(new Set(raw.playerAliases.map((x) => String(x || "").trim()).filter((x) => x.length >= 2))).slice(0, 12)
+      : [],
     lastProcessedFloor: Number.isFinite(Number(raw.lastProcessedFloor)) ? Number(raw.lastProcessedFloor) : -1,
     lastProcessedSwipe: Number.isSafeInteger(Number(raw.lastProcessedSwipe)) ? Number(raw.lastProcessedSwipe) : -1,
     lastProcessedHash: String(raw.lastProcessedHash || ""),
@@ -410,10 +428,25 @@ export function normalizeChatState(raw) {
             })
             .filter(Boolean)
         : [],
-      clocks: Array.isArray(w.clocks) ? w.clocks : [],
+      clocks: Array.isArray(w.clocks)
+        ? w.clocks
+            .filter((c) => c && typeof c === "object" && (c.title || c.npc))
+            .map((c) => ({
+              ...c,
+              scope: c.scope === "world" || c.outcome === "world_event" ? "world" : "npc",
+              origin: c.origin === "dynamic" ? "dynamic" : "main",
+              faction: ["正义", "中立", "反派"].includes(c.faction) ? c.faction : ""
+            }))
+        : [],
       deceased: w.deceased && typeof w.deceased === "object" ? w.deceased : {},
       clockScanHashes: Array.isArray(w.clockScanHashes) ? w.clockScanHashes : [],
       lastStoryDate: String(w.lastStoryDate || ""),
+      lastStoryDayNum: Math.max(0, Math.round(Number(w.lastStoryDayNum) || 0)),
+      arbiterMeta: {
+        lastRunFloor: Number.isSafeInteger(Number(w.arbiterMeta?.lastRunFloor)) ? Number(w.arbiterMeta.lastRunFloor) : -1,
+        lastSummary: String(w.arbiterMeta?.lastSummary || "").trim().slice(0, 180),
+        runCount: Math.max(0, Math.round(Number(w.arbiterMeta?.runCount) || 0))
+      },
       encounterMeta: {
         pinnedNpc: String(em.pinnedNpc || "").trim(),
         blockedNpcs: Array.isArray(em.blockedNpcs)
@@ -482,6 +515,7 @@ export function normalizeChatState(raw) {
               lastLoc: String(tr.lastLoc || "").trim(),
               staleCount: Math.max(0, Math.round(Number(tr.staleCount) || 0)),
               locStaleCount: Math.max(0, Math.round(Number(tr.locStaleCount) || 0)),
+              passiveStallCount: Math.max(0, Math.round(Number(tr.passiveStallCount) || 0)),
               recent: Array.isArray(tr.recent)
                 ? tr.recent.map((x) => String(x || "").trim()).filter(Boolean).slice(-3)
                 : [],
@@ -564,6 +598,7 @@ export function saveFloorSnapshot(host, state, floorId) {
   const payload = {
     floor: floorId,
     storyTime: clean.storyTime,
+    playerAliases: [...clean.playerAliases],
     lastProcessedSwipe: clean.lastProcessedSwipe,
     lastProcessedHash: clean.lastProcessedHash,
     npcs: deepClone(clean.npcs),
@@ -603,6 +638,7 @@ export function rollbackToLatestValidFloor(host, currentState, maxValidFloor = n
       state.npcs = normalizeChatState({ npcs: snap.npcs }).npcs;
       state.world = normalizeChatState({ world: snap.world }).world;
       state.storyTime = String(snap.storyTime || "");
+      state.playerAliases = Array.isArray(snap.playerAliases) ? [...snap.playerAliases] : [];
       state.lastProcessedFloor = f;
       state.lastProcessedSwipe = Number.isSafeInteger(Number(snap.lastProcessedSwipe))
         ? Number(snap.lastProcessedSwipe)
