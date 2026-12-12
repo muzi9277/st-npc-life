@@ -1567,6 +1567,16 @@ export function createNpcLifeEngine(host) {
           });
         }
 
+        // Optional legacy per-NPC isolated profiling (runs post-reply inside runUpdateTurn so it obeys autoUpdate, never blocks input or repeats on swipe, and saves into 10-floor snapshots)
+        const isoMode = settings.livingWorld?.isolatedMode || (settings.livingWorld?.isolatedNpcCalls ? "all" : "off");
+        if (!coreOnly && !willAutoArbiter && settings.livingWorld?.enabled !== false && isoMode !== "off") {
+          await runIsolatedNpcUpdates(host, chatState, settings, latestClean, {
+            budget: updateBudget,
+            currentFloor: floorId,
+            mode: isoMode
+          });
+        }
+
         if (host.chat.currentChatId() !== startChatId || chatState !== runStateRef) {
           return { ok: false, skipped: true, reason: "聊天已切换，已安全放弃旧聊天后台结果" };
         }
@@ -1625,19 +1635,6 @@ export function createNpcLifeEngine(host) {
         }
         const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
         const cleanRecent = cleanReplyText(recent, 0);
-
-        const isoMode = settings.livingWorld?.isolatedMode || (settings.livingWorld?.isolatedNpcCalls ? "all" : "off");
-        if (settings.livingWorld?.enabled && isoMode !== "off") {
-          const iso = await runIsolatedNpcUpdates(host, chatState, settings, cleanRecent, {
-            budget,
-            currentFloor: lastId,
-            mode: isoMode
-          });
-          if (iso.updated.length) {
-            await persistState(null, true);
-            return;
-          }
-        }
 
         await applyPromptInjections({
           recentText: cleanRecent,
