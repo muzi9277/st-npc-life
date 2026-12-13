@@ -98,6 +98,10 @@ async function boot() {
     // Mount floating orb & entry points IMMEDIATELY so mobile users never wait on TavernHelper
     const ui = mountUi(host, engine);
     const ev = host.events.types();
+    engine.subscribe(() => {
+      const orbEl = document.getElementById("nl4-orb");
+      if (orbEl) orbEl.classList.toggle("busy", activeOrbBusy > 0 || Boolean(engine.isBusy?.()));
+    });
 
     waitBrieflyForTavernHelper(8000, 200).then((th) => {
       if (th) {
@@ -149,11 +153,11 @@ async function boot() {
 
       const cs = engine.getChatState();
       if (Number(cs?.lastProcessedFloor) >= 0) {
-        if (latest.message_id < Number(cs.lastProcessedFloor)) return;
-        if (
-          latest.message_id === Number(cs.lastProcessedFloor) &&
-          (swipeId === Number(cs.lastProcessedSwipe) || (Boolean(cs.lastProcessedHash) && contentHash === cs.lastProcessedHash))
-        ) {
+        if (source === "CHARACTER_MESSAGE_RENDERED" && latest.message_id < Number(cs.lastProcessedFloor)) return;
+        const sameFloor = latest.message_id === Number(cs.lastProcessedFloor);
+        const sameHash = Boolean(cs.lastProcessedHash) && contentHash === cs.lastProcessedHash;
+        const sameSwipeNoHash = !cs.lastProcessedHash && swipeId === Number(cs.lastProcessedSwipe);
+        if (sameFloor && (sameHash || sameSwipeNoHash)) {
           return;
         }
       }
@@ -171,13 +175,15 @@ async function boot() {
         if (res.ok && res.truncated) {
           host.toast.warn("NPC 更新输出被 maxTokens 截断（可能漏掉部分角色），请在「接口」调大最大输出 Token");
         } else if (!res.ok && !res.skipped) {
+          lastAutoTriggeredKey = "";
           host.toast.warn(`自动更新失败：${res.error || res.reason || "请查看设置→诊断日志"}`);
         }
       } catch (err) {
+        lastAutoTriggeredKey = "";
         console.error("[NPCLife v4] 自动更新异常:", err);
       } finally {
         activeOrbBusy = Math.max(0, activeOrbBusy - 1);
-        if (activeOrbBusy === 0) {
+        if (activeOrbBusy === 0 && !engine.isBusy?.()) {
           orbEl?.classList.remove("busy");
         }
       }
