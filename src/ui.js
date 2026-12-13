@@ -1531,9 +1531,11 @@ export function mountUi(host, engine) {
                           }
                           const toneClass = /^(结怨|情敌|掌握把柄|暗中掌握\/盯梢)$/.test(r.tag || "")
                             ? "nl4-ix-danger"
-                            : /^(盟友|亲属\/同门|人情)$/.test(r.tag || "")
+                            : /^(盟友|亲属\/同门|人情|暗中照拂)$/.test(r.tag || "")
                               ? "nl4-ix-ally"
-                              : "";
+                              : /^(小摩擦\/拌嘴)$/.test(r.tag || "")
+                                ? "nl4-ix-trade"
+                                : "";
                           return `<div class="nl4-card">
                             <div class="nl4-card-head">
                               <div class="nl4-row-gap"><span class="nl4-badge nl4-ix-badge ${toneClass}">${esc(r.tag || "关联")}</span><b>${esc((r.npcs || []).join(" × "))}</b>${r.secretTo ? `<span class="nl4-badge">单向:${esc(r.secretTo)}</span>` : ""}</div>

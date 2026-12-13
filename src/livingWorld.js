@@ -129,7 +129,13 @@ export function diffuseRumorsLocal(chatState) {
       }
 
       let viaRelation = false;
-      if (!locMatched && !rumor.isSecret) {
+      if (
+        !locMatched &&
+        !rumor.isSecret &&
+        !isCrossRealmSeparated(rLoc, npcLoc) &&
+        !DISTANT_LOC_RE.test(rLoc) &&
+        !DISTANT_LOC_RE.test(npcLoc)
+      ) {
         viaRelation = rumor.heardBy.some((heardName) => {
           const rel = findPairRelation(chatState, heardName, name);
           return Boolean(
@@ -629,7 +635,9 @@ const ONEWAY_STEALTH_RE =
 const MUTUAL_EXPOSED_RE =
   /(当场撞破|当场被发现|对质|正面冲突|被抓现行|撕破脸|反杀)/;
 
-const RELATION_STRONG_TAGS = new Set(["结怨", "情敌", "亲属/同门", "上下级", "盟友", "掌握把柄", "暗中掌握/盯梢"]);
+const RELATION_STRONG_TAGS = new Set(["结怨", "情敌", "亲属/同门", "上下级", "盟友", "掌握把柄", "暗中掌握/盯梢", "暗中照拂"]);
+const BENEVOLENT_CARE_RE = /(祝福|祈福|照看|照拂|保佑|关照|安抚|抚平|牵挂|守护|帮忙|暗中护|悄悄送|默默|送礼)/;
+const SEVERE_FEUD_RE = /(背叛|决裂|杀|仇|反目|绝交|暗算|陷害|灭口|抢夺)/;
 
 /**
  * Maintain lightweight long-term NPC-to-NPC relations (max MAX_RELATIONS pairs, rollback-safe).
@@ -663,6 +671,8 @@ export function upsertNpcRelation(
   if (existing) {
     if (existing.tag === "戒备" && (cleanTag === "戒备" || cleanTag === "结怨")) {
       existing.tag = "结怨";
+    } else if (cleanTag === "小摩擦/拌嘴" && /^(盟友|亲属\/同门)$/.test(existing.tag || "")) {
+      // Friendly bickering does not erase an established ally/kinship bond
     } else if (cleanTag !== "关联" || !RELATION_STRONG_TAGS.has(existing.tag)) {
       existing.tag = cleanTag;
     }
@@ -718,6 +728,12 @@ export function syncInitialRelationsFromCards(chatState, floorId = 0) {
       const aMentionsB = textMentionsNpc(aBlob, bName, bCard.aliases);
       const bMentionsA = textMentionsNpc(bBlob, aName, aCard.aliases);
       if (!aMentionsB && !bMentionsA) continue;
+      if (isCrossRealmSeparated(aCard["位置"], bCard["位置"])) {
+        const anchorMentions =
+          textMentionsNpc(String(aCard["身份锚点"] || ""), bName, bCard.aliases) ||
+          textMentionsNpc(String(bCard["身份锚点"] || ""), aName, aCard.aliases);
+        if (!anchorMentions) continue;
+      }
 
       const combined = `${aBlob} ${bBlob}`;
       const mentionBlob = aMentionsB && bMentionsA ? combined : aMentionsB ? aBlob : bBlob;
@@ -729,10 +745,21 @@ export function syncInitialRelationsFromCards(chatState, floorId = 0) {
       else if (/(闺蜜|挚友|好友|死党|搭档|同伙|盟友)/.test(mentionBlob)) tag = "盟友";
 
       const noteSrc = aMentionsB ? aCard["身份锚点"] || aCard["心事"] : bCard["身份锚点"] || bCard["心事"];
+      const targetName = aMentionsB ? bName : aName;
+      const targetAliases = aMentionsB ? bCard.aliases : aCard.aliases;
+      const matchedSent = String(noteSrc || "")
+        .split(/[。！？\n]+/)
+        .map((s) => s.trim())
+        .find((s) => s && textMentionsNpc(s, targetName, targetAliases));
+      const cleanNote = matchedSent
+        ? matchedSent.length > 56
+          ? `${matchedSent.slice(0, 55)}…`
+          : matchedSent
+        : `档案中提及彼此存在「${tag}」关联`;
       const res = upsertNpcRelation(chatState, {
         npcs: [aName, bName],
         tag,
-        note: String(noteSrc || "").trim().slice(0, 60),
+        note: cleanNote,
         floorId,
         storyTime: chatState.storyTime
       });
@@ -824,13 +851,32 @@ export function upsertNpcInteraction(
     });
   }
 
+  const existingRel = findPairRelation(chatState, uniqueNpcs[0], uniqueNpcs[1]);
+  const ixText = `${cleanSummary} ${cleanFallout}`;
   let relTag = "关联";
-  if (isOneWay) relTag = "暗中掌握/盯梢";
-  else if (/^(争执|暗算)$/.test(cleanKind)) relTag = "结怨";
-  else if (cleanKind === "撞破") relTag = "掌握把柄";
-  else if (/^(合作|结盟)$/.test(cleanKind)) relTag = "盟友";
-  else if (/^(求助|赠物)$/.test(cleanKind)) relTag = "人情";
-  else if (cleanKind === "交易") relTag = "交易往来";
+  if (isOneWay) {
+    relTag =
+      BENEVOLENT_CARE_RE.test(ixText) && !/^(暗算|撞破|争执)$/.test(cleanKind)
+        ? "暗中照拂"
+        : "暗中掌握/盯梢";
+  } else if (cleanKind === "暗算") {
+    relTag = "结怨";
+  } else if (cleanKind === "争执") {
+    relTag =
+      existingRel &&
+      (COOP_REL_RE.test(String(existingRel.tag || "")) || existingRel.tag === "小摩擦/拌嘴") &&
+      !SEVERE_FEUD_RE.test(ixText)
+        ? "小摩擦/拌嘴"
+        : "结怨";
+  } else if (cleanKind === "撞破") {
+    relTag = "掌握把柄";
+  } else if (/^(合作|结盟)$/.test(cleanKind)) {
+    relTag = "盟友";
+  } else if (/^(求助|赠物)$/.test(cleanKind)) {
+    relTag = "人情";
+  } else if (cleanKind === "交易") {
+    relTag = "交易往来";
+  }
 
   upsertNpcRelation(chatState, {
     npcs: uniqueNpcs.slice(0, 2),
@@ -878,6 +924,15 @@ export function refreshEncounterQueue(chatState, inSceneNames = []) {
     // Mark delivered if NPC just entered the scene
     if (inSceneSet.has(q.npc) && q.status === "pending") {
       q.status = "delivered";
+    }
+    // Drop promise-derived queue items whose promise is no longer "进行中"
+    if (String(q.action || "").startsWith("兑现约定：")) {
+      const targetContent = String(q.action).slice("兑现约定：".length).trim();
+      const promises = Array.isArray(chatState.npcs?.[q.npc]?.["未完成事项"]) ? chatState.npcs[q.npc]["未完成事项"] : [];
+      const stillActive = promises.some(
+        (x) => x && x["状态"] === "进行中" && String(x["内容"] || "").trim() === targetContent
+      );
+      if (!stillActive) return false;
     }
     return q.status === "pending";
   });
@@ -987,6 +1042,13 @@ const HIGH_TENSION_RE =
   /(激战|搏杀|死斗|刀剑相向|枪战|交火|潜行|埋伏|躲藏|审讯|逼供|昏迷|濒死|密室|闭关)/;
 const DOOR_LOCKED_RE = /(反锁|锁上门|锁死|插上门栓|锁门)/;
 const DISTANT_LOC_RE = /(出国|外地|出差|千里之外|国外|海外|边境|异国)/;
+const REALM_LOC_RE = /(天界|神界|魔界|冥界|地府|异界|灵界|星界|虚空|纯白空间|另一个世界)/;
+export function isCrossRealmSeparated(locA = "", locB = "") {
+  const mA = String(locA || "").match(REALM_LOC_RE)?.[1] || "";
+  const mB = String(locB || "").match(REALM_LOC_RE)?.[1] || "";
+  if (!mA && !mB) return false;
+  return mA !== mB;
+}
 const COHABIT_PRIVATE_ANCHOR_RE =
   /(同居|共住|妻子|太太|老婆|丈夫|老公|未婚妻|伴侣|恋人|女友|男友|室友|合租|女仆|管家|妹妹|姐姐|弟弟|哥哥|家人)/;
 const PRIVATE_MOTIVE_RE =
@@ -1126,6 +1188,7 @@ export function formatHighBondOffstageHints(chatState, currentFloor = 0, setting
   const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : 0;
 
   const entries = [];
+  let quietCareUsed = false;
   for (const [name, card] of Object.entries(chatState?.npcs || {})) {
     if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name) || skipSet.has(name)) {
       continue;
@@ -1142,6 +1205,22 @@ export function formatHighBondOffstageHints(chatState, currentFloor = 0, setting
     if (awayTurns < wait.phase1Turns) continue;
 
     const temper = wait.temperament;
+    const crossRealm = isCrossRealmSeparated(card["位置"], chatState.playerLocation || "");
+    const doingNow = String(card["当前在做"] || "");
+    const alreadyDoingQuietCare = /(祈福|祝福|偷偷看|远远看|暗中照拂|暗自牵挂)/.test(doingNow);
+
+    // Cross-realm or mid-away high-bond NPCs may emit a restrained panel-only quiet-care moment (never forces main prose or omniscience)
+    if (crossRealm) {
+      if (!quietCareUsed && !alreadyDoingQuietCare && (awayTurns === wait.phase1Turns || awayTurns % 3 === 0)) {
+        quietCareUsed = true;
+        entries.push({
+          score: computeEffectiveBond(card) + awayTurns,
+          line: `- ${name}（跨位面高羁绊 · 面板静默彩蛋）：正按自身节奏过日常，空闲时可顺手为远方主角默默祈福或记挂一句，写进其「心事 / 当前在做」（严格防全知：不知主角具体去向；严禁变成全城传闻或强行入正文）。`
+        });
+      }
+      continue;
+    }
+
     const dist = estimateSoftDistance(card, chatState.playerLocation || "");
     const matureFidelity =
       (Number(card.intimateTurns) || 0) >= 2
@@ -1169,12 +1248,17 @@ export function formatHighBondOffstageHints(chatState, currentFloor = 0, setting
       const midTurns = Math.max(wait.phase1Turns + 1, Math.ceil((wait.phase1Turns + wait.seekTurns) / 2));
       const isMidPrep = awayTurns >= midTurns && wait.seekTurns > wait.phase1Turns + 1;
       if (isMidPrep) {
-        hint =
-          temper === "clingy"
-            ? `${name}（牵挂主角 · 粘人型中段）：离开约 ${awayTurns} 轮，耐性渐消，请写出一个具体消遣或小动作（挑想送的小物、收拾仪表、忍着不联系又忍不住打听近况等，勿干坐发呆）。${matureFidelity}`
-            : temper === "restrained"
-              ? `${name}（深藏牵挂 · 克制型中段）：离开约 ${awayTurns} 轮，面上照常办事却开始暗中替见主角找体面借口或悄悄备好相关物事（勿重复空想）。${matureFidelity}`
-              : `${name}（牵挂主角 · 温和型中段）：离开约 ${awayTurns} 轮，手头事渐入尾声，顺手替主角准备点小物或暗自留意能顺路碰面的去处。${matureFidelity}`;
+        if (!quietCareUsed && !alreadyDoingQuietCare && dist === "near") {
+          quietCareUsed = true;
+          hint = `${name}（高羁绊 · 静默暗中照拂）：离开约 ${awayTurns} 轮，若顺路或同在附近街区，可远远留意确认主角安好便不打扰地离开（或替主角默默留份小心意），仅写进本人状态卡作面板彩蛋，勿重复刷屏、勿破坏防全知。${matureFidelity}`;
+        } else {
+          hint =
+            temper === "clingy"
+              ? `${name}（牵挂主角 · 粘人型中段）：离开约 ${awayTurns} 轮，耐性渐消，请写出一个具体消遣或小动作（挑想送的小物、收拾仪表、忍着不联系又忍不住打听近况等，勿干坐发呆）。${matureFidelity}`
+              : temper === "restrained"
+                ? `${name}（深藏牵挂 · 克制型中段）：离开约 ${awayTurns} 轮，面上照常办事却开始暗中替见主角找体面借口或悄悄备好相关物事（勿重复空想）。${matureFidelity}`
+                : `${name}（牵挂主角 · 温和型中段）：离开约 ${awayTurns} 轮，手头事渐入尾声，顺手替主角准备点小物或暗自留意能顺路碰面的去处。${matureFidelity}`;
+        }
       } else {
         hint =
           temper === "clingy"
@@ -1829,6 +1913,7 @@ const OUTCOME_WEIGHTS_BY_FRICTION = {
   hardcore: [15, 35, 20, 30]
 };
 const OUTCOME_TONES = ["顺风得手", "带代价惨胜", "意外转向", "受挫吃瘪"];
+const GENTLE_OUTCOME_TONES = ["顺风得手", "小有波折但搞定", "意外转向", "小挫吃瘪"];
 
 function pickWeightedItem(items, seed) {
   if (!Array.isArray(items) || !items.length) return null;
@@ -2057,9 +2142,10 @@ export function rollArcOutcomeTone(arcId, step, npcName, card, friction = "gentl
     w[1] += Math.ceil(shift / 2);
     w[3] += Math.floor(shift / 2);
   }
-  const items = OUTCOME_TONES.map((tone, idx) => ({ tone, w: Math.max(1, w[idx]) }));
+  const palette = friction === "gentle" ? GENTLE_OUTCOME_TONES : OUTCOME_TONES;
+  const items = palette.map((tone, idx) => ({ tone, w: Math.max(1, w[idx]) }));
   const picked = pickWeightedItem(items, `${arcId}|${step}|${npcName}|${friction}`);
-  return picked?.tone || "带代价惨胜";
+  return picked?.tone || palette[1];
 }
 
 const PUBLIC_OPEN_AREA_RE =
@@ -2275,7 +2361,7 @@ export function planDirectorDirectives(
         : `剧情仅过片刻，请留在第 ${nextStep}/${arc.totalSteps} 拍做同场景细节展开，勿强行跨城/跳时段`;
       const toneGuide =
         canAdvance && isClimaxOrEnd
-          ? `；结果基调暗骰=「${outcomeTone}」（须将实质后果写入 近期关键事件 / 衣物/随身物 / 伤势/体力 / 传闻${nextStep >= arc.totalSteps ? '；本拍收束完结并返回 "状态":"done"' : "；本拍演高潮转折"}）`
+          ? `；结果基调暗骰=「${outcomeTone}」（须贴合当前世界观与角色日常将实质变化写入对应字段，日常/非战斗支线勿硬编受伤或法宝损毁${nextStep >= arc.totalSteps ? '；本拍收束完结并返回 "状态":"done"' : "；本拍演转折"}）`
           : "";
 
       lines.push(
@@ -2333,11 +2419,35 @@ export function planDirectorDirectives(
           ? 2
           : 0;
       const manualCoreBonus = card.tierLocked && card.tier === "core" ? 8 : 0;
+      const npcArcs = allArcs.filter((a) => a && a.npc === name);
+      const lastArcFloor = npcArcs.reduce(
+        (mx, a) =>
+          Math.max(
+            mx,
+            Number.isSafeInteger(Number(a.completedFloor)) ? Number(a.completedFloor) : -1,
+            Number.isSafeInteger(Number(a.lastStepFloor)) ? Number(a.lastStepFloor) : -1,
+            Number.isSafeInteger(Number(a.startedFloor)) ? Number(a.startedFloor) : -1
+          ),
+        -1
+      );
+      const recentArcPenalty = lastArcFloor >= 0 && safeFloor - lastArcFloor < 12 ? -14 : 0;
+      const repeatArcPenalty = -Math.min(18, npcArcs.length * 5);
+      const crossRealmPenalty = isCrossRealmSeparated(loc, chatState.playerLocation || "") ? -8 : 0;
       const jitter = (parseInt(fastHash(`${safeFloor}|${name}|arc_pick`), 36) || 0) % 5;
       const entry = {
         name,
         card,
-        score: awayTurns + stale * 5 + neverHadArc + needsGoalBonus + hasCue + manualCoreBonus + jitter
+        score:
+          awayTurns +
+          stale * 5 +
+          neverHadArc +
+          needsGoalBonus +
+          hasCue +
+          manualCoreBonus +
+          recentArcPenalty +
+          repeatArcPenalty +
+          crossRealmPenalty +
+          jitter
       };
       if (tier === "core") coreCandidates.push(entry);
       else normalCandidates.push(entry);
@@ -2710,13 +2820,20 @@ function applyArcCompletionEffects(chatState, record, raw, { inSceneSet, safeFlo
     }
   }
 
-  // Push non-secret arc outcome into rumors so off-stage progress organically reaches the main prose
-  const rumorDetail = record.fallout || record.lastBeatSummary;
-  if (rumorDetail) {
+  // Push public arc outcome into rumors ONLY when explicitly public or non-private & non-cross-realm
+  const PRIVATE_ARC_RE = /(暗中|暗查|秘法|秘录|闭关|私下|瞒过|胎气|孕|神魂|内裤|私房|偷看|暗自|隐匿|静室|私抓|不留名)/;
+  const arcLoc = String(record.location || npcs[npc]?.["位置"] || "").trim();
+  const rumorDetail = pubImpact || record.fallout || record.lastBeatSummary;
+  const isPrivateOrCrossRealm =
+    !pubImpact &&
+    (PRIVATE_ARC_RE.test(`${record.title || ""} ${rumorDetail}`) ||
+      REALM_LOC_RE.test(arcLoc) ||
+      PRIVATE_HOME_RE.test(arcLoc));
+  if (rumorDetail && !isPrivateOrCrossRealm) {
     pushRumor(chatState, {
       originNpc: npc,
-      location: record.location || npcs[npc]?.["位置"] || "",
-      content: `${npc}围绕「${record.title || record.motif}」有了结果：${rumorDetail}`,
+      location: arcLoc,
+      content: pubImpact || `${npc}围绕「${record.title || record.motif}」有了结果：${rumorDetail}`,
       isSecret: false,
       originType: "arc"
     });
@@ -2740,13 +2857,17 @@ function applyArcCompletionEffects(chatState, record, raw, { inSceneSet, safeFlo
 
   if (!inSceneSet.has(npc)) {
     if (
-      (record.outcomeTone === "受挫吃瘪" || record.outcomeTone === "带代价惨胜" || raw?.["求助主角"] === true) &&
+      (record.outcomeTone === "受挫吃瘪" ||
+        record.outcomeTone === "小挫吃瘪" ||
+        record.outcomeTone === "带代价惨胜" ||
+        record.outcomeTone === "小有波折但搞定" ||
+        raw?.["求助主角"] === true) &&
       (stance === "亲密" || stance === "友善")
     ) {
       pushQueueItem(`支线遇波折或带代价，怀着心事想找主角商量或露面：${record.title || record.lastBeatSummary || record.motif}`);
     } else if (record.outcomeTone === "顺风得手" && (stance === "亲密" || stance === "友善")) {
       pushQueueItem(`支线顺风得手，顺路找主角分享近况、还人情或带去消息：${record.title || record.lastBeatSummary || record.motif}`);
-    } else if (stance === "敌对" && (record.outcomeTone === "顺风得手" || record.outcomeTone === "带代价惨胜")) {
+    } else if (stance === "敌对" && (record.outcomeTone === "顺风得手" || record.outcomeTone === "带代价惨胜" || record.outcomeTone === "小有波折但搞定")) {
       if (isBossAntagonist(npcs[npc])) {
         const nextP = Math.min(100, (Number(npcs[npc].bossPressure) || 0) + 12);
         npcs[npc].bossPressure = nextP;
