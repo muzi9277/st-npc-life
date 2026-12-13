@@ -1374,3 +1374,62 @@
   color: var(--nl4-danger);
   font-weight: 600;
 }
+
+/* ===== v4.5.3: Full Inline Entry & Promise Editors ===== */
+.nl4-inline-edit {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--nl4-surface);
+  border: 1px dashed var(--nl4-accent);
+  margin: 4px 0;
+}
+
+.nl4-mini-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: var(--nl4-surface-2);
+  border: 1px solid var(--nl4-line);
+}
+
+.nl4-mini-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.nl4-mini-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nl4-promise-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nl4-promise-row {
+  display: grid;
+  grid-template-columns: 84px 96px minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.nl4-root[data-layout="mobile"] .nl4-promise-row {
+  grid-template-columns: 1fr 1fr;
+  padding: 6px;
+  border-radius: 7px;
+  background: var(--nl4-surface-2);
+  border: 1px solid var(--nl4-line);
+}
+
+.nl4-root[data-layout="mobile"] .nl4-promise-row .nl4-promise-content,
+.nl4-root[data-layout="mobile"] .nl4-promise-row .nl4-promise-result {
+  grid-column: span 2;
+}
