@@ -99,7 +99,7 @@ export function recordDeath(chatState, { npc, reason = "", location = "", clockI
   if (!revealed) {
     const clue = loc
       ? `有人留意到「${loc}」一带多日不见${name}露面，隐约觉得出了变故`
-      : `附近街坊隐约议论，说已好些日子没见到${name}的踪影`;
+      : `附近有人隐约议论，说已好些日子没见到${name}的踪影`;
     if (!world.rumors.some((r) => r.originNpc === name && r.content === clue)) {
       world.rumors.push({
         id: `rm_dead_${Date.now().toString(36)}`,
@@ -244,8 +244,8 @@ export function addClockWithRules(chatState, rawInput, settings = null, { defaul
 
   if (next.scope === "world" && next.origin === "dynamic") {
     if (!Array.isArray(world.rumors)) world.rumors = [];
-    const locLabel = next.location || "城中";
-    const clue = `${locLabel}近日风声骤紧，隐约传出正有人暗中筹划「${next.title}」的动作`;
+    const locLabel = next.location || "当地";
+    const clue = `${locLabel}最近传出动静，似乎有人正在准备「${next.title}」`;
     if (!world.rumors.some((r) => r && r.content === clue)) {
       world.rumors.push({
         id: `rm_clk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,

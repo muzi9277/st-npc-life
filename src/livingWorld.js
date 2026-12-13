@@ -66,10 +66,10 @@ export function distortRumorLocally(text, hops = 1) {
   const clean = String(text || "").trim();
   if (!clean) return "";
   const prefixes = [
-    "坊间隐约有人议论，说",
+    "附近有人隐约在议论，说",
     "听路过的人含糊提了一嘴，好像",
     "圈子里传得有点走样，有人说",
-    "不知哪儿传出的风声，称"
+    "不知从哪儿传出来的消息，称"
   ];
   const prefix = prefixes[hops % prefixes.length];
   return `${prefix}${clean.replace(/^据说|^听说/, "")}`;
@@ -77,7 +77,7 @@ export function distortRumorLocally(text, hops = 1) {
 
 export function pushRumor(chatState, { originNpc, location, content, isSecret = false, originType = "npc" }) {
   const rumors = chatState.world.rumors;
-  const body = isSecret ? `有模糊风声提及${location || "某处"}似有异动` : String(content || "").trim();
+  const body = isSecret ? `隐约有消息提到${location || "某处"}最近好像有点动静` : String(content || "").trim();
   if (!body) return null;
   const existing = rumors.find((r) => r.content === body && r.originNpc === (originNpc || ""));
   if (existing) return existing;
@@ -1782,44 +1782,44 @@ export function formatActiveWorldTrends(chatState) {
 
 const ARC_MOTIFS_BY_STANCE = {
   敌对: [
-    { motif: "争夺/竞逐", w: 25 },
-    { motif: "私下交易/押注", w: 25 },
-    { motif: "圈内裂变", w: 20 },
-    { motif: "秘密/危机", w: 15 },
-    { motif: "执念越界", w: 10 },
-    { motif: "外部突压", w: 5 }
+    { motif: "竞争/抢先一步", w: 25 },
+    { motif: "私下合作/交易", w: 25 },
+    { motif: "人际摩擦/小插曲", w: 20 },
+    { motif: "隐情/意外风波", w: 15 },
+    { motif: "心愿/目标推进", w: 10 },
+    { motif: "突发状况/麻烦", w: 5 }
   ],
   戒备: [
-    { motif: "争夺/竞逐", w: 25 },
-    { motif: "私下交易/押注", w: 25 },
-    { motif: "圈内裂变", w: 20 },
-    { motif: "秘密/危机", w: 15 },
-    { motif: "执念越界", w: 10 },
-    { motif: "外部突压", w: 5 }
+    { motif: "竞争/抢先一步", w: 25 },
+    { motif: "私下合作/交易", w: 25 },
+    { motif: "人际摩擦/小插曲", w: 20 },
+    { motif: "隐情/意外风波", w: 15 },
+    { motif: "心愿/目标推进", w: 10 },
+    { motif: "突发状况/麻烦", w: 5 }
   ],
   亲密: [
-    { motif: "外部突压", w: 25 },
-    { motif: "执念越界", w: 25 },
-    { motif: "秘密/危机", w: 20 },
-    { motif: "圈内裂变", w: 15 },
-    { motif: "争夺/竞逐", w: 10 },
-    { motif: "私下交易/押注", w: 5 }
+    { motif: "突发状况/麻烦", w: 25 },
+    { motif: "心愿/目标推进", w: 25 },
+    { motif: "隐情/意外风波", w: 20 },
+    { motif: "人际摩擦/小插曲", w: 15 },
+    { motif: "竞争/抢先一步", w: 10 },
+    { motif: "私下合作/交易", w: 5 }
   ],
   友善: [
-    { motif: "外部突压", w: 25 },
-    { motif: "执念越界", w: 20 },
-    { motif: "秘密/危机", w: 20 },
-    { motif: "圈内裂变", w: 15 },
-    { motif: "争夺/竞逐", w: 12 },
-    { motif: "私下交易/押注", w: 8 }
+    { motif: "突发状况/麻烦", w: 25 },
+    { motif: "心愿/目标推进", w: 20 },
+    { motif: "隐情/意外风波", w: 20 },
+    { motif: "人际摩擦/小插曲", w: 15 },
+    { motif: "竞争/抢先一步", w: 12 },
+    { motif: "私下合作/交易", w: 8 }
   ],
   中立: [
-    { motif: "争夺/竞逐", w: 20 },
-    { motif: "外部突压", w: 20 },
-    { motif: "秘密/危机", w: 20 },
-    { motif: "私下交易/押注", w: 15 },
-    { motif: "圈内裂变", w: 15 },
-    { motif: "执念越界", w: 10 }
+    { motif: "竞争/抢先一步", w: 20 },
+    { motif: "突发状况/麻烦", w: 20 },
+    { motif: "隐情/意外风波", w: 20 },
+    { motif: "私下合作/交易", w: 15 },
+    { motif: "人际摩擦/小插曲", w: 15 },
+    { motif: "心愿/目标推进", w: 10 }
   ]
 };
 
@@ -2396,7 +2396,7 @@ export function planDirectorDirectives(
           motif = "既有线索";
           seedText = `因心事「${mind}」按捺不住而付诸行动`;
         } else if (trend) {
-          motif = "外部突压";
+          motif = "突发状况/麻烦";
           seedText = `受当前世界近况「${trend.content}」波及`;
         } else {
           const fullPool = ARC_MOTIFS_BY_STANCE[stance] || ARC_MOTIFS_BY_STANCE["中立"];
@@ -2404,8 +2404,8 @@ export function planDirectorDirectives(
           const filtered = fullPool.filter((m) => !recentSet.has(m.motif));
           const pool = filtered.length ? filtered : fullPool;
           const drawn = pickWeightedItem(pool, `${safeFloor}|${name}|motif`);
-          motif = drawn?.motif || "秘密/危机";
-          seedText = `按母题「${motif}」结合该角色人设与世界书背景现生一场属于本世界观的大事件`;
+          motif = drawn?.motif || "隐情/意外风波";
+          seedText = `按母题「${motif}」结合该角色人设与世界书基调（日常/喜剧/冒险/正剧皆按原卡尺度）现生一场贴合本世界观的独立支线`;
         }
       }
 
@@ -2488,7 +2488,7 @@ export function planDirectorDirectives(
 
     if (needsBreakWait) {
       lines.push(
-        `- [打破观望 · 本轮必须落子] 「${name}」：已连续在「观望/等待/思考」空转，本轮严禁再写静观其变或按兵不动！须按其身份锚点、手头资源与已知情报立刻落地 1 步具体动作（坐镇幕后者可传信、邀约、改环境近况或托第三方办事；一线奔走者直接出门联络、调查、交易、竞争、帮忙或试探）。`
+        `- [打破观望 · 本轮必须行动] 「${name}」：已连续在「观望/等待/思考」空转，本轮严禁再写静观其变或按兵不动！须按其身份锚点、手头资源与已知情报立刻落地 1 步具体动作（坐镇幕后者可发消息、托人带话、改环境近况或安排人办事；一线奔走者直接出门联络、调查、交易、竞争、帮忙或试探）。`
       );
       stagnationCount++;
     } else if (needsGoalSeed && (tier === "core" || staleCount >= 1 || !nextPlan)) {
@@ -2648,7 +2648,7 @@ export function planDirectorDirectives(
   ).length;
   if (lwEnabled && settings?.livingWorld?.fateClocks && activeDynClocks < maxDynClocks && lines.length > 0) {
     lines.push(
-      `- [动态大事钟槽位空闲 (${activeDynClocks}/${maxDynClocks})] 若某核心角色本轮真切定下带明确天数期限、将牵动局势或多人生活的大动作（如限时比试、催债谈判、祭典筹备、迁徙撤离、限期查办等），可在顶层 "新命运钟" 挂 1 条 {"scope":"world","origin":"dynamic","npc":"发起者","location":"地点","title":"...","deadlineDays":3}（宁缺毋滥）。`
+      `- [动态大事钟槽位空闲 (${activeDynClocks}/${maxDynClocks})] 若某核心角色本轮真切定下带明确天数期限、将牵动局势或多人生活的大动作（如限时任务/比赛、还款期限、活动筹备、搬迁撤离、调查截止日等，贴合当前世界观），可在顶层 "新命运钟" 挂 1 条 {"scope":"world","origin":"dynamic","npc":"发起者","location":"地点","title":"...","deadlineDays":3}（宁缺毋滥）。`
     );
   }
 
@@ -2699,7 +2699,7 @@ function applyArcCompletionEffects(chatState, record, raw, { inSceneSet, safeFlo
     const pairSig = [npc, record.partner].sort().join("|");
     if (!addedIxPairs.has(pairSig) && (record.fallout || record.lastBeatSummary)) {
       const ix = upsertNpcInteraction(chatState, {
-        kind: record.motif === "争夺/竞逐" ? "争执" : "互动",
+        kind: record.motif === "争夺/竞逐" || record.motif === "竞争/抢先一步" ? "争执" : "互动",
         npcs: [npc, record.partner],
         location: record.location,
         summary: `围绕「${record.title || record.motif}」：${record.lastBeatSummary}`,
@@ -3332,7 +3332,7 @@ export function selectAmbientProseHint(
           rumorId: heardRumor.id,
           actor,
           subject: heardRumor.originNpc || "",
-          text: `在场的「${actor}」最近听闻了一嘴外头风声：${heardRumor.content}。若聊到相关话题，可借其口吻顺口八卦或提点一句，不必抢当前主戏。`
+          text: `在场的「${actor}」最近听说了外头一件事：${heardRumor.content}。若聊到相关话题，可借其口吻顺口八卦或提点一句，不必抢当前主戏。`
         };
       }
     }
@@ -3367,7 +3367,7 @@ export function selectAmbientProseHint(
         kind: "ambient_rumor",
         id: picked.id,
         rumor: picked,
-        text: `近期外头流传着一条半真半假的坊间风声：${picked.content}。请按当前世界观载体（如现代手机推送/社交动态/路人闲聊，古代茶楼酒肆议论/街坊口耳相传）极其自然地掠过一笔当背景细节，切忌旁白新闻联播式硬插。`
+        text: `近期外头流传着一条半真半假的消息：${picked.content}。请按当前世界观载体（如现代手机推送/社交动态/路人闲聊，奇幻公会/酒馆闲谈，或古代街头议论）极其自然地掠过一笔当背景细节，切忌旁白新闻联播式硬插。`
       };
     }
   }
@@ -3817,7 +3817,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   } else if (ambientHint) {
     emittedAmbient = ambientHint;
     blocks.push(
-      "【后台风声与场外动态（顺气氛自然透出，不抢主戏）】\n" +
+      "【场外传闻与动态（顺气氛自然透出，不抢主戏）】\n" +
         `- ${ambientHint.text}`
     );
   }
@@ -4004,10 +4004,10 @@ export async function runBackstageArbiter(
 
 铁律：
 1. 防全知：每个角色只能基于自己的档案、「身份锚点 / 人设参考」与【各角色真实已知情报】做决策。不知情主角暗中动向时，只管推进自身生活、处理人际关系或应对已知事件/他人。
-2. 全题材通用的人物驱动逻辑（严禁廉价洗白、严禁无脑站桩）：
-   - 依角色各自的「身份锚点」「活动模式」「当前目标」「心事」「人际关系」与「已知情报」自然行事：题材与画风完全贴合档案设定（日常/校园/恋爱/冒险/权谋皆宜）；非重伤濒死却昏迷/熟睡多时的角色随时间经过应自然苏醒并立刻行动。
-   - 关系好的搭档可结伴帮忙、吐露心声或互相照应；有分歧、利益冲突或戒心者可争执、讨价还价、竞争、试探、暗中调查、避嫌或向相关方递消息；谁影响了他真正在乎的人或事，他便按性格与手头资源做出真实反应。
-   - 「坐镇幕后」者通常不无故逛街，而是通过托人带话、发请帖/传信、调动第三方或改变「世界近况」来施加影响。
+2. 全题材通用的人物驱动逻辑（严禁廉价洗白、严禁无脑站桩、严禁擅自跑偏画风）：
+   - 依角色各自的「身份锚点」「活动模式」「当前目标」「心事」「人际关系」与「已知情报」自然行事：用词与画风必须严格贴合档案本身的世界观（日常/喜剧/日轻奇幻/校园/恋爱/冒险/权谋皆按原卡本来基调，非古风卡严禁用古风、玄幻修仙或苦大仇深权谋腔写台词与动作）；非重伤濒死却昏迷/熟睡多时的角色随时间经过应自然苏醒并立刻行动。
+   - 关系好的搭档可结伴帮忙、吐槽拌嘴、吐露心声或互相照应；有分歧、利益冲突或戒心者可争执、讨价还价、竞争、试探、暗中调查、避嫌或向相关方递消息；谁影响了他真正在乎的人或事，他便按性格与手头资源做出真实反应。
+   - 「坐镇幕后」者通常不无故逛街，而是通过托人带话、发消息/写信、调动第三方或改变「世界近况」来施加影响。
 3. 动态大事钟（当前可用槽位：${activeDyn}/${maxDyn}，宁缺毋滥）：
    - 只有当某角色真正敲定了一项带明确天数期限、将牵动全局或多人生活的大动作（且有空闲槽位）时，才在 "新命运钟" 挂 1 条 {"scope":"world","origin":"dynamic","npc":"发起者","location":"地点","title":"...","deadlineDays":3}。
    - 若某已有活跃动态世界钟被暗中化解或取消，列入 "解除命运钟"。
@@ -4017,10 +4017,10 @@ export async function runBackstageArbiter(
   "角色变动": {
     "正式名": {
       "位置": "新地点（有变化时填）",
-      "当前在做": "具体落子行动（禁止写观望/等待/思索）",
+      "当前在做": "此刻具体行动（禁止写观望/等待/思索）",
       "当前状态": "外在神态与情绪姿态",
-      "心事": "真实心理算计或情绪起伏",
-      "藏起来的打算": "下一步具体私下打算（完毕或暴露填 \"\"）",
+      "心事": "真实想法或情绪起伏",
+      "藏起来的打算": "下一步私下准备做的事（完毕或暴露填 \"\"）",
       "当前目标": "调整后的目标（如有变化）",
       "接下来想做": "紧接此刻的实质动作",
       "近期关键事件": "YYYY-MM-DD 一句话记住的新实事",
@@ -4032,7 +4032,7 @@ export async function runBackstageArbiter(
   "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"单向":false,"地点":"地点","内容":"真实事件经过","余波":"实质后果"}],
   "幕后支线": [{"id":"原id","角色":"正式名","标题":"...","状态":"active|done","当前进展":"...","余波":"收束时填"}],
   "世界近况": [{"地点":"地点","内容":"可被公众察觉的新公共变化","范围":"公开"}],
-  "传闻": [{"发起":"角色名","地点":"地点","内容":"外头隐约传开的半真半假风声"}],
+  "传闻": [{"发起":"角色名","地点":"地点","内容":"外头隐约传开的半真半假消息/八卦"}],
   "新命运钟": [],
   "解除命运钟": []
 }`;
@@ -4048,7 +4048,7 @@ export async function runBackstageArbiter(
       Object.keys(knowsByNpc).length ? `【各角色真实已知情报（严禁越界）】\n${JSON.stringify(knowsByNpc)}` : "",
       playerRoleLine,
       `【离场角色档案（共 ${offstageCandidates.length} 人）】\n${JSON.stringify(compactCards)}`,
-      "请客观推演一幕真正打破观望的后台博弈，直接输出纯 JSON："
+      "请贴合档案原本的世界观与画风，客观推演一幕打破观望的离场角色动态，直接输出纯 JSON："
     ]
       .filter(Boolean)
       .join("\n\n")
