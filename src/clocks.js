@@ -1,4 +1,4 @@
-import { CLOCK_FACTIONS, CLOCK_OUTCOMES, MAX_RUMORS, MAX_WORLD_TRENDS } from "./constants.js";
+import { CLOCK_FACTIONS, CLOCK_OUTCOMES, GENERIC_TITLES, MAX_RUMORS, MAX_WORLD_TRENDS, PLACEHOLDER_NPC_NAMES } from "./constants.js";
 import { callSubApi, parseJsonRobust } from "./api.js";
 import {
   computeTextSimilarity,
@@ -19,6 +19,14 @@ const RISK_KEYWORDS = [
   "失踪", "被捕", "处决", "斩首", "死刑", "流放", "叛变", "背叛", "远行", "离开",
   "期限", "最后期限", "活不过", "撑不过", "没人照料", "无人照顾", "倒计时"
 ];
+
+const PLACEHOLDER_LOC_RE = /^(?:未明确指定|未指定|未知|未知地点|无|暂无|不详|待定|N\/A)$/i;
+const GENERIC_CLOCK_NPC_RE = /(?:与|和|及)(?:胎儿|孩子|村民|路人|百姓|众人|侍卫|手下)|^(?:某|一名|一群|数名|无名|神秘|陌生|未知|孕妇|婴儿|村民|流民|伤员|俘虏|奴隶|囚犯)/;
+
+function sanitizeClockLocation(rawLoc) {
+  const s = String(rawLoc || "").trim();
+  return PLACEHOLDER_LOC_RE.test(s) ? "" : s;
+}
 
 export function isDeceased(chatState, npcName) {
   return Boolean(chatState?.world?.deceased?.[npcName]);
@@ -56,7 +64,8 @@ export function recordDeath(chatState, { npc, reason = "", location = "", clockI
   if (!name) return null;
   const world = chatState.world;
   const card = chatState.npcs?.[name];
-  const loc = String(location || card?.["位置"] || "").trim();
+  const rawLoc = String(location || card?.["位置"] || "").trim();
+  const loc = sanitizeClockLocation(rawLoc);
   const traces = extractDeathTraces(card);
 
   const info = {
@@ -133,7 +142,7 @@ export function createClock(input = {}) {
   const outcome = scope === "world" ? "world_event" : CLOCK_OUTCOMES[rawOutcome] ? rawOutcome : "dead";
   const deadlineDays = Math.max(1, Math.round(Number(input.deadlineDays || input["天数"]) || 14));
   const title = String(input.title || input["原因"] || input["事件"] || "危机倒计时").trim();
-  const location = String(input.location || input["地点"] || "").trim();
+  const location = sanitizeClockLocation(input.location || input["地点"] || "");
 
   return {
     id: String(input.id || `clk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
@@ -181,7 +190,7 @@ function pushClockWorldTrend(world, { location = "全域", content = "", storyTi
  * - Single-NPC crisis clocks: capped at 6 active
  * - Fuzzy title deduplication across non-resolved clocks
  */
-export function addClockWithRules(chatState, rawInput, settings = null, { defaultOrigin = "main", forceAdd = false } = {}) {
+export function addClockWithRules(chatState, rawInput, settings = null, { defaultOrigin = "main", forceAdd = false, playerName = "" } = {}) {
   const world = chatState?.world;
   if (!world || !rawInput || typeof rawInput !== "object") return { added: false, reason: "invalid" };
   if (!Array.isArray(world.clocks)) world.clocks = [];
@@ -193,7 +202,19 @@ export function addClockWithRules(chatState, rawInput, settings = null, { defaul
   const next = createClock(mergedInput);
   if (!next.title || next.title.length < 2) return { added: false, reason: "empty_title" };
   if (next.scope === "npc") {
-    if (!next.npc || isDeceased(chatState, next.npc)) return { added: false, reason: "invalid_npc" };
+    const cleanPlayer = String(playerName || "").trim();
+    const aliasSet = new Set(Array.isArray(chatState?.playerAliases) ? chatState.playerAliases : []);
+    if (
+      !next.npc ||
+      isDeceased(chatState, next.npc) ||
+      (cleanPlayer && next.npc === cleanPlayer) ||
+      aliasSet.has(next.npc) ||
+      GENERIC_TITLES.has(next.npc) ||
+      PLACEHOLDER_NPC_NAMES.has(next.npc) ||
+      GENERIC_CLOCK_NPC_RE.test(next.npc)
+    ) {
+      return { added: false, reason: "invalid_npc" };
+    }
   }
 
   const dup = world.clocks.some((c) => {
@@ -301,7 +322,7 @@ export async function scanWorldbookForClocks(host, chatState, settings, rawEntri
       {
         role: "system",
         content:
-          '从设定片段中提取两类限时事件：① 个人定时危机（scope:"npc"）；② 全局/多人级硬性倒计时（scope:"world"）。只输出严格 JSON：{"clocks":[{"scope":"npc|world","npc":"角色名(世界钟可留空)","location":"地点","title":"简短危机或大事","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray|world_event"}]}。没有明确限时倒计时则返回 {"clocks":[]}。'
+          '从设定片段中提取两类限时事件：① 个人定时危机（scope:"npc"，必须是具体具名角色，严禁对主角或“孕妇与胎儿/村民”等泛称人群建钟）；② 全局/多人级硬性倒计时（scope:"world"）。只输出严格 JSON：{"clocks":[{"scope":"npc|world","npc":"角色名(世界钟留空)","location":"具名地点(不明确请留空\"\"，禁写未明确指定)","title":"简短危机或大事","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray|world_event"}]}。没有明确限时倒计时则返回 {"clocks":[]}。'
       },
       { role: "user", content: promptText }
     ],
@@ -321,7 +342,7 @@ export async function scanWorldbookForClocks(host, chatState, settings, rawEntri
 
   let added = 0;
   for (const raw of parsed.data.clocks) {
-    const addRes = addClockWithRules(chatState, raw, settings, { defaultOrigin: "main" });
+    const addRes = addClockWithRules(chatState, raw, settings, { defaultOrigin: "main", playerName: opts.playerName || "" });
     if (addRes.added) added++;
   }
   return { added, scanned: batch.length };
@@ -331,7 +352,7 @@ export async function scanWorldbookForClocks(host, chatState, settings, rawEntri
  * Advance all active fate clocks using elapsed story days (supports YYYY-MM-DD & "第 X 天");
  * World clocks are strictly immune to NPC care-word resets!
  */
-export function advanceFateClocks(chatState, latestText, settings) {
+export function advanceFateClocks(chatState, latestText, settings, { dateOnly = false } = {}) {
   if (!settings?.livingWorld?.fateClocks) {
     return { elapsedDays: 0, newlyTriggered: [], newlyRevealed: [], resetClocks: [] };
   }
@@ -342,12 +363,13 @@ export function advanceFateClocks(chatState, latestText, settings) {
   const elapsedDays = parseElapsedDays(
     world.lastStoryDate,
     nextDate,
-    latestText,
+    dateOnly ? "" : latestText,
     Number(world.lastStoryDayNum) || 0,
     nextDayNum
   );
   if (nextDate) world.lastStoryDate = nextDate;
   if (nextDayNum > 0) world.lastStoryDayNum = nextDayNum;
+  const effectiveStoryTime = nextDate || (nextDayNum > 0 ? `第 ${nextDayNum} 天` : "") || chatState.storyTime || "";
 
   const text = String(latestText || "");
   const narrativeText = extractNarrativeForPresence(text);
@@ -395,7 +417,7 @@ export function advanceFateClocks(chatState, latestText, settings) {
           pushClockWorldTrend(world, {
             location: clk.location || "全域",
             content: `【倒计时落幕】${clk.title}${clk.npc ? `（牵涉：${clk.npc}）` : ""}期限已到，局势骤变！`,
-            storyTime: nextDate || chatState.storyTime || ""
+            storyTime: effectiveStoryTime
           });
         } else if (clk.outcome === "dead") {
           recordDeath(chatState, {
@@ -404,7 +426,7 @@ export function advanceFateClocks(chatState, latestText, settings) {
             location: clk.location || card?.["位置"] || "",
             clockId: clk.id,
             revealed: false,
-            storyTime: nextDate || chatState.storyTime || ""
+            storyTime: effectiveStoryTime
           });
         } else if (card) {
           card["当前状态"] = `${meta.label}（${clk.title}）`;
@@ -417,7 +439,7 @@ export function advanceFateClocks(chatState, latestText, settings) {
       clk.revealed = true;
       if (world.deceased[clk.npc]) {
         world.deceased[clk.npc].revealed = true;
-        world.deceased[clk.npc].revealedAt = nextDate || chatState.storyTime || "";
+        world.deceased[clk.npc].revealedAt = effectiveStoryTime;
       }
       newlyRevealed.push(clk);
     }

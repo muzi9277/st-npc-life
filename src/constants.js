@@ -1,4 +1,4 @@
-export const VERSION = "4.5.1";
+export const VERSION = "4.5.3";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -67,6 +67,13 @@ export const GENERIC_TITLES = new Set([
   "店员", "小二", "伙计", "服务员", "侍者", "保安", "守卫", "卫兵", "士兵",
   "司机", "车夫", "船夫", "路人", "行人", "市民", "村民", "陌生人", "男人", "女人",
   "老人", "老头", "老太", "小孩", "黑衣人", "神秘人", "摊主", "老板"
+]);
+
+export const PLACEHOLDER_NPC_NAMES = new Set([
+  "角色名", "正式名", "NPC名", "npc名", "角色姓名", "人物名", "姓名", "名字",
+  "角色A", "角色B", "角色C", "人物A", "人物B", "某角色", "示例角色",
+  "在场NPC状态更新", "离场NPC状态更新", "NPC状态更新", "角色状态更新", "状态更新",
+  "NPC列表", "角色列表", "离场NPC", "在场NPC"
 ]);
 
 export function createDefaultSettings() {

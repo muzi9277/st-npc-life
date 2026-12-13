@@ -6,8 +6,8 @@
  * 但要是一声不响直接拿走，他会觉得不礼貌并且掉小珍珠的 (；′⌒`)
  */
 
-import { KEYS, MAX_ARCS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_STANCES, NPC_TIERS } from "./constants.js";
-import { callSubApi, parseJsonRobust } from "./api.js";
+import { KEYS, MAX_ARCS, MAX_INTERACTIONS, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES } from "./constants.js";
+import { callSubApi, parseJsonRobust, recordDiagnostic } from "./api.js";
 import {
   addClockWithRules,
   buildClockMainDirectives,
@@ -255,13 +255,18 @@ export function updatePresenceAndSnapshots(
       meta.cooldowns[name] = safeFloor;
       if (meta.pinnedNpc === name) meta.pinnedNpc = "";
 
-      if (hasIntimateBeat) {
+      if (hasIntimateBeat && stance !== "敌对") {
         card.bondScore = Math.min(100, (Number(card.bondScore) || 0) + 10);
         card.intimateTurns = (Number(card.intimateTurns) || 0) + 1;
       } else if (hasHostileBeat) {
-        card.hostilityScore = Math.min(100, (Number(card.hostilityScore) || 0) + 10);
+        if (stance === "敌对" || stance === "戒备" || (stance === "中立" && computeEffectiveBond(card) < 24)) {
+          card.hostilityScore = Math.min(100, (Number(card.hostilityScore) || 0) + 10);
+        }
       } else if (stance !== "敌对" && stance !== "戒备") {
-        card.bondScore = Math.min(100, (Number(card.bondScore) || 0) + 4);
+        const curBond = Number(card.bondScore) || 0;
+        if (curBond < 20) {
+          card.bondScore = Math.min(20, curBond + 4);
+        }
       }
 
       const plan = String(card["藏起来的打算"] || "").trim();
@@ -303,6 +308,8 @@ export function updatePresenceAndSnapshots(
       card.bossPressure = Math.round(prevPressure * 0.25);
       card.bossLastDispatchFloor = safeFloor;
       delete card.bossPeakFloor;
+    } else if (prevPressure >= bossThreshold && card.bossPeakFloor == null) {
+      card.bossPeakFloor = safeFloor;
     } else if (narrativeText && PROTAGONIST_RISE_RE.test(narrativeText)) {
       const touched = textMentionsNpc(narrativeText, name, card.aliases);
       const nextPressure = Math.min(100, prevPressure + (touched ? 20 : 12));
@@ -317,7 +324,7 @@ export function updatePresenceAndSnapshots(
 
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
     if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
-    if (!isHighBondNpc(card) || isBossAntagonist(card)) continue;
+    if (!(card["对主角立场"] === "亲密" || (Number(card.intimateTurns) || 0) >= 3) || isBossAntagonist(card)) continue;
     if (card.lastSeenFloor == null || safeFloor <= card.lastSeenFloor) continue;
     const awayTurns = Math.floor((safeFloor - card.lastSeenFloor) / 2);
     const wait = computeAffectionSeekTurns(name, card, freq);
@@ -613,7 +620,7 @@ export function upsertNpcRelation(
  */
 export function syncInitialRelationsFromCards(chatState, floorId = 0) {
   const entries = Object.entries(chatState?.npcs || {}).filter(
-    ([name, c]) => c && c.tracked !== false && !isDeceased(chatState, name)
+    ([name, c]) => c && c.tracked !== false && !PLACEHOLDER_NPC_NAMES.has(name) && !isDeceased(chatState, name)
   );
   if (entries.length < 2) return 0;
 
@@ -638,12 +645,13 @@ export function syncInitialRelationsFromCards(chatState, floorId = 0) {
       if (!aMentionsB && !bMentionsA) continue;
 
       const combined = `${aBlob} ${bBlob}`;
+      const mentionBlob = aMentionsB && bMentionsA ? combined : aMentionsB ? aBlob : bBlob;
       let tag = "熟人";
-      if (/(宿敌|死敌|仇敌|仇人|敌人|积怨|决裂)/.test(combined)) tag = "结怨";
-      else if (/(情敌|争风吃醋)/.test(combined)) tag = "情敌";
-      else if (/(师父|师姐|师妹|师兄|师弟|姐姐|妹妹|哥哥|弟弟|父亲|母亲|家人|同门)/.test(combined)) tag = "亲属/同门";
-      else if (/(上司|手下|主子|效忠|听命|部下)/.test(combined)) tag = "上下级";
-      else if (/(闺蜜|挚友|好友|死党|搭档|同伙|盟友)/.test(combined)) tag = "盟友";
+      if (/(宿敌|死敌|仇敌|仇人|敌人|积怨|决裂)/.test(mentionBlob)) tag = "结怨";
+      else if (/(情敌|争风吃醋)/.test(mentionBlob)) tag = "情敌";
+      else if (/(师父|师姐|师妹|师兄|师弟|姐姐|妹妹|哥哥|弟弟|父亲|母亲|家人|同门)/.test(mentionBlob)) tag = "亲属/同门";
+      else if (/(上司|手下|主子|效忠|听命|部下)/.test(mentionBlob)) tag = "上下级";
+      else if (/(闺蜜|挚友|好友|死党|搭档|同伙|盟友)/.test(mentionBlob)) tag = "盟友";
 
       const noteSrc = aMentionsB ? aCard["身份锚点"] || aCard["心事"] : bCard["身份锚点"] || bCard["心事"];
       const res = upsertNpcRelation(chatState, {
@@ -889,6 +897,15 @@ export function computeGlobalEncounterGap(meta, cfg, seedSalt = "") {
 }
 
 const BUSY_OR_UNREACHABLE_RE = /(睡眠|熟睡|昏迷|被囚|软禁|关押|失联|远航|闭关|出差|出国|外地|千里之外|洗澡|沐浴|卧室休息)/;
+const TRANSIENT_KNOCKOUT_RE = /(睡眠|熟睡|昏迷|昏睡|失去意识|晕倒|晕厥)/;
+const SEVERE_IMMOBILE_RE = /(重伤|濒死|高烧|中毒|毒发|被囚|软禁|关押|绑架|重创|失血|危急|昏迷不醒)/;
+function isTransientKnockout(card) {
+  if (!card || typeof card !== "object") return false;
+  const actBlob = `${card["当前在做"] || ""}${card["当前状态"] || ""}`;
+  if (!TRANSIENT_KNOCKOUT_RE.test(actBlob)) return false;
+  const fullBlob = `${actBlob}${card["伤势/体力"] || ""}`;
+  return !SEVERE_IMMOBILE_RE.test(fullBlob);
+}
 const INTIMATE_OR_SLEEP_RE =
   /(洗澡|沐浴|泡澡|换衣|更衣|脱衣|睡觉|入睡|熟睡|上床|亲吻|拥吻|做爱|温存|缠绵|激情|锁门|反锁)/;
 const HIGH_TENSION_RE =
@@ -1776,13 +1793,14 @@ function ensureArcMeta(chatState) {
 
 /**
  * Resolve effective NPC update tier ("core" | "normal" | "minor").
- * High-bond & sitting Boss NPCs default to "core" automatically unless manually locked otherwise.
+ * Auto-promotion applies ONLY to sitting bosses or intimate high-engagement companions; manually locked tiers always win.
  */
 export function resolveNpcTier(card) {
   if (!card || typeof card !== "object") return "normal";
   if (card.tierLocked && NPC_TIERS.includes(card.tier)) return card.tier;
   if (card.tier === "core" || card.tier === "minor") return card.tier;
-  if (isHighBondNpc(card) || isBossAntagonist(card)) return "core";
+  if (isBossAntagonist(card)) return "core";
+  if (card["对主角立场"] === "亲密" && (Number(card.intimateTurns) || 0) >= 3) return "core";
   return "normal";
 }
 
@@ -1805,11 +1823,18 @@ export function selectNpcsForUpdateTurn(
   const lastUpd = (name) =>
     Number.isSafeInteger(Number(npcs[name]?.lastUpdatedFloor)) ? Number(npcs[name].lastUpdatedFloor) : -1;
 
+  const isManualCore = (n) => Boolean(npcs[n]?.tierLocked && npcs[n]?.tier === "core");
+
   if (coreOnly) {
     const inSceneSet = new Set(inSceneNames || []);
     const selectedNames = trackedNames
       .filter((n) => resolveNpcTier(npcs[n]) === "core")
-      .sort((a, b) => (inSceneSet.has(b) ? 1 : 0) - (inSceneSet.has(a) ? 1 : 0) || lastUpd(a) - lastUpd(b));
+      .sort(
+        (a, b) =>
+          (inSceneSet.has(b) ? 1 : 0) - (inSceneSet.has(a) ? 1 : 0) ||
+          (isManualCore(b) ? 1 : 0) - (isManualCore(a) ? 1 : 0) ||
+          lastUpd(a) - lastUpd(b)
+      );
     const selectedSet = new Set(selectedNames);
     const deferredNames = trackedNames.filter((n) => !selectedSet.has(n));
     return { selectedNames, deferredNames, coreOnly: true, noCoreFound: selectedNames.length === 0 };
@@ -1831,17 +1856,17 @@ export function selectNpcsForUpdateTurn(
 
   const effectiveLimit = cap > 0 ? cap : Infinity;
 
-  // 3: Core NPCs (always due, oldest updated first)
+  // 3: Core NPCs (manual locked ⭐ core first, then auto cores, oldest updated first)
   const coreBucket = trackedNames
     .filter((n) => !selectedSet.has(n) && resolveNpcTier(npcs[n]) === "core")
-    .sort((a, b) => lastUpd(a) - lastUpd(b));
+    .sort((a, b) => (isManualCore(b) ? 1 : 0) - (isManualCore(a) ? 1 : 0) || lastUpd(a) - lastUpd(b));
   for (const n of coreBucket) {
     if (selectedNames.length >= effectiveLimit) break;
     addName(n);
   }
 
-  // 4: Due normal NPCs (cadence 0 when <= 4 tracked NPCs; else every 4 floors)
-  const normalCadence = trackedNames.length <= 4 ? 0 : 4;
+  // 4: Due normal NPCs (cadence 0 when <= 6 tracked NPCs; else every 4 floors)
+  const normalCadence = trackedNames.length <= 6 ? 0 : 4;
   const normalBucket = trackedNames
     .filter((n) => {
       if (selectedSet.has(n) || resolveNpcTier(npcs[n]) !== "normal") return false;
@@ -2081,15 +2106,18 @@ export function planDirectorDirectives(
   const maxSlots = !lwEnabled || arcIntensity === "off" ? 0 : arcIntensity === "lively" ? 2 : 1;
   const freq = settings?.livingWorld?.encounterFrequency || "normal";
 
-  // High-bond offstage NPCs who reached seek threshold take single-authority priority (avoid launching competing arcs)
+  // Near-range high-bond offstage NPCs actively seeking the player get brief single-authority priority;
+  // distant ("mid"/"far") or timed-out seekers are never frozen out of living-world arcs/anti-stagnation!
   const seekingPrioritySet = new Set();
   if (lwEnabled && freq !== "off") {
     for (const [name, card] of Object.entries(npcs)) {
       if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
-      if (!isHighBondNpc(card) || isBossAntagonist(card)) continue;
+      if (!(card["对主角立场"] === "亲密" || (Number(card.intimateTurns) || 0) >= 3) || isBossAntagonist(card)) continue;
       if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
       if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
       if (card.lastSeenFloor == null || safeFloor <= card.lastSeenFloor) continue;
+      if (estimateSoftDistance(card, chatState.playerLocation || "") !== "near") continue;
+      if (card.seekingSinceFloor != null && safeFloor - Number(card.seekingSinceFloor) > 6) continue;
       const awayTurns = Math.floor((safeFloor - card.lastSeenFloor) / 2);
       const wait = computeAffectionSeekTurns(name, card, freq);
       if (awayTurns >= wait.seekTurns) {
@@ -2229,11 +2257,12 @@ export function planDirectorDirectives(
         (Array.isArray(card["未完成事项"]) && card["未完成事项"].some((x) => x && x["状态"] === "进行中"))
           ? 2
           : 0;
+      const manualCoreBonus = card.tierLocked && card.tier === "core" ? 8 : 0;
       const jitter = (parseInt(fastHash(`${safeFloor}|${name}|arc_pick`), 36) || 0) % 5;
       const entry = {
         name,
         card,
-        score: awayTurns + stale * 5 + neverHadArc + needsGoalBonus + hasCue + jitter
+        score: awayTurns + stale * 5 + neverHadArc + needsGoalBonus + hasCue + manualCoreBonus + jitter
       };
       if (tier === "core") coreCandidates.push(entry);
       else normalCandidates.push(entry);
@@ -2341,20 +2370,35 @@ export function planDirectorDirectives(
     }
   }
 
-  // C. Auto Goal-Seeding & Anti-Stagnation for Core / Normal off-stage NPCs (Minor excluded!)
+  // C. Auto Goal-Seeding, Transient Wakeup & Anti-Stagnation for Core / Normal off-stage NPCs (Minor excluded!)
   let stagnationCount = 0;
+  let wakeupCount = 0;
   const offstagePool = [];
   for (const [name, card] of Object.entries(npcs)) {
     if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
     offstagePool.push({ name, card });
     const tier = resolveNpcTier(card);
     if (tier === "minor") continue;
-    if (handledArcNpcs.has(name) || seekingPrioritySet.has(name) || (restrictSet && !restrictSet.has(name)) || stagnationCount >= 3) continue;
+    if (handledArcNpcs.has(name) || (restrictSet && !restrictSet.has(name))) continue;
 
     const track = am.npcActivityTrack?.[name];
     const staleCount = Number(track?.staleCount) || 0;
     const locStaleCount = Number(track?.locStaleCount) || 0;
     const passiveStallCount = Number(track?.passiveStallCount) || 0;
+
+    if (isTransientKnockout(card) && (timeGapMin >= 180 || staleCount >= 2 || locStaleCount >= 3)) {
+      if (wakeupCount < 2) {
+        lines.push(
+          `- [状态脱困/自然苏醒] 「${name}」：已长时间处于「${String(card["当前在做"] || "昏迷/熟睡").trim()}」（非重伤濒死），剧情时间已推移，本轮必须自然苏醒并立刻展开具体行动（辨认环境、寻找亲友/同伴、求生或处理眼下局势，严禁继续复读昏迷/熟睡）。`
+        );
+        wakeupCount++;
+      }
+      continue;
+    }
+
+    if (stagnationCount >= 3) continue;
+    if (seekingPrioritySet.has(name) && staleCount < 2 && passiveStallCount < 2) continue;
+
     const immobile =
       isBossAntagonist(card) ||
       DISTANT_LOC_RE.test(String(card["位置"] || "")) ||
@@ -2392,7 +2436,9 @@ export function planDirectorDirectives(
   // D. Ensemble Co-Op & Related-Pair Background Interaction (unlocked even when an arc has a partner; excludes minor)
   const coopPool = offstagePool.filter(({ name, card }) => {
     if (resolveNpcTier(card) === "minor") return false;
-    if (handledArcNpcs.has(name) || seekingPrioritySet.has(name)) return false;
+    if (handledArcNpcs.has(name)) return false;
+    const st = Number(am.npcActivityTrack?.[name]?.staleCount) || 0;
+    if (seekingPrioritySet.has(name) && st < 2) return false;
     if (restrictSet && !restrictSet.has(name)) return false;
     const loc = String(card["位置"] || "");
     const busy = `${card["当前在做"] || ""}${card["当前状态"] || ""}`;
@@ -2627,7 +2673,11 @@ function applyArcCompletionEffects(chatState, record, raw, { inSceneSet, safeFlo
       pushQueueItem(`支线顺风得手，顺路找主角分享近况、还人情或带去消息：${record.title || record.lastBeatSummary || record.motif}`);
     } else if (stance === "敌对" && (record.outcomeTone === "顺风得手" || record.outcomeTone === "带代价惨胜")) {
       if (isBossAntagonist(npcs[npc])) {
-        npcs[npc].bossPressure = Math.min(100, (Number(npcs[npc].bossPressure) || 0) + 12);
+        const nextP = Math.min(100, (Number(npcs[npc].bossPressure) || 0) + 12);
+        npcs[npc].bossPressure = nextP;
+        if (nextP >= 36 && npcs[npc].bossPeakFloor == null) {
+          npcs[npc].bossPeakFloor = safeFloor;
+        }
       }
     }
   }
@@ -2696,8 +2746,10 @@ export function applyArcUpdatesAndEffects(
     const statusStr = String(raw["状态"] || raw.status || "").trim().toLowerCase();
     let nextStatus = "active";
     if (/^(done|完成|已完结|完结|结束)$/.test(statusStr)) nextStatus = "done";
-    else if (/^(handover|已交棒|交棒|入场)$/.test(statusStr)) nextStatus = "handover";
-    else if (step >= totalSteps && String(raw["余波"] || raw.fallout || "").trim()) nextStatus = "done";
+    else if (/^(handover|已交棒|交棒|入场)$/.test(statusStr)) {
+      // ONLY allow handover when the NPC is genuinely on stage; off-stage arcs must remain active!
+      nextStatus = inSceneSet.has(npc) ? "handover" : "active";
+    } else if (step >= totalSteps && String(raw["余波"] || raw.fallout || "").trim()) nextStatus = "done";
 
     const id = existing?.id || rawId || prop?.id || `arc_${safeFloor}_${fastHash(`${safeFloor}|${npc}`).slice(0, 4)}`;
     const prevStatus = existing?.status || "";
@@ -2813,7 +2865,7 @@ export function applyArcUpdatesAndEffects(
     const hCard = npcs[hint.npc];
     if (!record || !hCard || isDeceased(chatState, hint.npc)) continue;
 
-    record.step = Math.max(record.step, Math.min(record.totalSteps, Number(hint.nextStep) || record.step + 1));
+    record.step = Math.max(record.step, Math.min(record.totalSteps, Number(hint.step) || record.step + 1));
     if (hint.partner && !record.partner && npcs[hint.partner] && !isDeceased(chatState, hint.partner)) {
       record.partner = hint.partner;
     }
@@ -2840,9 +2892,9 @@ export function applyArcUpdatesAndEffects(
     }
   }
 
-  // Auto-handover any active arc whose owner is now on stage
+  // Auto-handover any active arc whose owner is now genuinely on stage
   for (const arc of chatState.world.arcs) {
-    if (arc && arc.status === "active" && inSceneSet.has(arc.npc)) {
+    if (arc && arc.status === "active" && inSceneSet.has(arc.npc) && (Number(arc.startedFloor) || -1) < safeFloor) {
       arc.status = "handover";
       arc.surfacedOnStage = true;
       arc.lastStepFloor = safeFloor;
@@ -3518,7 +3570,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   }
 
   // 3. At most 1 encounter candidate (paused on OOC or continue generation)
-  const encounter =
+  const rawEncounter =
     !hasOoc && !isContinue
       ? selectBestEncounterCandidate(chatState, settings, {
           recentReply,
@@ -3531,11 +3583,15 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       : null;
 
   const urgentClockLines =
-    !isContinue && !encounter && settings.livingWorld?.fateClocks ? buildUrgentWorldClockStageLines(chatState) : [];
+    !isContinue && settings.livingWorld?.fateClocks ? buildUrgentWorldClockStageLines(chatState) : [];
+  const routineEncounterKinds = new Set(["boss_dispatch", "hostile_stalk", "long_away"]);
+  const encounterTakesPriority = Boolean(rawEncounter && !routineEncounterKinds.has(rawEncounter.kind));
+  const useUrgentClockSlot = Boolean(!encounterTakesPriority && urgentClockLines.length);
+  const encounter = useUrgentClockSlot ? null : rawEncounter;
 
   // 4. Channels 4A / 4B / 5(rumor) / 3: Off-stage prose hint ONLY when neither encounter nor urgent world clock occupies Slot 3
   const ambientHint =
-    !hasOoc && !isContinue && !encounter && !urgentClockLines.length
+    !hasOoc && !isContinue && !encounter && !useUrgentClockSlot
       ? selectAmbientProseHint(chatState, settings, {
           inSceneNames: inScene,
           sceneCtx,
@@ -3548,7 +3604,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     !stanceLockLines.length &&
     !pickedSpotlight.length &&
     !encounter &&
-    !urgentClockLines.length &&
+    !useUrgentClockSlot &&
     !ambientHint
   ) {
     return { text: "", ambientHint: null };
@@ -3667,7 +3723,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
           `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}${hostileTag}。除非与主角 OOC 明确指令冲突或当前处于封闭密室，否则请顺当下行为节奏自然安排其现身或顺路照面。`
       );
     }
-  } else if (urgentClockLines.length) {
+  } else if (useUrgentClockSlot) {
     blocks.push(
       "【世界命运钟临近（绷紧氛围，顺剧情兑现）】\n" +
         urgentClockLines.slice(0, 2).join("\n")
@@ -3863,7 +3919,7 @@ export async function runBackstageArbiter(
 铁律：
 1. 防全知：每个角色只能基于自己的档案、「身份锚点 / 人设参考」与【各角色真实已知情报】做决策。不知情主角暗中动向时，只管推进自身生活、处理人际关系或应对已知事件/他人。
 2. 全题材通用的人物驱动逻辑（严禁廉价洗白、严禁无脑站桩）：
-   - 依角色各自的「身份锚点」「活动模式」「当前目标」「心事」「人际关系」与「已知情报」自然行事：题材与画风完全贴合档案设定（日常/校园/恋爱/冒险/权谋皆宜）。
+   - 依角色各自的「身份锚点」「活动模式」「当前目标」「心事」「人际关系」与「已知情报」自然行事：题材与画风完全贴合档案设定（日常/校园/恋爱/冒险/权谋皆宜）；非重伤濒死却昏迷/熟睡多时的角色随时间经过应自然苏醒并立刻行动。
    - 关系好的搭档可结伴帮忙、吐露心声或互相照应；有分歧、利益冲突或戒心者可争执、讨价还价、竞争、试探、暗中调查、避嫌或向相关方递消息；谁影响了他真正在乎的人或事，他便按性格与手头资源做出真实反应。
    - 「坐镇幕后」者通常不无故逛街，而是通过托人带话、发请帖/传信、调动第三方或改变「世界近况」来施加影响。
 3. 动态大事钟（当前可用槽位：${activeDyn}/${maxDyn}，宁缺毋滥）：
@@ -3920,22 +3976,40 @@ export async function runBackstageArbiter(
     messages.push({ role: "assistant", content: "{" });
   }
 
-  const res = await callSubApi(host, settings, messages, {
-    kind: "arbiter",
-    budget,
-    bypassBudget,
-    cardChars: JSON.stringify(compactCards).length
-  });
-  if (!res.ok) {
-    return { ok: false, skipped: Boolean(res.skipped), error: res.error || res.reason || "判官推演请求失败" };
+  let data = null;
+  let lastRes = null;
+  let lastParseErr = "";
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    lastRes = await callSubApi(host, settings, messages, {
+      kind: attempt === 1 ? "arbiter" : "arbiter-retry",
+      budget,
+      bypassBudget: Boolean(bypassBudget) || attempt > 1,
+      cardChars: JSON.stringify(compactCards).length
+    });
+    if (!lastRes.ok) {
+      return { ok: false, skipped: Boolean(lastRes.skipped), error: lastRes.error || lastRes.reason || "群像推演请求失败" };
+    }
+    const rawText = settings.prefillJson && !String(lastRes.text || "").trim().startsWith("{") ? `{${lastRes.text}` : lastRes.text;
+    const parsedRes = parseJsonRobust(rawText);
+    if (parsedRes.ok && parsedRes.data && typeof parsedRes.data === "object") {
+      data = parsedRes.data;
+      break;
+    }
+    lastParseErr = parsedRes.error || "群像推演 JSON 解析失败";
+    if (attempt === 2) {
+      const rawPreview = String(lastRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const detail = `${lastParseErr}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`;
+      recordDiagnostic({
+        kind: "arbiter",
+        status: "error",
+        tokens: lastRes.tokens || 0,
+        model: settings.api?.model || "",
+        detail
+      });
+      return { ok: false, error: detail };
+    }
   }
-
-  const rawText = settings.prefillJson && !String(res.text || "").trim().startsWith("{") ? `{${res.text}` : res.text;
-  const parsedRes = parseJsonRobust(rawText);
-  if (!parsedRes.ok || !parsedRes.data || typeof parsedRes.data !== "object") {
-    return { ok: false, error: parsedRes.error || "判官推演 JSON 解析失败" };
-  }
-  const data = parsedRes.data;
+  const res = lastRes;
 
   // Merge character patches safely
   const changedNpcs = [];

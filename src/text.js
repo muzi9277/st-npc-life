@@ -141,7 +141,7 @@ export function extractNarrativeForPresence(text) {
   for (let i = 0; i < 2; i++) {
     out = out
       .replace(
-        /<\s*(status|statusblock|状态栏|details|summary|hud|panel|updatevariable|variables|variable|stat|stats|info|memory|memories|world_state|worldstate|npc_status|character_status|char_status|calendar|table|script|style|iframe|div)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
+        /<\s*(status|statusblock|状态栏|time_loc|details|summary|hud|panel|updatevariable|variables|variable|stat|stats|info|memory|memories|world_state|worldstate|npc_status|character_status|char_status|calendar|table|script|style|iframe|div)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi,
         ""
       )
       .replace(
