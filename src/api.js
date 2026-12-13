@@ -359,20 +359,32 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     }
   };
 
+  const execWith429Retry = async (mt, reasoningVariant = "primary") => {
+    try {
+      return await execOnce(mt, reasoningVariant);
+    } catch (err) {
+      if (err?.status === 429 && !opts.noRetry429) {
+        await new Promise((r) => setTimeout(r, 1200));
+        return await execOnce(mt, reasoningVariant);
+      }
+      throw err;
+    }
+  };
+
   try {
     let result;
     try {
-      result = await execOnce(maxTokens, "primary");
+      result = await execWith429Retry(maxTokens, "primary");
     } catch (err) {
       const msg = String(err?.message || err);
       if (isMaxTokensConflict(msg)) {
-        result = await execOnce(null, "primary");
+        result = await execWith429Retry(null, "primary");
       } else if (isMaxTokensRangeErr(msg) && maxTokens != null) {
         try {
-          result = await execOnce(null, "primary");
+          result = await execWith429Retry(null, "primary");
         } catch (omitErr) {
           if (maxTokens > 8192) {
-            result = await execOnce(8192, "primary");
+            result = await execWith429Retry(8192, "primary");
           } else {
             throw omitErr;
           }
@@ -385,20 +397,17 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       ) {
         if (api.reasoningEffort === "off") {
           try {
-            result = await execOnce(maxTokens, "alt_off");
+            result = await execWith429Retry(maxTokens, "alt_off");
           } catch (altErr) {
             if (isReasoningParamErr(altErr?.message || altErr)) {
-              result = await execOnce(maxTokens, "strip");
+              result = await execWith429Retry(maxTokens, "strip");
             } else {
               throw altErr;
             }
           }
         } else {
-          result = await execOnce(maxTokens, "strip");
+          result = await execWith429Retry(maxTokens, "strip");
         }
-      } else if (err?.status === 429 && !opts.noRetry429) {
-        await new Promise((r) => setTimeout(r, 1200));
-        result = await execOnce(maxTokens, "primary");
       } else {
         throw err;
       }
@@ -583,17 +592,72 @@ export function repairTruncatedJson(raw) {
   return fixed;
 }
 
+const JSON_COT_TAGS =
+  "think_nya|think|thinking|thought|thoughts|thought_process|cot|chain_of_thought|reasoning|analysis|reflection|scratchpad|inner_thought|inner_monologue|planning|plan|director_think|director_note|思考|思考过程|思维链|推理|推理过程|构思|剧情规划|导演思考";
+const JSON_COT_CLOSED_RE = new RegExp(`<\\s*(${JSON_COT_TAGS})(?=[\\s>/])[^>]*>[\\s\\S]*?<\\s*\\/\\s*\\1\\s*>`, "gi");
+const JSON_COT_ORPHAN_RE = new RegExp(`^([\\s\\S]*?)<\\s*\\/\\s*(?:${JSON_COT_TAGS})\\s*>`, "i");
+
+function escapeRawNewlinesInJsonStrings(str) {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (inStr) {
+      if (esc) {
+        out += ch;
+        esc = false;
+      } else if (ch === "\\") {
+        out += ch;
+        esc = true;
+      } else if (ch === '"') {
+        out += ch;
+        inStr = false;
+      } else if (ch === "\r") {
+        // drop raw CR inside JSON string
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    out += ch;
+  }
+  return out;
+}
+
 export function parseJsonRobust(raw) {
   let text = String(raw || "").trim();
   if (!text) return { ok: false, error: "空响应" };
 
-  // Strip reasoning tags if model leaked them
-  text = text.replace(/<\s*(think_nya|think|thinking|thought|reasoning)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, "").trim();
+  // Strip reasoning/CoT tags (including Chinese preset tags & prefill-orphan closings)
+  for (let i = 0; i < 2; i++) {
+    text = text.replace(JSON_COT_CLOSED_RE, "");
+  }
+  const orphanClose = text.match(JSON_COT_ORPHAN_RE);
+  if (orphanClose) {
+    const afterClose = text.slice(orphanClose[0].length).trim();
+    if (afterClose.includes("{") || afterClose.includes("[")) {
+      text = afterClose;
+    }
+  }
+  text = text.trim();
 
-  // Extract fenced JSON block if present (including unclosed fence)
-  const fenceClosed = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceClosed) {
-    text = fenceClosed[1].trim();
+  // Scan ALL closed fenced blocks and prefer the last valid JSON-like fence
+  const closedFences = [...text.matchAll(/```([^\n`]*)\s*([\s\S]*?)```/gi)];
+  let pickedFence = "";
+  for (const m of closedFences) {
+    const lang = String(m[1] || "").trim().toLowerCase();
+    const body = String(m[2] || "").trim();
+    if (!body) continue;
+    if (lang === "json" || body.startsWith("{") || body.startsWith("[")) {
+      pickedFence = body;
+    }
+  }
+  if (pickedFence) {
+    text = pickedFence;
   } else {
     const fenceOpen = text.match(/```(?:json)?\s*([\s\S]*)$/i);
     if (fenceOpen) text = fenceOpen[1].trim();
@@ -606,17 +670,29 @@ export function parseJsonRobust(raw) {
   else if (firstBracket !== -1) start = firstBracket;
   if (start === -1) return { ok: false, error: "未找到 JSON 起始符号" };
 
-  let candidate = text.slice(start);
-  const lastBrace = candidate.lastIndexOf("}");
-  const lastBracket = candidate.lastIndexOf("]");
-  const end = Math.max(lastBrace, lastBracket);
-  const trimmedCandidate = end > 0 ? candidate.slice(0, end + 1) : candidate;
+  const rawSlice = text.slice(start);
+  const candidateVariants = [rawSlice];
+  if (/^\{\{\s*"/.test(rawSlice)) {
+    candidateVariants.push(rawSlice.slice(1));
+  }
 
-  const attempts = [
-    trimmedCandidate,
-    trimmedCandidate.replace(/,\s*([}\]])/g, "$1"),
-    repairTruncatedJson(candidate.replace(/,\s*([}\]])/g, "$1"))
-  ];
+  const attempts = [];
+  for (const cand of candidateVariants) {
+    const lastBrace = cand.lastIndexOf("}");
+    const lastBracket = cand.lastIndexOf("]");
+    const end = Math.max(lastBrace, lastBracket);
+    const trimmed = end > 0 ? cand.slice(0, end + 1) : cand;
+    const escapedTrimmed = escapeRawNewlinesInJsonStrings(trimmed);
+    const escapedFull = escapeRawNewlinesInJsonStrings(cand);
+
+    attempts.push(
+      trimmed,
+      trimmed.replace(/,\s*([}\]])/g, "$1"),
+      escapedTrimmed,
+      escapedTrimmed.replace(/,\s*([}\]])/g, "$1"),
+      repairTruncatedJson(escapedFull.replace(/,\s*([}\]])/g, "$1"))
+    );
+  }
 
   for (const attempt of attempts) {
     if (!attempt) continue;

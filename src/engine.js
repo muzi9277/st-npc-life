@@ -24,6 +24,7 @@ import {
   buildStagePromptInjection,
   buildStagePromptInjectionDetailed,
   commitSurfacedProseHints,
+  detectLikelyInSceneNpcs,
   diffuseRumorsLocal,
   formatActiveWorldTrends,
   formatHighBondOffstageHints,
@@ -33,6 +34,7 @@ import {
   recordKnows,
   recordNpcActivityProgress,
   refreshEncounterQueue,
+  resolveEffectiveInScene,
   resolveNpcTier,
   runBackstageArbiter,
   runIsolatedNpcUpdates,
@@ -926,7 +928,7 @@ export function createNpcLifeEngine(host) {
         console.warn("[NPCLife v4] 同步世界书失败:", err);
       }
     }
-    const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
+    const recent = cleanReplyText(host.chat.getRecentAssistantMessages(1)[0]?.message || "", 0);
     const latestUserText = host.chat.getLatestUserMessage?.() || "";
     await applyPromptInjections({ recentText: recent, latestUserText });
     emitChange();
@@ -1088,8 +1090,36 @@ export function createNpcLifeEngine(host) {
       if (Array.isArray(ix.npcs)) {
         ix.npcs = ix.npcs.map((n) => (n === oldName ? cleanNew : n));
       }
+      if (Array.isArray(ix.awareNpcs)) {
+        ix.awareNpcs = ix.awareNpcs.map((n) => (n === oldName ? cleanNew : n));
+      }
       if (Array.isArray(ix.surfacedBy)) {
         ix.surfacedBy = ix.surfacedBy.map((n) => (n === oldName ? cleanNew : n));
+      }
+    }
+    for (const arc of chatState.world.arcs || []) {
+      if (!arc) continue;
+      if (arc.npc === oldName) arc.npc = cleanNew;
+      if (arc.partner === oldName) arc.partner = cleanNew;
+    }
+    for (const rel of chatState.world.relations || []) {
+      if (!rel) continue;
+      if (Array.isArray(rel.npcs)) rel.npcs = rel.npcs.map((n) => (n === oldName ? cleanNew : n));
+      if (rel.secretTo === oldName) rel.secretTo = cleanNew;
+    }
+    const am = chatState.world.arcMeta;
+    if (am) {
+      if (am.npcActivityTrack?.[oldName]) {
+        am.npcActivityTrack[cleanNew] = am.npcActivityTrack[oldName];
+        delete am.npcActivityTrack[oldName];
+      }
+      if (am.npcRecentTitles?.[oldName]) {
+        am.npcRecentTitles[cleanNew] = am.npcRecentTitles[oldName];
+        delete am.npcRecentTitles[oldName];
+      }
+      if (am.recentCoop?.sig) {
+        const parts = String(am.recentCoop.sig).split("|").map((n) => (n === oldName ? cleanNew : n)).sort();
+        am.recentCoop.sig = parts.join("|");
       }
     }
     const em = chatState.world.encounterMeta;
@@ -1121,6 +1151,28 @@ export function createNpcLifeEngine(host) {
     chatState.world.interactions = (chatState.world.interactions || []).filter(
       (ix) => Array.isArray(ix.npcs) && !ix.npcs.includes(name)
     );
+    if (chatState.world.ledger && Array.isArray(chatState.world.ledger.knows)) {
+      chatState.world.ledger.knows = chatState.world.ledger.knows.filter((k) => k && k.npc !== name);
+    }
+    chatState.world.arcs = (chatState.world.arcs || [])
+      .filter((a) => a && a.npc !== name)
+      .map((a) => (a.partner === name ? { ...a, partner: "" } : a));
+    chatState.world.relations = (chatState.world.relations || []).filter(
+      (r) => r && (!Array.isArray(r.npcs) || !r.npcs.includes(name))
+    );
+    for (const r of chatState.world.rumors || []) {
+      if (!r) continue;
+      if (r.originNpc === name) r.originNpc = "";
+      if (Array.isArray(r.heardBy)) r.heardBy = r.heardBy.filter((n) => n !== name);
+    }
+    const am = chatState.world.arcMeta;
+    if (am) {
+      delete am.npcActivityTrack?.[name];
+      delete am.npcRecentTitles?.[name];
+      if (am.recentCoop?.sig && String(am.recentCoop.sig).split("|").includes(name)) {
+        am.recentCoop = { sig: "", streak: 0, lastFloor: -1 };
+      }
+    }
     const em = chatState.world.encounterMeta;
     if (em) {
       if (em.pinnedNpc === name) em.pinnedNpc = "";
@@ -1327,7 +1379,7 @@ export function createNpcLifeEngine(host) {
         const turnKey = `${host.chat.currentChatId()}|${floorId}`;
         budget.reset(turnKey, settings.cost?.maxSubApiCallsPerTurn ?? 3);
 
-        const inSceneNames = detectInSceneNpcs(narrativeLatest, chatState.npcs);
+        const inSceneNames = detectLikelyInSceneNpcs(narrativeLatest, chatState);
         const trackedNames = Object.keys(chatState.npcs).filter(
           (n) => chatState.npcs[n]?.tracked !== false && !isDeceased(chatState, n)
         );
@@ -1739,7 +1791,7 @@ export function createNpcLifeEngine(host) {
       try {
         await syncWorldbook(host, chatState, settings);
       } catch {}
-      const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
+      const recent = cleanReplyText(host.chat.getRecentAssistantMessages(1)[0]?.message || "", 0);
       const latestUserText = host.chat.getLatestUserMessage?.() || "";
       await applyPromptInjections({ recentText: recent, latestUserText });
       emitChange();
@@ -1784,7 +1836,8 @@ export function createNpcLifeEngine(host) {
       const wb = await readRelevantWorldbook(host, settings, "", [], Object.keys(chatState.npcs));
       const res = await scanWorldbookForClocks(host, chatState, settings, wb.rawEntries, {
         budget,
-        bypassBudget: true
+        bypassBudget: true,
+        playerName: host.chat.getPlayerInfo?.().name || ""
       });
       await persistState(null, false);
       return res;
@@ -1795,8 +1848,12 @@ export function createNpcLifeEngine(host) {
       const floorId = Number.isSafeInteger(Number(latestAssist?.message_id))
         ? Number(latestAssist.message_id)
         : Math.max(0, host.chat.lastMessageId?.() ?? 0);
-      const narrative = extractNarrativeForPresence(cleanReplyText(recent, 0));
-      const inScene = detectInSceneNpcs(narrative, chatState.npcs);
+      const cleanRecent = cleanReplyText(recent, 0);
+      const narrative = extractNarrativeForPresence(cleanRecent);
+      const inScene =
+        Number(chatState.world?.encounterMeta?.lastInSceneFloor) === floorId
+          ? resolveEffectiveInScene(chatState, cleanRecent, { currentFloor: floorId })
+          : detectLikelyInSceneNpcs(narrative, chatState);
       const charCardInfo = host.chat.getCharacterCardInfo?.() || null;
       const wb = await readRelevantWorldbook(host, settings, "", inScene, Object.keys(chatState.npcs));
       const personaRefs = collectOffstagePersonaRefs(wb.rawEntries, charCardInfo, inScene);

@@ -598,6 +598,7 @@ export function saveFloorSnapshot(host, state, floorId) {
   const payload = {
     floor: floorId,
     storyTime: clean.storyTime,
+    playerLocation: clean.playerLocation,
     playerAliases: [...clean.playerAliases],
     lastProcessedSwipe: clean.lastProcessedSwipe,
     lastProcessedHash: clean.lastProcessedHash,
@@ -638,6 +639,7 @@ export function rollbackToLatestValidFloor(host, currentState, maxValidFloor = n
       state.npcs = normalizeChatState({ npcs: snap.npcs }).npcs;
       state.world = normalizeChatState({ world: snap.world }).world;
       state.storyTime = String(snap.storyTime || "");
+      state.playerLocation = String(snap.playerLocation || "").trim();
       state.playerAliases = Array.isArray(snap.playerAliases) ? [...snap.playerAliases] : [];
       state.lastProcessedFloor = f;
       state.lastProcessedSwipe = Number.isSafeInteger(Number(snap.lastProcessedSwipe))
@@ -649,8 +651,15 @@ export function rollbackToLatestValidFloor(host, currentState, maxValidFloor = n
     }
   }
 
-  // No valid snapshot left at or below lastId -> keep structure clean at floor -1
+  // No valid snapshot left at or below lastId -> protect long-running chats when rolling past 10-floor rolling window
   if (lastId < 0 || state.lastProcessedFloor > lastId) {
+    if (lastId > 0 && state.snapshotFloors.length >= MAX_FLOOR_SNAPSHOTS) {
+      state.snapshotFloors = [];
+      state.lastProcessedFloor = lastId;
+      state.lastProcessedSwipe = -1;
+      state.lastProcessedHash = "";
+      return { rolledBack: true, floor: lastId, state: saveChatState(host, state), windowEvicted: true };
+    }
     const empty = createEmptyChatState();
     empty.snapshotFloors = [];
     return { rolledBack: true, floor: -1, state: saveChatState(host, empty) };

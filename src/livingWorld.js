@@ -25,6 +25,7 @@ import {
   extractNarrativeForPresence,
   fastHash,
   matchNpcLocationCollision,
+  normalizeAliases,
   parseElapsedDays,
   stripEjsTemplates,
   textMentionsNpc
@@ -402,6 +403,80 @@ export function updatePresenceAndSnapshots(
 
 const MEMORY_OR_DISTANT_MENTION_RE =
   /(想起|想到|听说|记得|提起|聊起|问起|打听|提及|谈起|谈及|讲起|见过.{0,8}吗|见到.{0,8}吗|不知.{0,4}怎么样|不知道.{0,4}怎么样|想念|远在|外地|出国)/;
+
+const DIRECT_PRESENCE_VERB_RE =
+  /(?:走进|走来|走入|迈进|推门|闪身|进来|入座|坐下|坐在|站着|站在|立在|倚在|看着|看过来|抬眼|笑道|说道|道[:：]?|开口|低声|冷声|沉声|轻声|转身|点头|摇头|递给|递出|递过|接过|拍了拍|伸手|靠近|走近|现身|出现|拦住|挡住|问道|答道|应道|叹道|冷笑|挑眉|眯眼|起身|落座|凑近|盯|望向|望着|皱眉|沉默|举杯|跨步|敲门|嘱咐|叮嘱|拎起|收拾)/;
+const REF_LEAD_RE = /(?:提防|提起|谈起|聊起|说起|打听|听说|听闻|想起|记得|留神|拆解|告知|提醒|提到|提及|关于|防着|顾忌|转述|传话)[的着了过]?[\u4e00-\u9fff、，\s]{0,14}$/;
+const REF_TAIL_RE = /^(?:的(?:旧案|底细|眼线|胃口|手段|盘算|两面手段|下落|消息|风声|把柄|去向|货船|势力)|在.{1,10}(?:那头|那边|老巢|公馆|码头|诊所|学院|宫里))/;
+
+function escapeRegex(s) {
+  return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Smarter pre-API in-scene detector: filters out off-stage NPCs only spoken of in dialogue or topic-reference clauses
+ * so manual/auto backstage arbiter & director directives don't get fooled when characters talk about absent rivals.
+ */
+export function detectLikelyInSceneNpcs(narrativeText, chatState = null) {
+  const clean = extractNarrativeForPresence(narrativeText);
+  if (!clean) return [];
+  const npcs = chatState?.npcs || {};
+  const rawMatches = detectInSceneNpcs(clean, npcs).filter(
+    (n) => !isDeceased(chatState, n) && !DISTANT_LOC_RE.test(String(npcs[n]?.["位置"] || ""))
+  );
+  if (!rawMatches.length || !chatState) return rawMatches;
+
+  const em = chatState.world?.encounterMeta || {};
+  const lastInSceneSet = new Set(Array.isArray(em.lastInScene) ? em.lastInScene : []);
+  const playerLoc = String(chatState.playerLocation || "").trim();
+  const hasBaseline = lastInSceneSet.size > 0 || Boolean(playerLoc) || Object.keys(npcs).length >= 2;
+  if (!hasBaseline) return rawMatches;
+
+  const outsideQuotes = clean.replace(/[「『“"][^」』”"\n]{0,450}[」』”"]/g, " ");
+  const hasExplicitPlayerLoc = Boolean(playerLoc);
+
+  return rawMatches.filter((name) => {
+    const card = npcs[name];
+    if (!card) return false;
+    const names = [name, ...normalizeAliases(card.aliases || [], name)].filter((x) => x.length >= 2);
+    const outMatches = names.some((nm) => outsideQuotes.includes(nm));
+    if (!outMatches) {
+      // Name only appears inside spoken dialogue quotes -> only keep if already in scene & loc doesn't explicitly conflict
+      return lastInSceneSet.has(name);
+    }
+
+    // Check direct action vs pure topic-reference across every outside-quote occurrence
+    let hasDirectAction = false;
+    let allReferences = true;
+    for (const nm of names) {
+      const re = new RegExp(escapeRegex(nm), "g");
+      let m;
+      while ((m = re.exec(outsideQuotes)) !== null) {
+        const before = outsideQuotes.slice(Math.max(0, m.index - 32), m.index);
+        const after = outsideQuotes.slice(m.index + nm.length, m.index + nm.length + 18);
+        const sameClauseAfter = after.split(/[，。！？；\n]/)[0];
+        const sameClauseBefore = before.split(/[。！？；\n]/).pop() || "";
+        const directHit =
+          DIRECT_PRESENCE_VERB_RE.test(sameClauseAfter.slice(0, 12)) ||
+          /(?:向|对|跟|朝|看|望|找|拦)\s*$/.test(sameClauseBefore);
+        const refHit = !directHit && (REF_LEAD_RE.test(sameClauseBefore) || REF_TAIL_RE.test(sameClauseAfter));
+        if (directHit) hasDirectAction = true;
+        if (!refHit) allReferences = false;
+      }
+    }
+    if (hasDirectAction) return true;
+    if (allReferences) return false;
+
+    if (lastInSceneSet.has(name)) return true;
+    if (hasExplicitPlayerLoc) {
+      const col = matchNpcLocationCollision(name, card, clean, "", "", playerLoc);
+      if (col.matched) return true;
+      const npcLoc = String(card["位置"] || "").trim();
+      if (npcLoc && !/^(?:房间|屋内|室内|室外|屋外|路上|街道|这里|那里|某处|门口|附近)$/.test(npcLoc)) return false;
+    }
+    return true;
+  });
+}
 
 /**
  * Authoritative in-scene NPC resolver:
@@ -3584,8 +3659,19 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
 
   const urgentClockLines =
     !isContinue && settings.livingWorld?.fateClocks ? buildUrgentWorldClockStageLines(chatState) : [];
+  const hasCriticalWorldClock =
+    urgentClockLines.length > 0 &&
+    (chatState?.world?.clocks || []).some(
+      (c) =>
+        c &&
+        (c.scope === "world" || c.outcome === "world_event") &&
+        c.status === "active" &&
+        (Number(c.deadlineDays) || 14) - (Number(c.elapsedDays) || 0) <= 2
+    );
   const routineEncounterKinds = new Set(["boss_dispatch", "hostile_stalk", "long_away"]);
-  const encounterTakesPriority = Boolean(rawEncounter && !routineEncounterKinds.has(rawEncounter.kind));
+  const encounterTakesPriority = Boolean(
+    rawEncounter && (hasCriticalWorldClock ? rawEncounter.kind === "pinned" : !routineEncounterKinds.has(rawEncounter.kind))
+  );
   const useUrgentClockSlot = Boolean(!encounterTakesPriority && urgentClockLines.length);
   const encounter = useUrgentClockSlot ? null : rawEncounter;
 

@@ -559,23 +559,29 @@ export function extractStoryDayNumber(text) {
  * Parse elapsed days from story date difference, day-number difference ("第 X 天"), OR explicit time-skip phrases.
  */
 export function parseElapsedDays(prevDateStr, nextDateStr, text = "", prevDayNum = 0, nextDayNum = 0) {
-  let dateDiff = 0;
-  if (prevDateStr && nextDateStr) {
-    const p = Date.parse(prevDateStr);
-    const n = Date.parse(nextDateStr);
-    if (Number.isFinite(p) && Number.isFinite(n) && n > p) {
-      dateDiff = Math.round((n - p) / 86400000);
-    }
-  }
-  const dayNumDiff = prevDayNum > 0 && nextDayNum > prevDayNum ? nextDayNum - prevDayNum : 0;
+  const prevDate = extractStoryDate(prevDateStr) || String(prevDateStr || "").trim();
+  const nextDate = extractStoryDate(nextDateStr) || String(nextDateStr || "").trim();
+  const p = prevDate ? Date.parse(prevDate) : NaN;
+  const n = nextDate ? Date.parse(nextDate) : NaN;
+  const hasBothDates = Number.isFinite(p) && Number.isFinite(n);
+  const dateDiff = hasBothDates && n > p ? Math.round((n - p) / 86400000) : 0;
+
+  const hasBothDayNums = prevDayNum > 0 && nextDayNum > 0;
+  const dayNumDiff = hasBothDayNums && nextDayNum > prevDayNum ? nextDayNum - prevDayNum : 0;
   if (dateDiff > 0 || dayNumDiff > 0) {
     return Math.max(dateDiff, dayNumDiff);
   }
+  // Authoritative calendar/day-number lock: same day or baseline setup never gets warped by dialogue mentions like "十三天后"
+  if (hasBothDates || hasBothDayNums) return 0;
+  if ((!prevDate && Number.isFinite(n)) || (prevDayNum <= 0 && nextDayNum > 0)) return 0;
 
-  const s = String(text || "");
+  const s = String(text || "")
+    .replace(/[「『“"][^」』”"\n]{1,240}[」』”"]/g, " ")
+    .trim();
   if (!s) return 0;
 
   let maxDays = 0;
+  const futureLeadRe = /(?:还有|只剩|再过|距离|预计|约定|限期|将在|将于|赶在|等到|直至|离)\s*$/;
   const patterns = [
     { re: /半年(?:后|过去|以来|之后|没|未)/g, mult: 180, fixed: 1 },
     { re: /([一二两三四五六七八九十\d]+)\s*年(?:后|过去|以来|之后|没|未)/g, mult: 365 },
@@ -588,6 +594,8 @@ export function parseElapsedDays(prevDateStr, nextDateStr, text = "", prevDayNum
   for (const { re, mult, fixed } of patterns) {
     let m;
     while ((m = re.exec(s)) !== null) {
+      const lead = s.slice(Math.max(0, m.index - 8), m.index);
+      if (fixed == null && futureLeadRe.test(lead)) continue;
       const val = fixed != null ? fixed : parseChineseNum(m[1]);
       if (Number.isFinite(val) && val > 0) {
         maxDays = Math.max(maxDays, Math.round(val * mult));
