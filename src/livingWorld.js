@@ -32,6 +32,58 @@ import {
 } from "./text.js";
 import { formatWorldbookEntry } from "./worldbook.js";
 
+const INTERNAL_CARD_KEYS = new Set([
+  "lastSeenFloor", "lastSeenTime", "leaveSnapshot", "bondScore", "intimateTurns",
+  "hostilityScore", "bossPressure", "bossLastDispatchFloor", "bossPeakFloor",
+  "seekingSinceFloor", "tierLocked", "lastUpdatedFloor", "stanceSoftenStreak", "activityModeLocked"
+]);
+
+/**
+ * Strip engine-only internal tracking keys from an NPC card before feeding it to a sub-API.
+ * When slim=true, also omits empty strings/arrays and default tracked:true to save prompt tokens cleanly.
+ */
+export function stripInternalCardFields(card, { slim = true, keepTier = false } = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(card || {})) {
+    if (INTERNAL_CARD_KEYS.has(k)) continue;
+    if (!keepTier && k === "tier") continue;
+    if (slim) {
+      if (k === "tracked" && v === true) continue;
+      if (v === "" || v == null) continue;
+      if (Array.isArray(v) && v.length === 0) continue;
+    }
+    out[k] = typeof v === "object" && v !== null ? structuredClone(v) : v;
+  }
+  return out;
+}
+
+function npcPairSig(a, b) {
+  return a <= b ? `${a}|${b}` : `${b}|${a}`;
+}
+
+function buildRelationMap(chatState) {
+  const map = new Map();
+  for (const r of chatState?.world?.relations || []) {
+    if (!r || !Array.isArray(r.npcs) || r.npcs.length < 2) continue;
+    map.set(npcPairSig(r.npcs[0], r.npcs[1]), r);
+  }
+  return map;
+}
+
+function makeAnchorLookup() {
+  const cache = new Map();
+  return (loc) => {
+    const key = String(loc || "").trim();
+    if (!key) return [];
+    let res = cache.get(key);
+    if (!res) {
+      res = extractLocationAnchors(key);
+      cache.set(key, res);
+    }
+    return res;
+  };
+}
+
 /**
  * Record a witnessed / heard fact in the info-gap ledger (knows).
  * Trims terminal rows to last 25 while preserving pending rows.
@@ -103,13 +155,15 @@ export function pushRumor(chatState, { originNpc, location, content, isSecret = 
 export function diffuseRumorsLocal(chatState) {
   const npcs = chatState.npcs || {};
   const rumors = chatState.world.rumors || [];
+  const relMap = buildRelationMap(chatState);
+  const getAnchors = makeAnchorLookup();
   let propagated = 0;
 
   for (const rumor of rumors) {
     if (!rumor || (Number(rumor.hops) || 0) >= 4) continue;
     if (!Array.isArray(rumor.heardBy)) rumor.heardBy = [];
     const rLoc = String(rumor.location || "").trim();
-    const rAnchors = rLoc ? extractLocationAnchors(rLoc) : [];
+    const rAnchors = getAnchors(rLoc);
     let addedThisRumor = 0;
 
     for (const [name, card] of Object.entries(npcs)) {
@@ -123,7 +177,7 @@ export function diffuseRumorsLocal(chatState) {
         if (npcLoc === rLoc || (rLoc.length >= 2 && npcLoc.includes(rLoc)) || (npcLoc.length >= 2 && rLoc.includes(npcLoc))) {
           locMatched = true;
         } else if (rAnchors.length) {
-          const npcAnchors = extractLocationAnchors(npcLoc);
+          const npcAnchors = getAnchors(npcLoc);
           locMatched = rAnchors.some((a) => npcAnchors.includes(a));
         }
       }
@@ -137,7 +191,7 @@ export function diffuseRumorsLocal(chatState) {
         !DISTANT_LOC_RE.test(npcLoc)
       ) {
         viaRelation = rumor.heardBy.some((heardName) => {
-          const rel = findPairRelation(chatState, heardName, name);
+          const rel = relMap.get(npcPairSig(heardName, name));
           return Boolean(
             rel &&
               !rel.secretTo &&
@@ -1864,23 +1918,18 @@ export function formatActiveWorldTrends(chatState) {
     .join("\n");
 }
 
+const HOSTILE_ARC_MOTIFS = [
+  { motif: "竞争/抢先一步", w: 25 },
+  { motif: "私下合作/交易", w: 25 },
+  { motif: "人际摩擦/小插曲", w: 20 },
+  { motif: "隐情/意外风波", w: 15 },
+  { motif: "心愿/目标推进", w: 10 },
+  { motif: "突发状况/麻烦", w: 5 }
+];
+
 const ARC_MOTIFS_BY_STANCE = {
-  敌对: [
-    { motif: "竞争/抢先一步", w: 25 },
-    { motif: "私下合作/交易", w: 25 },
-    { motif: "人际摩擦/小插曲", w: 20 },
-    { motif: "隐情/意外风波", w: 15 },
-    { motif: "心愿/目标推进", w: 10 },
-    { motif: "突发状况/麻烦", w: 5 }
-  ],
-  戒备: [
-    { motif: "竞争/抢先一步", w: 25 },
-    { motif: "私下合作/交易", w: 25 },
-    { motif: "人际摩擦/小插曲", w: 20 },
-    { motif: "隐情/意外风波", w: 15 },
-    { motif: "心愿/目标推进", w: 10 },
-    { motif: "突发状况/麻烦", w: 5 }
-  ],
+  敌对: HOSTILE_ARC_MOTIFS,
+  戒备: HOSTILE_ARC_MOTIFS,
   亲密: [
     { motif: "突发状况/麻烦", w: 25 },
     { motif: "心愿/目标推进", w: 25 },
@@ -2157,8 +2206,8 @@ const EMPTY_OR_GENERIC_GOAL_RE =
 
 function findPairRelation(chatState, aName, bName) {
   const list = Array.isArray(chatState?.world?.relations) ? chatState.world.relations : [];
-  const sig = [aName, bName].sort().join("|");
-  return list.find((r) => r && Array.isArray(r.npcs) && [...r.npcs].sort().join("|") === sig) || null;
+  const sig = npcPairSig(aName, bName);
+  return list.find((r) => r && Array.isArray(r.npcs) && npcPairSig(r.npcs[0], r.npcs[1]) === sig) || null;
 }
 
 /**
@@ -2167,12 +2216,14 @@ function findPairRelation(chatState, aName, bName) {
  * 2) Shared focus/world trend/cross-mention;
  * 3) Shared public open area (excludes private homes).
  */
-function resolvePartnerCandidate(chatState, targetName, excludedSet) {
+function resolvePartnerCandidate(chatState, targetName, excludedSet, ctx = {}) {
   const targetCard = chatState?.npcs?.[targetName];
   if (!targetCard) return null;
   const am = chatState?.world?.arcMeta;
+  const relMap = ctx.relMap || buildRelationMap(chatState);
+  const getAnchors = ctx.getAnchors || makeAnchorLookup();
   const tLoc = String(targetCard["位置"] || "");
-  const tLocAnchors = extractLocationAnchors(tLoc);
+  const tLocAnchors = getAnchors(tLoc);
   const tBlob = `${targetCard["身份锚点"] || ""} ${targetCard["心事"] || ""} ${targetCard["藏起来的打算"] || ""} ${targetCard["当前目标"] || ""}`;
   const activeTrendText = (chatState?.world?.trends || [])
     .filter((t) => t && t.status === "active")
@@ -2195,7 +2246,7 @@ function resolvePartnerCandidate(chatState, targetName, excludedSet) {
   // Lane 1: Existing relation (cooperative relations first, then rivals)
   let rivalMatch = null;
   for (const { other } of pool) {
-    const rel = findPairRelation(chatState, targetName, other);
+    const rel = relMap.get(npcPairSig(targetName, other));
     if (!rel || rel.secretTo) continue;
     const isCoop = COOP_REL_RE.test(String(rel.tag || ""));
     const matchObj = {
@@ -2210,7 +2261,7 @@ function resolvePartnerCandidate(chatState, targetName, excludedSet) {
   if (rivalMatch) return rivalMatch;
 
   // Lane 2: Shared focus / cross-mention / shared domain or active world trend
-  for (const { other, oCard } of pool) {
+  for (const { other, oCard, oLoc } of pool) {
     const oBlob = `${oCard["身份锚点"] || ""} ${oCard["心事"] || ""} ${oCard["藏起来的打算"] || ""} ${oCard["当前目标"] || ""}`;
     if (tBlob.includes(other) || oBlob.includes(targetName)) {
       return { name: other, lane: "focus", cooperative: false, reason: "人设或心事中彼此牵涉" };
@@ -2221,7 +2272,7 @@ function resolvePartnerCandidate(chatState, targetName, excludedSet) {
     }
     if (activeTrendText) {
       const tTrendHit = tLocAnchors.find((a) => activeTrendText.includes(a));
-      const oTrendHit = extractLocationAnchors(String(oCard["位置"] || "")).find((a) => activeTrendText.includes(a));
+      const oTrendHit = getAnchors(oLoc).find((a) => activeTrendText.includes(a));
       if (tTrendHit && oTrendHit) {
         return { name: other, lane: "focus", cooperative: false, reason: "同受当前世界近况波及" };
       }
@@ -2232,7 +2283,7 @@ function resolvePartnerCandidate(chatState, targetName, excludedSet) {
   if (PUBLIC_OPEN_AREA_RE.test(tLoc) && !PRIVATE_HOME_RE.test(tLoc)) {
     for (const { other, oLoc } of pool) {
       if (!PUBLIC_OPEN_AREA_RE.test(oLoc) || PRIVATE_HOME_RE.test(oLoc)) continue;
-      const oAnchors = extractLocationAnchors(oLoc);
+      const oAnchors = getAnchors(oLoc);
       const sharedLoc = tLocAnchors.find((a) => oAnchors.includes(a));
       const tStale = Number(am?.npcActivityTrack?.[targetName]?.staleCount) || 0;
       const oStale = Number(am?.npcActivityTrack?.[other]?.staleCount) || 0;
@@ -2255,6 +2306,9 @@ export function planDirectorDirectives(
   const npcs = chatState?.npcs || {};
   const world = chatState?.world || {};
   const am = world.arcMeta || {};
+  const relMap = buildRelationMap(chatState);
+  const getAnchors = makeAnchorLookup();
+  const partnerCtx = { relMap, getAnchors };
   const inSceneSet = new Set(inSceneNames || []);
   const restrictSet = Array.isArray(restrictToNames) ? new Set(restrictToNames) : null;
   const safeFloor = Number.isSafeInteger(Number(currentFloor)) ? Number(currentFloor) : 0;
@@ -2307,7 +2361,7 @@ export function planDirectorDirectives(
       const card = npcs[arc.npc];
 
       if (inSceneSet.has(arc.npc)) {
-        const rel = arc.partner ? findPairRelation(chatState, arc.npc, arc.partner) : null;
+        const rel = arc.partner ? relMap.get(npcPairSig(arc.npc, arc.partner)) : null;
         const partnerTag = arc.partner
           ? `（牵涉搭档：${arc.partner}${rel ? `·关系[${rel.tag}]` : ""}）`
           : "";
@@ -2335,7 +2389,7 @@ export function planDirectorDirectives(
       let partnerMatch = null;
       if (!partnerName && canAdvance && nextStep >= 2 && nextStep <= arc.totalSteps) {
         const exclude = new Set([...inSceneSet, ...handledArcNpcs, arc.npc]);
-        partnerMatch = resolvePartnerCandidate(chatState, arc.npc, exclude);
+        partnerMatch = resolvePartnerCandidate(chatState, arc.npc, exclude, partnerCtx);
         if (partnerMatch?.name) {
           partnerName = partnerMatch.name;
           handledArcNpcs.add(partnerName);
@@ -2343,7 +2397,7 @@ export function planDirectorDirectives(
         }
       }
 
-      const rel = partnerName ? findPairRelation(chatState, arc.npc, partnerName) : null;
+      const rel = partnerName ? relMap.get(npcPairSig(arc.npc, partnerName)) : null;
       const isCoopPartner = Boolean(
         partnerMatch?.cooperative || (rel && COOP_REL_RE.test(String(rel.tag || "")))
       );
@@ -2526,13 +2580,13 @@ export function planDirectorDirectives(
             lane: "relation",
             cooperative: Boolean(
               (() => {
-                const r = findPairRelation(chatState, name, linkedPartner);
+                const r = relMap.get(npcPairSig(name, linkedPartner));
                 return r && COOP_REL_RE.test(String(r.tag || ""));
               })()
             ),
             reason: "延续既有交集"
           }
-        : resolvePartnerCandidate(chatState, name, partnerExclude);
+        : resolvePartnerCandidate(chatState, name, partnerExclude, partnerCtx);
       const partner = partnerMatch?.name || "";
       const proposedId = `arc_${safeFloor}_${fastHash(`${safeFloor}|${name}|${motif}`).slice(0, 4)}`;
       const pastTitles = Array.isArray(am.npcRecentTitles?.[name]) ? am.npcRecentTitles[name] : [];
@@ -2641,7 +2695,7 @@ export function planDirectorDirectives(
     if (rc.sig && (Number(rc.streak) || 0) < streakCap && safeFloor - (Number(rc.lastFloor) || -99) <= 4) {
       const [pA, pB] = String(rc.sig).split("|");
       if (pA && pB && poolMap.has(pA) && poolMap.has(pB)) {
-        const rel = findPairRelation(chatState, pA, pB);
+        const rel = relMap.get(npcPairSig(pA, pB));
         if (rel && !rel.secretTo && COOP_REL_RE.test(String(rel.tag || ""))) {
           nudged = {
             a: pA,
@@ -2660,11 +2714,11 @@ export function planDirectorDirectives(
         for (let j = i + 1; j < coopPool.length && !nudged; j++) {
           const A = coopPool[i];
           const B = coopPool[j];
-          const sig = [A.name, B.name].sort().join("|");
+          const sig = npcPairSig(A.name, B.name);
           if (rc.sig === sig && (Number(rc.streak) || 0) >= streakCap && safeFloor - (Number(rc.lastFloor) || -99) <= 4) {
             continue;
           }
-          const rel = findPairRelation(chatState, A.name, B.name);
+          const rel = relMap.get(sig);
           if (!rel || rel.secretTo) continue;
           const isCoop = COOP_REL_RE.test(String(rel.tag || ""));
           const hasCore = resolveNpcTier(A.card) === "core" || resolveNpcTier(B.card) === "core";
@@ -2726,8 +2780,8 @@ export function planDirectorDirectives(
           const staleA = Number(am.npcActivityTrack?.[A.name]?.staleCount) || 0;
           const staleB = Number(am.npcActivityTrack?.[B.name]?.staleCount) || 0;
           if (staleA < 2 || staleB < 2) continue;
-          const ancA = extractLocationAnchors(locA);
-          const ancB = extractLocationAnchors(locB);
+          const ancA = getAnchors(locA);
+          const ancB = getAnchors(locB);
           const sharedLoc = ancA.find((a) => ancB.includes(a));
           if (sharedLoc) {
             nudged = {
@@ -4066,21 +4120,10 @@ export async function runBackstageArbiter(
   const knowsByNpc = {};
   const allKnows = Array.isArray(world.ledger?.knows) ? world.ledger.knows : [];
   for (const name of offstageCandidates) {
-    const c = structuredClone(npcs[name]);
-    delete c.lastSeenFloor;
-    delete c.lastSeenTime;
-    delete c.leaveSnapshot;
-    delete c.bondScore;
-    delete c.intimateTurns;
-    delete c.hostilityScore;
-    delete c.bossPressure;
-    delete c.bossLastDispatchFloor;
-    delete c.bossPeakFloor;
-    delete c.seekingSinceFloor;
-    delete c.tierLocked;
-    delete c.lastUpdatedFloor;
-    delete c.stanceSoftenStreak;
-    delete c.activityModeLocked;
+    const c = stripInternalCardFields(npcs[name], {
+      slim: settings?.cost?.tokenSlimMode !== false,
+      keepTier: true
+    });
     const refRaw = String(personaRefs?.[name] || npcs[name]?.["人设参考"] || "").trim();
     if (refRaw) {
       c["人设参考"] = refRaw.length > 220 ? `${refRaw.slice(0, 220)}…` : refRaw;

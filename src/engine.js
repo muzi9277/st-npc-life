@@ -40,6 +40,7 @@ import {
   runIsolatedNpcUpdates,
   selectNpcsForUpdateTurn,
   shouldAutoRunBackstageArbiter,
+  stripInternalCardFields,
   syncInitialRelationsFromCards,
   updatePresenceAndSnapshots,
   upsertNpcInteraction,
@@ -1511,22 +1512,10 @@ export function createNpcLifeEngine(host) {
         let includedWb = wbRes.text;
 
         for (const name of selection.selectedNames) {
-          const cardCopy = structuredClone(chatState.npcs[name]);
-          delete cardCopy.lastSeenFloor;
-          delete cardCopy.lastSeenTime;
-          delete cardCopy.leaveSnapshot;
-          delete cardCopy.bondScore;
-          delete cardCopy.intimateTurns;
-          delete cardCopy.hostilityScore;
-          delete cardCopy.bossPressure;
-          delete cardCopy.bossLastDispatchFloor;
-          delete cardCopy.bossPeakFloor;
-          delete cardCopy.seekingSinceFloor;
-          delete cardCopy.tier;
-          delete cardCopy.tierLocked;
-          delete cardCopy.lastUpdatedFloor;
-          delete cardCopy.stanceSoftenStreak;
-          delete cardCopy.activityModeLocked;
+          const cardCopy = stripInternalCardFields(chatState.npcs[name], {
+            slim: settings.cost?.tokenSlimMode !== false,
+            keepTier: false
+          });
 
           const isSpotlight = director.spotlightPersonaNpcs.includes(name);
           const cap = isSpotlight ? 360 : 480;
