@@ -1,4 +1,4 @@
-export const VERSION = "4.5.3";
+export const VERSION = "4.6.0";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -19,9 +19,45 @@ export const MAX_TERMINAL_LEDGER = 25;
 export const MAX_RUMORS = 20;
 export const MAX_QUEUE = 12;
 export const MAX_WORLD_TRENDS = 5;
+export const MAX_ACTIVE_WORLD_EVENTS = 3;
 export const MAX_INTERACTIONS = 15;
 export const MAX_ARCS = 20;
 export const MAX_RELATIONS = 30;
+export const MAX_SUBJECTIVE_NOTES = 4;
+export const MAX_NPC_CIRCLES = 2;
+
+export const WORLD_FLAVOR_DEFS = [
+  {
+    key: "daily",
+    label: "人间烟火",
+    hint: "以柴米油盐、本职生计与街坊琐事为底色；风平浪静是常态，小事完结就散，不硬扯阴谋或围着主角转。"
+  },
+  {
+    key: "adventure",
+    label: "轻喜冒险",
+    hint: "轻松明快带点翻车笑料：抢委托、分赃拌嘴、赶路小插曲与同伴互相吐槽，少苦大仇深。"
+  },
+  {
+    key: "intrigue",
+    label: "暗流权谋",
+    hint: "表面体面客套、私下利益试探；消息常分公开口径与私下实情，但仍受信息边界与筹码约束。"
+  },
+  {
+    key: "factions",
+    label: "势力争霸",
+    hint: "侧重地盘资源、拉拢结盟、试探底线与声势消长；每次扩张与交锋都计较实际代价。"
+  },
+  {
+    key: "survival",
+    label: "乱世求生",
+    hint: "物资紧缺、秩序松动、信任昂贵；小人物先顾温饱与退路，承诺与人情都很值钱。"
+  },
+  {
+    key: "mystery",
+    label: "怪谈秘史",
+    hint: "旧事余波、口耳相传的蹊跷细节与禁忌线索暗中浮现，但保持克制留白，不神神叨叨剧透。"
+  }
+];
 
 export const WB_FIELD_DEFS = [
   { key: "身份锚点", label: "身份锚点", group: "core" },
@@ -46,6 +82,7 @@ export const WB_PRESETS = {
 };
 
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
+export const NPC_BOND_KINDS = ["暧昧恋人", "挚友同袍", "师长亲人", "随从部下"];
 export const NPC_TIERS = ["core", "normal", "minor"];
 export const PLAYER_ROLES = ["auto", "villain"];
 export const NPC_ACTIVITY_MODES = ["坐镇幕后", "一线奔走", "受制/边缘"];
@@ -53,6 +90,12 @@ export const ARBITER_MODES = ["off", "auto", "slow"];
 export const CLOCK_FACTIONS = ["正义", "中立", "反派"];
 export const REASONING_EFFORT_LEVELS = ["default", "off", "low", "medium", "high", "max"];
 export const ISOLATED_MODES = ["off", "core", "all"];
+export const WORLD_EVENT_STAGES = ["萌芽", "发酵", "高潮", "尾声"];
+export const WORLD_EVENT_VISIBILITIES = ["暗流", "传闻", "公开"];
+export const WORLD_EVENT_PACES = ["calm", "normal", "lively"];
+export const MAX_WORLD_ECHOES = 4;
+export const MAX_NPC_ECHOES_PER_NPC = 2;
+export const ECHO_STAGES = ["dormant", "ripe", "surfaced", "healed", "resolved"];
 
 export const CLOCK_OUTCOMES = {
   dead: { label: "死亡", icon: "💀", fatal: true },
@@ -87,6 +130,7 @@ export function createDefaultSettings() {
     recentReplyCount: 2,
     showFloatingButton: true,
     orbAutoHideEdge: true,
+    showOrbPulse: true,
     uiLayout: "auto", // "auto" | "desktop" | "mobile"
 
     // Sub-API config (STRICTLY secondary API only, 0 main-model fallback)
@@ -126,6 +170,9 @@ export function createDefaultSettings() {
     livingWorld: {
       enabled: true,
       worldTrendsEnabled: true,
+      worldEventsEnabled: true,
+      worldEventPace: "normal", // "calm" | "normal" | "lively"
+      maxActiveWorldEvents: 3, // 1..5 active auto-created/tracked world events
       secretScriptEnabled: true, // Inject in-scene NPCs' hidden plans as actor subtext (max 3, Show Don't Tell)
       stageInjectEnabled: true, // Dedicated depth=1 stage channel for OOC-subordinate actor subtext & encounters
       stageInjectDepth: 1,
@@ -144,7 +191,12 @@ export function createDefaultSettings() {
       maxDynamicWorldClocks: 1, // 0..5 active dynamic world clocks; main clocks remain unlimited
       arbiterMode: "off", // "off" | "auto" | "slow"
       godView: false,
-      autoScanWorldbook: false
+      autoScanWorldbook: false,
+      worldFlavors: [], // 0..2 keys from WORLD_FLAVOR_DEFS (empty = auto-follow prose)
+      breezeEnabled: true, // 0-cost local breeze draw + thread convergence
+      subjectiveMemoryEnabled: true, // Core/normal 1st-person subjective diary + stance re-eval
+      naturalLeaveEnabled: true, // Natural leave rhythm after long stay + return-with-traces
+      echoesEnabled: true // Delayed consequences (world) & triggerable psychological imprints (NPC)
     },
 
     // Cost control & token slimming
@@ -177,7 +229,12 @@ export function createEmptyChatState() {
       ledger: { knows: [], events: [] },
       rumors: [],
       queue: [],
-      trends: [], // [{ id, location, content, scope, status, storyTime, createdAt }]
+      trends: [], // [{ id, title, location, content, stage, visibility, scope, origin, involvedNpcs, fallout, status, stageRounds, lastStageFloor, createdFloor, settledFloor, storyTime, createdAt }]
+      worldEventMeta: {
+        lastCreateFloor: -1,
+        recentSeeds: [],
+        quietTurns: 0
+      },
       interactions: [], // [{ id, npcs, location, summary, storyTime, createdAt }]
       relations: [], // [{ id, npcs, tag, note, secretTo, updatedFloor, storyTime }]
       arcs: [], // [{ id, npc, partner, title, motif, status, step, totalSteps, outcomeTone, lastBeatSummary, fallout, location, surfacedOnStage, startedFloor, lastStepFloor, lastStoryTime }]
@@ -189,6 +246,7 @@ export function createEmptyChatState() {
         recentCoop: { sig: "", streak: 0, lastFloor: -1 }
       },
       clocks: [],
+      echoes: [], // [{ id, kind, owner, originCause, currentForm, evolutionLog, triggers, location, stage, createdFloor, readyFloor, lastTriggeredFloor, triggerCount, revealed, storyTime, createdAt }]
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }
       clockScanHashes: [],
       lastStoryDate: "",
@@ -202,6 +260,7 @@ export function createEmptyChatState() {
         pinnedNpc: "",
         blockedNpcs: [],
         cooldowns: {},
+        inSceneStreak: {},
         lastInScene: [],
         lastInSceneFloor: -1,
         secretRepeat: {},
@@ -209,7 +268,14 @@ export function createEmptyChatState() {
         lastGlobalEncounterFloor: -1,
         lastAmbientSurfaceFloor: -1,
         surfacedRumorIds: [],
-        surfacedOutreachIds: []
+        surfacedOutreachIds: [],
+        surfacedEventIds: []
+      },
+      sceneState: {
+        mode: "",
+        doorLocked: false,
+        floor: -1,
+        raw: ""
       }
     }
   };
@@ -219,6 +285,7 @@ export function createBlankNpcCard(overrides = {}) {
   return {
     身份锚点: "",
     对主角立场: "",
+    关系性质: "",
     活动模式: "",
     aliases: [],
     tracked: true,
@@ -234,6 +301,8 @@ export function createBlankNpcCard(overrides = {}) {
     接下来想做: "",
     近期关键事件: "",
     未完成事项: [],
+    主观小记: [],
+    圈子: [],
     "衣物/随身物": "",
     "伤势/体力": "",
     ...overrides

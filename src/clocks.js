@@ -240,7 +240,7 @@ export function addClockWithRules(chatState, rawInput, settings = null, { defaul
     }
   }
 
-  world.clocks.push(next);
+  world.clocks.unshift(next);
 
   if (next.scope === "world" && next.origin === "dynamic") {
     if (!Array.isArray(world.rumors)) world.rumors = [];

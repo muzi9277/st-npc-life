@@ -1,15 +1,23 @@
 import {
   ARBITER_MODES,
+  ECHO_STAGES,
   ISOLATED_MODES,
   KEYS,
   MAX_ARCS,
   MAX_FLOOR_SNAPSHOTS,
+  MAX_NPC_CIRCLES,
   MAX_RELATIONS,
+  MAX_SUBJECTIVE_NOTES,
   NPC_ACTIVITY_MODES,
+  NPC_BOND_KINDS,
   NPC_STANCES,
   NPC_TIERS,
   REASONING_EFFORT_LEVELS,
   WB_PRESETS,
+  WORLD_EVENT_PACES,
+  WORLD_EVENT_STAGES,
+  WORLD_EVENT_VISIBILITIES,
+  WORLD_FLAVOR_DEFS,
   createBlankNpcCard,
   createDefaultSettings,
   createEmptyChatState
@@ -89,14 +97,24 @@ function mergeSettings(raw) {
   const isolatedMaxNpcs = Number.isFinite(rawIsolatedMax)
     ? Math.max(1, Math.min(10, Math.round(rawIsolatedMax)))
     : base.livingWorld.isolatedMaxNpcs;
+  const validFlavorSet = new Set(WORLD_FLAVOR_DEFS.map((f) => f.key));
+  const worldFlavors = Array.isArray(lwRaw.worldFlavors)
+    ? Array.from(new Set(lwRaw.worldFlavors.map((x) => String(x || "").trim()).filter((x) => validFlavorSet.has(x)))).slice(0, 2)
+    : [];
   const rawMaxSubCalls = Number(raw.cost?.maxSubApiCallsPerTurn);
   const maxSubApiCallsPerTurn = Number.isFinite(rawMaxSubCalls)
     ? Math.max(0, Math.min(20, Math.round(rawMaxSubCalls)))
     : base.cost.maxSubApiCallsPerTurn;
+  const validEventPace = WORLD_EVENT_PACES.includes(lwRaw.worldEventPace) ? lwRaw.worldEventPace : "normal";
+  const rawMaxEvents = Number(lwRaw.maxActiveWorldEvents);
+  const maxActiveWorldEvents = Number.isFinite(rawMaxEvents)
+    ? Math.max(1, Math.min(5, Math.round(rawMaxEvents)))
+    : base.livingWorld.maxActiveWorldEvents;
 
   return {
     ...base,
     ...raw,
+    showOrbPulse: raw.showOrbPulse !== false,
     autoUpdateInterval,
     apiProfiles: profiles,
     activeApiProfileId,
@@ -120,6 +138,11 @@ function mergeSettings(raw) {
     livingWorld: {
       ...base.livingWorld,
       ...lwRaw,
+      enabled: lwRaw.enabled !== false,
+      worldTrendsEnabled: lwRaw.worldTrendsEnabled !== false,
+      worldEventsEnabled: lwRaw.worldEventsEnabled !== false,
+      worldEventPace: validEventPace,
+      maxActiveWorldEvents,
       stageInjectEnabled: lwRaw.stageInjectEnabled !== false,
       stageInjectDepth,
       stageInjectRole,
@@ -133,7 +156,12 @@ function mergeSettings(raw) {
       maxDynamicWorldClocks,
       isolatedMode: validIsolatedMode,
       isolatedNpcCalls: validIsolatedMode !== "off",
-      isolatedMaxNpcs
+      isolatedMaxNpcs,
+      worldFlavors,
+      breezeEnabled: lwRaw.breezeEnabled !== false,
+      subjectiveMemoryEnabled: lwRaw.subjectiveMemoryEnabled !== false,
+      naturalLeaveEnabled: lwRaw.naturalLeaveEnabled !== false,
+      echoesEnabled: lwRaw.echoesEnabled !== false
     },
     cost: {
       ...base.cost,
@@ -148,6 +176,71 @@ function mergeSettings(raw) {
 }
 
 const EMPTY_CARD_SENTINEL_RE = /^(无|没有|暂无|已清空|已解决|已放弃|已暴露|已恢复|痊愈|无伤)$/i;
+
+export function normalizeSubjectiveNotes(rawList, { storyTime = "", floor = 0 } = {}) {
+  const arr = Array.isArray(rawList)
+    ? rawList
+    : typeof rawList === "string" && rawList.trim()
+      ? rawList.split(/\n+/)
+      : [];
+  const out = [];
+  const seen = new Set();
+  const safeFloor = Number.isSafeInteger(Number(floor)) ? Number(floor) : 0;
+  for (const item of arr) {
+    let rawText = "";
+    let core = false;
+    let itemFloor = safeFloor;
+    let itemTime = String(storyTime || "").trim();
+    if (typeof item === "string") {
+      rawText = item;
+    } else if (item && typeof item === "object") {
+      rawText = String(item.text || item["内容"] || "");
+      core = Boolean(item.core || item["核心"]);
+      if (Number.isSafeInteger(Number(item.floor))) itemFloor = Number(item.floor);
+      if (typeof item.storyTime === "string" && item.storyTime.trim()) itemTime = item.storyTime.trim();
+    }
+    let clean = rawText.trim().replace(/^[-•\d.)、\s]+/, "").trim();
+    if (clean.startsWith("★") || clean.startsWith("⭐")) {
+      core = true;
+      clean = clean.replace(/^[★⭐\s]+/, "").trim();
+    }
+    if (!clean || EMPTY_CARD_SENTINEL_RE.test(clean)) continue;
+    clean = clean.slice(0, 48);
+    const sig = clean.toLowerCase();
+    const existingIdx = seen.has(sig) ? out.findIndex((x) => x.text.toLowerCase() === sig) : -1;
+    if (existingIdx >= 0) {
+      if (core) out[existingIdx].core = true;
+      continue;
+    }
+    seen.add(sig);
+    out.push({ text: clean, core, floor: itemFloor, storyTime: itemTime });
+  }
+  while (out.length > MAX_SUBJECTIVE_NOTES) {
+    const dropIdx = out.findIndex((n) => !n.core);
+    out.splice(dropIdx >= 0 ? dropIdx : 0, 1);
+  }
+  return out;
+}
+
+export function normalizeNpcCircles(rawList) {
+  const arr = Array.isArray(rawList)
+    ? rawList
+    : typeof rawList === "string" && rawList.trim()
+      ? rawList.split(/[,，、;；|\n]+/)
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const clean = String(item || "").trim().slice(0, 12);
+    if (!clean || EMPTY_CARD_SENTINEL_RE.test(clean)) continue;
+    const sig = clean.toLowerCase();
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    out.push(clean);
+    if (out.length >= MAX_NPC_CIRCLES) break;
+  }
+  return out;
+}
 
 /**
  * Sanitize an NPC card (strips legacy physio/romance bloat during migration or model merge).
@@ -168,6 +261,9 @@ export function sanitizeNpcCard(name, raw = {}) {
   }
   const rawStance = String(src["对主角立场"] || src["对主角态度"] || src.stance || "").trim();
   card["对主角立场"] = NPC_STANCES.includes(rawStance) ? rawStance : "";
+  const rawBondKind = String(src["关系性质"] || src.bondKind || "").trim();
+  card["关系性质"] = NPC_BOND_KINDS.includes(rawBondKind) ? rawBondKind : "";
+  if (src.bondKindLocked) card.bondKindLocked = true;
   const rawActivityMode = String(src["活动模式"] || src.activityMode || "").trim();
   card["活动模式"] = NPC_ACTIVITY_MODES.includes(rawActivityMode) ? rawActivityMode : "";
   if (src.activityModeLocked) card.activityModeLocked = true;
@@ -198,6 +294,11 @@ export function sanitizeNpcCard(name, raw = {}) {
         内容: String(x["内容"] || x.content || "").trim(),
         结果: String(x["结果"] || "").trim()
       }));
+  }
+  card["主观小记"] = normalizeSubjectiveNotes(src["主观小记"]);
+  card["圈子"] = normalizeNpcCircles(src["圈子"]);
+  if (typeof src.stanceShiftHint === "string" && src.stanceShiftHint.trim()) {
+    card.stanceShiftHint = src.stanceShiftHint.trim().slice(0, 40);
   }
 
   if (src.lastSeenFloor != null && Number.isSafeInteger(Number(src.lastSeenFloor))) {
@@ -238,6 +339,18 @@ export function sanitizeNpcCard(name, raw = {}) {
   }
   if (src.seekingSinceFloor != null && Number.isSafeInteger(Number(src.seekingSinceFloor))) {
     card.seekingSinceFloor = Number(src.seekingSinceFloor);
+  }
+  if (src.userEditedAtFloor != null && Number.isSafeInteger(Number(src.userEditedAtFloor)) && Number(src.userEditedAtFloor) >= 0) {
+    card.userEditedAtFloor = Number(src.userEditedAtFloor);
+  }
+  if (Array.isArray(src.userEditedFields) && src.userEditedFields.length) {
+    const deduped = [];
+    for (const f of src.userEditedFields) {
+      const clean = String(f || "").trim();
+      if (clean && !deduped.includes(clean)) deduped.push(clean);
+      if (deduped.length >= 10) break;
+    }
+    if (deduped.length) card.userEditedFields = deduped;
   }
   return card;
 }
@@ -322,6 +435,131 @@ export function saveSettings(host, settings) {
   return merged;
 }
 
+/**
+ * Normalize a world event / trend entry while remaining 100% compatible with legacy world.trends saves.
+ */
+export function normalizeWorldTrend(raw = {}, { storyTime = "", floor = 0 } = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const safeFloor = Number.isSafeInteger(Number(floor)) ? Number(floor) : 0;
+  const rawStatus = String(src.status || src["状态"] || "").trim().toLowerCase();
+  const status = rawStatus === "settled" || rawStatus === "已平息" || rawStatus === "done" ? "settled" : "active";
+  const content = String(src.content || src["进展"] || src["内容"] || "").trim().slice(0, 120);
+  let title = String(src.title || src["标题"] || "").trim().slice(0, 24);
+  if (!title && content) {
+    title = content.replace(/[，。！？；：、\s]+$/, "").slice(0, 16);
+  }
+  const location = String(src.location || src["地点"] || "全域").trim() || "全域";
+  const rawStage = String(src.stage || src["阶段"] || "").trim();
+  const stage = WORLD_EVENT_STAGES.includes(rawStage)
+    ? rawStage
+    : status === "settled"
+      ? "尾声"
+      : "发酵";
+  const rawVis = String(src.visibility || src["可见"] || src["可见度"] || "").trim();
+  const rawScope = String(src.scope || src["范围"] || "").trim();
+  const visibility = WORLD_EVENT_VISIBILITIES.includes(rawVis)
+    ? rawVis
+    : rawScope === "传闻"
+      ? "传闻"
+      : stage === "萌芽" && rawScope !== "公开"
+        ? "暗流"
+        : "公开";
+  const scope = visibility === "公开" ? "公开" : "传闻";
+  const rawOrigin = String(src.origin || src["来源"] || "").trim();
+  const origin = ["prose", "near", "distant", "npc", "clock", "manual"].includes(rawOrigin) ? rawOrigin : "prose";
+  const rawInvolved = Array.isArray(src.involvedNpcs)
+    ? src.involvedNpcs
+    : Array.isArray(src["涉事"])
+      ? src["涉事"]
+      : [];
+  const involvedNpcs = Array.from(new Set(rawInvolved.map((n) => String(n || "").trim()).filter(Boolean))).slice(0, 3);
+  const fallout = String(src.fallout || src["余波"] || "").trim().slice(0, 80);
+
+  return {
+    id: String(src.id || `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`),
+    title,
+    location,
+    content,
+    stage,
+    visibility,
+    scope,
+    origin,
+    involvedNpcs,
+    fallout,
+    status,
+    stageRounds: Math.max(0, Math.round(Number(src.stageRounds) || 0)),
+    lastStageFloor: Number.isSafeInteger(Number(src.lastStageFloor)) ? Number(src.lastStageFloor) : safeFloor,
+    createdFloor: Number.isSafeInteger(Number(src.createdFloor)) ? Number(src.createdFloor) : safeFloor,
+    settledFloor:
+      status === "settled"
+        ? Number.isSafeInteger(Number(src.settledFloor))
+          ? Number(src.settledFloor)
+          : safeFloor
+        : -1,
+    storyTime: String(src.storyTime || storyTime || "").trim(),
+    createdAt: Number(src.createdAt) || Date.now()
+  };
+}
+
+/**
+ * Normalize a delayed causal echo ("world") or triggerable psychological imprint ("npc").
+ */
+export function normalizeEcho(raw = {}, { storyTime = "", floor = 0 } = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const safeFloor = Number.isSafeInteger(Number(floor)) ? Number(floor) : 0;
+  const rawKind = String(src.kind || src["类"] || "").trim().toLowerCase();
+  const rawOwner = String(src.owner || src["主"] || "").trim();
+  const kind = rawKind === "npc" && rawOwner ? "npc" : "world";
+  const owner = kind === "npc" ? rawOwner : "";
+
+  const originCause = String(src.originCause || src["因"] || "").trim().slice(0, 48);
+  const currentForm = (String(src.currentForm || src["态"] || "").trim() || originCause).slice(0, 56);
+  const finalOrigin = originCause || currentForm.slice(0, 48);
+
+  const rawStage = String(src.stage || "").trim().toLowerCase();
+  const stage = ECHO_STAGES.includes(rawStage) ? rawStage : "dormant";
+  const createdFloor = Number.isSafeInteger(Number(src.createdFloor)) ? Number(src.createdFloor) : safeFloor;
+  const readyFloor = Number.isSafeInteger(Number(src.readyFloor)) ? Number(src.readyFloor) : createdFloor + 5;
+  const lastTriggeredFloor = Number.isSafeInteger(Number(src.lastTriggeredFloor)) ? Number(src.lastTriggeredFloor) : -1;
+  const triggerCount = Math.max(0, Math.round(Number(src.triggerCount) || 0));
+  const revealed =
+    stage === "surfaced" || stage === "healed" || stage === "resolved" ? true : Boolean(src.revealed);
+
+  const rawTriggers = Array.isArray(src.triggers)
+    ? src.triggers
+    : Array.isArray(src["钥"])
+      ? src["钥"]
+      : typeof (src.triggers || src["钥"]) === "string"
+        ? String(src.triggers || src["钥"]).split(/[,，、;；\s]+/)
+        : [];
+  const triggers = Array.from(
+    new Set(rawTriggers.map((t) => String(t || "").trim().slice(0, 10)).filter((t) => t.length >= 2))
+  ).slice(0, 4);
+
+  const evolutionLog = Array.isArray(src.evolutionLog)
+    ? src.evolutionLog.map((x) => String(x || "").trim().slice(0, 64)).filter(Boolean).slice(-4)
+    : [];
+
+  return {
+    id: String(src.id || `ec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`),
+    kind,
+    owner,
+    originCause: finalOrigin,
+    currentForm,
+    evolutionLog,
+    triggers,
+    location: String(src.location || src["地"] || "").trim().slice(0, 24),
+    stage,
+    createdFloor,
+    readyFloor,
+    lastTriggeredFloor,
+    triggerCount,
+    revealed,
+    storyTime: String(src.storyTime || storyTime || "").trim(),
+    createdAt: Number(src.createdAt) || Date.now()
+  };
+}
+
 export function normalizeChatState(raw) {
   const base = createEmptyChatState();
   if (!raw || typeof raw !== "object") return base;
@@ -339,6 +577,14 @@ export function normalizeChatState(raw) {
   if (em.cooldowns && typeof em.cooldowns === "object") {
     for (const [k, v] of Object.entries(em.cooldowns)) {
       if (k && Number.isFinite(Number(v))) cleanCooldowns[k] = Number(v);
+    }
+  }
+  const cleanStreak = {};
+  if (em.inSceneStreak && typeof em.inSceneStreak === "object") {
+    for (const [k, v] of Object.entries(em.inSceneStreak)) {
+      if (k && Number.isFinite(Number(v)) && Number(v) > 0) {
+        cleanStreak[k] = Math.max(1, Math.round(Number(v)));
+      }
     }
   }
   const cleanSecretRepeat = {};
@@ -384,9 +630,20 @@ export function normalizeChatState(raw) {
         knows: Array.isArray(w.ledger?.knows) ? w.ledger.knows : [],
         events: Array.isArray(w.ledger?.events) ? w.ledger.events : []
       },
-      rumors: Array.isArray(w.rumors) ? w.rumors : [],
+      rumors: Array.isArray(w.rumors) ? w.rumors.filter((r) => r && typeof r === "object") : [],
       queue: Array.isArray(w.queue) ? w.queue : [],
-      trends: Array.isArray(w.trends) ? w.trends : [],
+      trends: Array.isArray(w.trends)
+        ? w.trends.map((t) => normalizeWorldTrend(t)).filter((t) => t.content)
+        : [],
+      worldEventMeta: {
+        lastCreateFloor: Number.isSafeInteger(Number(w.worldEventMeta?.lastCreateFloor))
+          ? Number(w.worldEventMeta.lastCreateFloor)
+          : -1,
+        recentSeeds: Array.isArray(w.worldEventMeta?.recentSeeds)
+          ? Array.from(new Set(w.worldEventMeta.recentSeeds.map((x) => String(x || "").trim()).filter(Boolean))).slice(-10)
+          : [],
+        quietTurns: Math.max(0, Math.round(Number(w.worldEventMeta?.quietTurns) || 0))
+      },
       interactions: Array.isArray(w.interactions)
         ? w.interactions
             .filter((it) => it && typeof it === "object" && Array.isArray(it.npcs) && it.npcs.length >= 2 && it.summary)
@@ -438,6 +695,9 @@ export function normalizeChatState(raw) {
               faction: ["正义", "中立", "反派"].includes(c.faction) ? c.faction : ""
             }))
         : [],
+      echoes: Array.isArray(w.echoes)
+        ? w.echoes.map((e) => normalizeEcho(e)).filter((e) => e.originCause && e.currentForm)
+        : [],
       deceased: w.deceased && typeof w.deceased === "object" ? w.deceased : {},
       clockScanHashes: Array.isArray(w.clockScanHashes) ? w.clockScanHashes : [],
       lastStoryDate: String(w.lastStoryDate || ""),
@@ -453,6 +713,7 @@ export function normalizeChatState(raw) {
           ? Array.from(new Set(em.blockedNpcs.map((n) => String(n || "").trim()).filter(Boolean)))
           : [],
         cooldowns: cleanCooldowns,
+        inSceneStreak: cleanStreak,
         lastInScene: Array.isArray(em.lastInScene)
           ? Array.from(new Set(em.lastInScene.map((n) => String(n || "").trim()).filter(Boolean)))
           : [],
@@ -470,6 +731,9 @@ export function normalizeChatState(raw) {
           : [],
         surfacedOutreachIds: Array.isArray(em.surfacedOutreachIds)
           ? Array.from(new Set(em.surfacedOutreachIds.map((x) => String(x || "").trim()).filter(Boolean))).slice(-30)
+          : [],
+        surfacedEventIds: Array.isArray(em.surfacedEventIds)
+          ? Array.from(new Set(em.surfacedEventIds.map((x) => String(x || "").trim()).filter(Boolean))).slice(-40)
           : []
       },
       arcs: Array.isArray(w.arcs)
@@ -535,6 +799,15 @@ export function normalizeChatState(raw) {
             streak: Math.max(0, Math.round(Number(am.recentCoop?.streak) || 0)),
             lastFloor: Number.isSafeInteger(Number(am.recentCoop?.lastFloor)) ? Number(am.recentCoop.lastFloor) : -1
           }
+        };
+      })(),
+      sceneState: (() => {
+        const ss = w.sceneState && typeof w.sceneState === "object" ? w.sceneState : {};
+        return {
+          mode: ["open", "crowded", "intimate_or_sleep", "high_tension"].includes(ss.mode) ? ss.mode : "",
+          doorLocked: Boolean(ss.doorLocked),
+          floor: Number.isSafeInteger(Number(ss.floor)) ? Number(ss.floor) : -1,
+          raw: String(ss.raw || "").trim().slice(0, 24)
         };
       })()
     }

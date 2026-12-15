@@ -5,13 +5,18 @@ import {
   MAX_RELATIONS,
   MAX_RUMORS,
   NPC_ACTIVITY_MODES,
+  NPC_BOND_KINDS,
   NPC_STANCES,
   NPC_TIERS,
   PLUGIN_NAME,
   VERSION,
   WB_FIELD_DEFS,
-  WB_PRESETS
+  WB_PRESETS,
+  WORLD_EVENT_STAGES,
+  WORLD_EVENT_VISIBILITIES,
+  WORLD_FLAVOR_DEFS
 } from "./constants.js";
+import { normalizeEcho, normalizeNpcCircles, normalizeSubjectiveNotes, normalizeWorldTrend } from "./storage.js";
 import {
   fetchModelList,
   getDiagnosticLogs,
@@ -24,6 +29,7 @@ import { getEffectiveSystemPrompt } from "./engine.js";
 import {
   diagnoseEncounterStatus,
   resolveEffectiveInScene,
+  resolveNpcBondKind,
   resolveNpcStance,
   resolveNpcTier,
   trimLedger,
@@ -142,6 +148,8 @@ export function mountUi(host, engine) {
   let focusOutTimer = null;
   let panelNotice = null;
   let noticeTimer = null;
+  let pulseTimer = null;
+  let lastShownPulseId = "";
   const healTimers = [];
   let isOrbDragging = false;
   let clearArmedUntil = 0;
@@ -176,6 +184,13 @@ export function mountUi(host, engine) {
   orb.title = `拖动移动 · 轻点开关 ${PLUGIN_NAME}`;
   orb.innerHTML = `${GLOBE_SVG}<span class="nl4-orb-dot" id="nl4-orb-dot"></span>`;
   root.appendChild(orb);
+
+  // 1.5 Brief 3s Floating World Pulse Toast beside the Orb
+  const orbPulse = document.createElement("div");
+  orbPulse.id = "nl4-orb-pulse";
+  orbPulse.className = "nl4-orb-pulse nl4-hidden";
+  orbPulse.title = "点击查看活世界动态";
+  root.appendChild(orbPulse);
 
   // 2. Draggable & Resizable Book-Ledger Floating Panel
   const panel = document.createElement("div");
@@ -480,6 +495,52 @@ export function mountUi(host, engine) {
     panel.addEventListener("pointercancel", endWinAction);
   }
 
+  const hideOrbPulse = () => {
+    orbPulse.classList.add("nl4-hidden");
+    if (pulseTimer) {
+      clearTimeout(pulseTimer);
+      pulseTimer = null;
+    }
+  };
+
+  const showOrbPulseIfFresh = () => {
+    const s = engine.getSettings();
+    if (s.showFloatingButton === false || s.showOrbPulse === false || isOpen) {
+      hideOrbPulse();
+      return;
+    }
+    const p = engine.getLatestWorldPulse?.();
+    if (!p || !p.id || p.id === lastShownPulseId || !p.text) return;
+    lastShownPulseId = p.id;
+    orbPulse.textContent = p.text;
+    const { vw, vh } = getSafeViewport();
+    const orbLeft = parseFloat(orb.style.left);
+    const orbTop = parseFloat(orb.style.top);
+    const leftVal = Number.isFinite(orbLeft) ? orbLeft : Math.max(0, vw - 48);
+    const topVal = Number.isFinite(orbTop) ? orbTop : Math.round(vh * 0.4);
+    const onLeftSide = dockSide === "left" || (!dockSide && leftVal < vw / 2);
+    orbPulse.style.top = `${clamp(topVal + 8, 12, Math.max(12, vh - 46))}px`;
+    if (onLeftSide) {
+      orbPulse.style.left = `${clamp(leftVal + 54, 10, Math.max(10, vw - 250))}px`;
+      orbPulse.style.right = "";
+    } else {
+      orbPulse.style.left = "";
+      orbPulse.style.right = `${clamp(vw - leftVal + 8, 56, Math.max(56, vw - 20))}px`;
+    }
+    orbPulse.classList.remove("nl4-hidden");
+    if (pulseTimer) clearTimeout(pulseTimer);
+    pulseTimer = setTimeout(() => {
+      pulseTimer = null;
+      orbPulse.classList.add("nl4-hidden");
+    }, 3500);
+  };
+
+  orbPulse.addEventListener("click", () => {
+    hideOrbPulse();
+    activeTab = "world";
+    open();
+  });
+
   const syncOrbStatus = () => {
     const s = engine.getSettings();
     root.dataset.layout = resolveLayout();
@@ -497,10 +558,12 @@ export function mountUi(host, engine) {
         orb.classList.remove("docked-left", "docked-right");
       }
     }
+    showOrbPulseIfFresh();
   };
 
   const open = () => {
     isOpen = true;
+    hideOrbPulse();
     panel.classList.remove("nl4-hidden");
     render();
   };
@@ -752,16 +815,28 @@ export function mountUi(host, engine) {
       chatState.playerAliases = normalizeAliases(splitList(vals.playerAliases));
       return { syncWb: true, msg: "已更新剧情时间与主角坐标" };
     },
-    trend: ({ w, id, vals }) => {
-      const item = (w.trends || []).find((x) => x && x.id === id);
-      if (!item) return null;
+    trend: ({ chatState, w, id, vals }) => {
+      const idx = (w.trends || []).findIndex((x) => x && x.id === id);
+      if (idx < 0) return null;
+      const prev = w.trends[idx];
       const cleanContent = String(vals.content || "").trim();
-      if (!cleanContent) return { warn: "局势内容不能为空" };
-      item.scope = vals.scope === "传闻" ? "传闻" : "公开";
-      item.status = vals.status === "settled" ? "settled" : "active";
-      item.location = String(vals.location || "").trim() || "全域";
-      item.content = cleanContent;
-      return { syncWb: false, msg: "已保存世界近况" };
+      if (!cleanContent) return { warn: "事件进展内容不能为空" };
+      const nextStatus = vals.status === "settled" ? "settled" : "active";
+      w.trends[idx] = normalizeWorldTrend(
+        {
+          ...prev,
+          title: vals.title ?? prev.title,
+          location: String(vals.location || "").trim() || "全域",
+          stage: vals.stage || prev.stage,
+          visibility: vals.visibility || prev.visibility,
+          status: nextStatus,
+          content: cleanContent,
+          fallout: vals.fallout ?? prev.fallout,
+          settledFloor: nextStatus === "settled" ? (prev.settledFloor >= 0 ? prev.settledFloor : 0) : -1
+        },
+        { storyTime: prev.storyTime || chatState?.storyTime || "" }
+      );
+      return { syncWb: false, msg: "已保存活世界事件" };
     },
     clock: ({ w, id, vals }) => {
       const idx = (w.clocks || []).findIndex((x) => x && x.id === id);
@@ -874,11 +949,35 @@ export function mountUi(host, engine) {
         return s;
       });
       return { skipPersist: true, msg: "已保存附加提示词段" };
+    },
+    echo: ({ chatState, w, id, vals }) => {
+      const idx = (w.echoes || []).findIndex((x) => x && x.id === id);
+      if (idx < 0) return null;
+      const prev = w.echoes[idx];
+      const cleanCause = String(vals.originCause || "").trim();
+      const cleanForm = String(vals.currentForm || "").trim();
+      if (!cleanCause || !cleanForm) return { warn: "原事与如今形态不能为空" };
+      w.echoes[idx] = normalizeEcho(
+        {
+          ...prev,
+          kind: vals.kind === "npc" && String(vals.owner || "").trim() ? "npc" : "world",
+          owner: vals.kind === "npc" ? String(vals.owner || "").trim() : "",
+          location: String(vals.location || "").trim(),
+          originCause: cleanCause,
+          currentForm: cleanForm,
+          triggers: vals.triggers || "",
+          stage: vals.stage || prev.stage,
+          revealed: vals.stage === "surfaced" || vals.stage === "healed" || vals.stage === "resolved" ? true : prev.revealed
+        },
+        { storyTime: prev.storyTime || chatState?.storyTime || "" }
+      );
+      return { syncWb: false, msg: "已保存因果余响 / 心底旧印" };
     }
   };
 
   const WORLD_DELETERS = {
     "del-trend": ["trend", (w, id) => { w.trends = (w.trends || []).filter((x) => x.id !== id); }],
+    "del-echo": ["echo", (w, id) => { w.echoes = (w.echoes || []).filter((x) => x && x.id !== id); }],
     "del-knows": ["knows", (w, id) => { if (w.ledger?.knows) w.ledger.knows = w.ledger.knows.filter((k) => k && k.id !== id); }],
     "del-rumor": ["rumor", (w, id) => { w.rumors = (w.rumors || []).filter((r) => r && r.id !== id); }],
     "del-clock": ["clock", (w, id) => { w.clocks = (w.clocks || []).filter((c) => c.id !== id); }],
@@ -1043,6 +1142,12 @@ export function mountUi(host, engine) {
                   ${NPC_ACTIVITY_MODES.map((m) => `<option value="${esc(m)}" ${card["活动模式"] === m ? "selected" : ""}>${esc(m)}</option>`).join("")}
                 </select>
               </label>
+              <label>关系性质
+                <select class="nl4-input" data-edit="关系性质">
+                  <option value="">自动识别${resolveNpcBondKind(card) ? `（当前：${esc(resolveNpcBondKind(card))}）` : ""}</option>
+                  ${NPC_BOND_KINDS.map((b) => `<option value="${esc(b)}" ${card["关系性质"] === b ? "selected" : ""}>${esc(b)}</option>`).join("")}
+                </select>
+              </label>
               <label>位置<input class="nl4-input" data-edit="位置" value="${esc(card["位置"])}"></label>
               <label>当前状态<input class="nl4-input" data-edit="当前状态" value="${esc(card["当前状态"])}"></label>
               <label class="nl4-span-2">当前在做<input class="nl4-input" data-edit="当前在做" value="${esc(card["当前在做"])}"></label>
@@ -1052,6 +1157,8 @@ export function mountUi(host, engine) {
               <label>当前目标<input class="nl4-input" data-edit="当前目标" value="${esc(card["当前目标"])}"></label>
               <label>接下来想做<input class="nl4-input" data-edit="接下来想做" value="${esc(card["接下来想做"])}"></label>
               <label class="nl4-span-2">近期关键事件<textarea class="nl4-textarea" rows="2" data-edit="近期关键事件">${esc(card["近期关键事件"])}</textarea></label>
+              <label class="nl4-span-2">日常小圈子（最多2个，顿号/逗号分隔）<input class="nl4-input" data-edit="圈子" value="${esc((card["圈子"] || []).join("、"))}" placeholder="如：酒馆常客、码头班组"></label>
+              <label class="nl4-span-2">TA 心里怎么记的（每行1条，★开头=极难忘核心记忆，最多4条）<textarea class="nl4-textarea" rows="3" data-edit="主观小记">${esc((card["主观小记"] || []).map((n) => (n.core ? `★${n.text}` : n.text)).join("\n"))}</textarea></label>
               <label>衣着/随身物<input class="nl4-input" data-edit="衣物/随身物" value="${esc(card["衣物/随身物"])}"></label>
               <label>伤势/体力<input class="nl4-input" data-edit="伤势/体力" value="${esc(card["伤势/体力"])}"></label>
               <div class="nl4-span-2 nl4-promise-editor">
@@ -1099,6 +1206,7 @@ export function mountUi(host, engine) {
                 ${inScene.has(name) && !deadInfo ? '<span class="nl4-badge nl4-badge-scene">在场</span>' : ""}
                 ${deadInfo && !hideSpoiler ? '<span class="nl4-badge nl4-badge-dead">已故</span>' : ""}
                 ${!tracked ? '<span class="nl4-badge">已暂停</span>' : ""}
+                ${(card["圈子"] || []).map((c) => `<span class="nl4-badge nl4-circle-tag">🫧 ${esc(c)}</span>`).join("")}
                 ${aliasesStr ? `<span class="nl4-muted">别名：${esc(aliasesStr)}</span>` : ""}
               </div>
               <div class="nl4-row-gap">
@@ -1162,6 +1270,19 @@ export function mountUi(host, engine) {
                   : "—"
               }</dd>
             </dl>
+            ${(() => {
+              const notes = Array.isArray(card["主观小记"]) ? card["主观小记"] : [];
+              if (!notes.length) return "";
+              return `<div class="nl4-diary-box">
+                <div class="nl4-muted" style="font-size:11.5px;margin-bottom:4px"><b>📝 TA 心里怎么记的（第一人称主观印象 · 会随立场变化改口）</b></div>
+                ${notes
+                  .map(
+                    (n) =>
+                      `<div class="nl4-diary-line">${n.core ? '<span class="nl4-badge nl4-ix-trade">★ 铭记</span> ' : ""}${esc(n.text)}</div>`
+                  )
+                  .join("")}
+              </div>`;
+            })()}
           </div>`;
       }
     }
@@ -1199,6 +1320,7 @@ export function mountUi(host, engine) {
     const knows = activeKnowsAll.slice(-15).reverse();
     const queue = (w.queue || []).filter((q) => q.status === "pending");
     const allArcs = Array.isArray(w.arcs) ? w.arcs : [];
+    const echoesAll = Array.isArray(w.echoes) ? w.echoes : [];
     const rumorsAll = Array.isArray(w.rumors) ? w.rumors : [];
     const interactionsAll = Array.isArray(w.interactions) ? w.interactions : [];
 
@@ -1225,7 +1347,8 @@ export function mountUi(host, engine) {
             <button type="button" class="nl4-btn nl4-btn-sm" data-act="edit-entry" data-kind="meta" data-id="global">改</button>
           </div>
           <div class="nl4-jump-bar" aria-label="快捷直达">
-            <button type="button" class="nl4-jump-pill" data-act="jump-sec" data-jump="nl4-sec-trends">🌍 近况 ${trends.length}</button>
+            <button type="button" class="nl4-jump-pill" data-act="jump-sec" data-jump="nl4-sec-trends">🌍 事件 ${trends.length}</button>
+            <button type="button" class="nl4-jump-pill" data-act="jump-sec" data-jump="nl4-sec-echoes">🌒 因果 ${echoesAll.length}</button>
             <button type="button" class="nl4-jump-pill" data-act="jump-sec" data-jump="nl4-sec-clocks">⏳ 命运钟 ${clocks.length}</button>
             <button type="button" class="nl4-jump-pill" data-act="jump-sec" data-jump="nl4-sec-knows">📒 知情 ${activeKnowsAll.length}</button>
             <button type="button" class="nl4-jump-pill" data-act="jump-sec" data-jump="nl4-sec-arcs">🎬 支线 ${allArcs.length}</button>
@@ -1234,36 +1357,48 @@ export function mountUi(host, engine) {
           </div>
         </div>`;
 
+    const stageIcons = { 萌芽: "🌱", 发酵: "🔥", 高潮: "⚡", 尾声: "🌤️" };
     const renderTrendCard = (t, idx) => {
       const tid = ensureEntryId(t, "tr", idx);
+      const curStage = WORLD_EVENT_STAGES.includes(t.stage) ? t.stage : t.status === "settled" ? "尾声" : "发酵";
+      const curVis = WORLD_EVENT_VISIBILITIES.includes(t.visibility) ? t.visibility : t.scope === "传闻" ? "传闻" : "公开";
       if (isEditingEntry("trend", tid)) {
         return `<div class="nl4-card">${renderInlineForm(
           "trend",
           tid,
-          `<label>传播范围<select class="nl4-input" data-entry-field="scope">${renderOpts(["公开", "传闻"], t.scope || "公开")}</select></label>
-           <label>状态<select class="nl4-input" data-entry-field="status">${renderOpts([["active", "活跃"], ["settled", "已平息"]], t.status === "active" ? "active" : "settled")}</select></label>
-           <label class="nl4-span-2">影响区域<input class="nl4-input" data-entry-field="location" value="${esc(t.location || "全域")}"></label>
-           <label class="nl4-span-2">局势内容 *<textarea class="nl4-textarea" rows="2" data-entry-field="content">${esc(t.content || "")}</textarea></label>`
+          `<label>事件标题<input class="nl4-input" data-entry-field="title" value="${esc(t.title || "")}" placeholder="简短标题"></label>
+           <label>影响区域<input class="nl4-input" data-entry-field="location" value="${esc(t.location || "全域")}"></label>
+           <label>当前阶段<select class="nl4-input" data-entry-field="stage">${renderOpts(WORLD_EVENT_STAGES, curStage)}</select></label>
+           <label>可见范围<select class="nl4-input" data-entry-field="visibility">${renderOpts([["暗流", "暗流（仅涉事方知情）"], ["传闻", "传闻（外头悄声议论）"], ["公开", "公开（众人皆知）"]], curVis)}</select></label>
+           <label>状态<select class="nl4-input" data-entry-field="status">${renderOpts([["active", "进行中"], ["settled", "已平息"]], t.status === "active" ? "active" : "settled")}</select></label>
+           <label class="nl4-span-2">当前进展 *<textarea class="nl4-textarea" rows="2" data-entry-field="content">${esc(t.content || "")}</textarea></label>
+           <label class="nl4-span-2">收尾余波（可选）<input class="nl4-input" data-entry-field="fallout" value="${esc(t.fallout || "")}" placeholder="事件结束后留下的影响或传闻"></label>`
         )}</div>`;
       }
+      const stIcon = stageIcons[curStage] || "🌍";
+      const invLine = Array.isArray(t.involvedNpcs) && t.involvedNpcs.length ? ` · 涉事：${esc(t.involvedNpcs.join("、"))}` : "";
+      const stallLine = t.status === "active" && Number(t.stageRounds) > 0 ? ` · 停驻 ${t.stageRounds} 轮` : "";
       return `
         <div class="nl4-card">
           <div class="nl4-card-head">
-            <div><span class="nl4-badge">${esc(t.scope || "公开")}</span> <b>${esc(t.location || "全域")}</b> · ${esc(t.content)}</div>
+            <div><span class="nl4-badge">${stIcon} ${esc(curStage)}</span> <span class="nl4-badge">${esc(curVis)}</span> <b>${esc(t.title || t.location || "世界事件")}</b> <span class="nl4-muted">@${esc(t.location || "全域")}${invLine}${stallLine}</span></div>
             <div class="nl4-row-gap">
+              ${t.status === "active" ? `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="advance-trend" data-id="${esc(tid)}" title="推进到下一阶段或收尾">${curStage === "尾声" ? "收尾" : "推进"}</button>` : ""}
               <button type="button" class="nl4-btn nl4-btn-sm" data-act="edit-entry" data-kind="trend" data-id="${esc(tid)}">改</button>
               <button type="button" class="nl4-btn nl4-btn-sm" data-act="settle-trend" data-id="${esc(tid)}">${t.status === "active" ? "已平息" : "重新激活"}</button>
               <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-trend" data-id="${esc(tid)}">删</button>
             </div>
           </div>
+          <div style="margin-top:4px">${esc(t.content)}</div>
+          ${t.fallout ? `<div class="nl4-muted" style="margin-top:2px;font-size:12px">余波：${esc(t.fallout)}</div>` : ""}
         </div>`;
     };
 
     const trendsHtml = trends.length
       ? trends.map((t, idx) => renderTrendCard(t, idx)).join("")
-      : `<div class="nl4-muted">当前无活跃公共局势。正文发生重大公开事件时会自动随更新记录（0 额外请求），也可手动添加。</div>`;
+      : `<div class="nl4-muted">当前无进行中的世界事件。续写剧情时会自动顺水衍生或远方自生（0 额外请求），也可手动添加。</div>`;
     const settledTrendsHtml = settledTrends.length
-      ? `<details style="margin-top:6px" data-details-id="world-settled-trends"><summary class="nl4-muted" style="cursor:pointer">📜 已平息局势（${settledTrends.length} 条）</summary><div class="nl4-card-list" style="margin-top:6px">${settledTrends.map((t, idx) => renderTrendCard(t, idx + 100)).join("")}</div></details>`
+      ? `<details style="margin-top:6px" data-details-id="world-settled-trends"><summary class="nl4-muted" style="cursor:pointer">📜 已平息世界事件（${settledTrends.length} 条）</summary><div class="nl4-card-list" style="margin-top:6px">${settledTrends.map((t, idx) => renderTrendCard(t, idx + 100)).join("")}</div></details>`
       : "";
 
     const clocksHtml = clocks.length
@@ -1332,12 +1467,43 @@ export function mountUi(host, engine) {
     const arbSummary = w.arbiterMeta?.lastSummary || "";
     const knowsSourceOpts = [["witness", "亲见"], ["rumor", "传闻"], ["peer", "交集"], ["self", "自身"]];
 
+    const selectedFlavors = new Set(Array.isArray(lw.worldFlavors) ? lw.worldFlavors : []);
+    const flavorPanelHtml = `
+      <div class="nl4-box">
+        <div class="nl4-card-head">
+          <h3 class="nl4-h3">🎨 世界风味偏好与活人感（0 额外请求）</h3>
+          <span class="nl4-muted" style="font-size:11.5px">风味最多选 2 个（不选 = 跟随原卡正文）</span>
+        </div>
+        <div class="nl4-flavor-chips" style="margin-top:8px">
+          ${WORLD_FLAVOR_DEFS.map(
+            (f) => `<button type="button" class="nl4-flavor-chip ${selectedFlavors.has(f.key) ? "active" : ""}" data-act="toggle-flavor" data-flavor="${esc(f.key)}" title="${esc(f.hint)}">${esc(f.label)}</button>`
+          ).join("")}
+        </div>
+        <div class="nl4-setting-list" style="margin-top:8px">
+          ${renderToggleRow({ title: "自动创造与推演活世界事件", desc: "0 额外请求：世界会顺水衍生或远方自生事态并分阶段演进与收尾（默认开）", attrs: 'data-lw="worldEventsEnabled"', checked: lw.worldEventsEnabled !== false })}
+          ${renderToggleRow({ title: "延时因果与心底旧印（默认盲盒防剧透）", desc: "0 额外请求：记录大事伏笔并沉睡数轮，撞绳才唤醒演进（支持加深/走偏/治愈；未显露前默认藏起来防剧透）", attrs: 'data-lw="echoesEnabled"', checked: lw.echoesEnabled !== false })}
+          ${renderControlRow({
+            title: "活世界事件推演节奏",
+            desc: "控制后台催推防停滞与自动新起事件的频度（克制最省字数，均衡最稳，热闹更活跃）",
+            controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="worldEventPace">
+              <option value="calm" ${lw.worldEventPace === "calm" ? "selected" : ""}>克制（不抢戏 · 约 4 轮起风）</option>
+              <option value="normal" ${(lw.worldEventPace || "normal") === "normal" ? "selected" : ""}>均衡（推荐 · 约 2 轮推演）</option>
+              <option value="lively" ${lw.worldEventPace === "lively" ? "selected" : ""}>热闹（积极推进与起风）</option>
+            </select>`
+          })}
+          ${renderToggleRow({ title: "本地灵感微风签", desc: "每轮零成本随出一缕天时、闲话与生活小质感，专治后台复读（默认开）", attrs: 'data-lw="breezeEnabled"', checked: lw.breezeEnabled !== false })}
+          ${renderToggleRow({ title: "核心/常驻第一人称主观小记", desc: "记下 TA 带有个人偏见的心里话，支持陈年印象闪回与立场改口（默认开）", attrs: 'data-lw="subjectiveMemoryEnabled"', checked: lw.subjectiveMemoryEnabled !== false })}
+          ${renderToggleRow({ title: "自然离返场生活节奏", desc: "聊够几轮且自己有事办时提醒自然告辞，重逢时带回离场后的小变化（默认开）", attrs: 'data-lw="naturalLeaveEnabled"', checked: lw.naturalLeaveEnabled !== false })}
+        </div>
+      </div>`;
+
     return `
       <div class="nl4-section">
         ${metaBoxHtml}
+        ${flavorPanelHtml}
         <div class="nl4-box" id="nl4-sec-trends">
           <div class="nl4-card-head">
-            <h3 class="nl4-h3">🌍 世界近况（公共局势 · 最多 5 条活跃）</h3>
+            <h3 class="nl4-h3">🌍 活世界事件（自动创造 & 推演 · 0 额外请求）</h3>
             <div class="nl4-row-gap">
               <select class="nl4-input nl4-select-sm" data-lw="playerRole" title="切换主角定位（自动/常规 或 反派/恶役）" style="width:auto">
                 ${renderOpts([["auto", "常规视角"], ["villain", "反派 / 恶役视角"]], lw.playerRole || "auto")}
@@ -1352,13 +1518,90 @@ export function mountUi(host, engine) {
           <div class="nl4-card-list" style="margin-top:8px">${trendsHtml}</div>
           ${settledTrendsHtml}
           ${renderAddDrawer(
-            "＋ 手动添加世界近况",
+            "＋ 手动添加活世界事件",
             "add-trend",
-            "添加世界近况",
-            `<label>影响区域<input class="nl4-input" id="nl4-tr-loc" placeholder="如：商业区 / 王都 / 全域"></label>
-             <label>传播范围<select class="nl4-input" id="nl4-tr-scope">${renderOpts([["公开", "公开公告 / 众人皆知"], ["传闻", "传闻 / 小道消息"]], "公开")}</select></label>
-             <label class="nl4-span-2">局势内容 *<input class="nl4-input" id="nl4-tr-content" placeholder="如：公会发布讨伐悬赏 / 学院宣布休课整修"></label>`,
+            "添加事件",
+            `<label>事件标题<input class="nl4-input" id="nl4-tr-title" placeholder="如：集市限量抢购"></label>
+             <label>影响区域<input class="nl4-input" id="nl4-tr-loc" placeholder="如：商业区 / 王都 / 全域"></label>
+             <label>初始阶段<select class="nl4-input" id="nl4-tr-stage">${renderOpts(WORLD_EVENT_STAGES, "发酵")}</select></label>
+             <label>可见范围<select class="nl4-input" id="nl4-tr-vis">${renderOpts([["公开", "公开（众人皆知）"], ["传闻", "传闻（小道消息）"], ["暗流", "暗流（仅涉事方知情）"]], "公开")}</select></label>
+             <label class="nl4-span-2">事件内容 *<input class="nl4-input" id="nl4-tr-content" placeholder="如：公会发布讨伐悬赏 / 学院宣布休课整修"></label>`,
             "add-trend"
+          )}
+        </div>
+
+        <div class="nl4-box" id="nl4-sec-echoes">
+          <div class="nl4-card-head">
+            <h3 class="nl4-h3">🌒 延时因果与心底旧印（0 额外请求 · 撞绳才醒）</h3>
+            <span class="nl4-muted" style="font-size:11.5px">${lw.godView ? "上帝视角已开：可预览未醒潜伏项" : "默认盲盒防剧透（显露后解锁详情）"}</span>
+          </div>
+          ${(() => {
+            const hiddenWorldCount = echoesAll.filter((e) => e && !e.revealed && e.kind !== "npc").length;
+            const hiddenNpcCount = echoesAll.filter((e) => e && !e.revealed && e.kind === "npc").length;
+            const visibleEchoes = echoesAll.filter((e) => e && (e.revealed || lw.godView));
+            const stageLabels = { dormant: "潜伏中", ripe: "待撞绳", surfaced: "已浮现", healed: "已释怀", resolved: "已翻篇" };
+            const hiddenBanner =
+              !lw.godView && (hiddenWorldCount > 0 || hiddenNpcCount > 0)
+                ? `<div class="nl4-muted" style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(255,255,255,0.03)">🌒 暗中潜伏 <b>${hiddenWorldCount}</b> 道世界因果 · <b>${hiddenNpcCount}</b> 道角色心底旧印（时机成熟会在正文自然浮现，开「上帝视角」可提前查看）</div>`
+                : "";
+            const cardsHtml = visibleEchoes.length
+              ? visibleEchoes
+                  .map((e, idx) => {
+                    const eid = ensureEntryId(e, "ec", idx);
+                    if (isEditingEntry("echo", eid)) {
+                      return `<div class="nl4-card">${renderInlineForm(
+                        "echo",
+                        eid,
+                        `<label>类型<select class="nl4-input" data-entry-field="kind">${renderOpts([["world", "🌍 世界余响（外人滤镜/回旋镖）"], ["npc", "💭 角色心底旧印"]], e.kind || "world")}</select></label>
+                         <label>归属角色（旧印填）<input class="nl4-input" data-entry-field="owner" value="${esc(e.owner || "")}" placeholder="世界余响留空"></label>
+                         <label>阶段<select class="nl4-input" data-entry-field="stage">${renderOpts([["dormant", "潜伏中"], ["ripe", "待撞绳"], ["surfaced", "已浮现"], ["healed", "已释怀"], ["resolved", "已翻篇"]], e.stage || "dormant")}</select></label>
+                         <label>关联地点<input class="nl4-input" data-entry-field="location" value="${esc(e.location || "")}"></label>
+                         <label class="nl4-span-2">触发钥匙（顿号分隔）<input class="nl4-input" data-entry-field="triggers" value="${esc((e.triggers || []).join("、"))}"></label>
+                         <label class="nl4-span-2">当年原事 *<input class="nl4-input" data-entry-field="originCause" value="${esc(e.originCause || "")}"></label>
+                         <label class="nl4-span-2">如今形态 / 演进结果 *<textarea class="nl4-textarea" rows="2" data-entry-field="currentForm">${esc(e.currentForm || "")}</textarea></label>`
+                      )}</div>`;
+                    }
+                    const badge = e.kind === "npc" ? `💭 ${esc(e.owner)}·旧印` : "🌍 世界余响";
+                    const stText = stageLabels[e.stage] || "潜伏中";
+                    const isDone = e.stage === "healed" || e.stage === "resolved";
+                    const evoHtml =
+                      Array.isArray(e.evolutionLog) && e.evolutionLog.length
+                        ? `<div class="nl4-muted" style="font-size:11.5px;margin-top:3px">演进：${esc(e.evolutionLog.join(" → "))}</div>`
+                        : "";
+                    const trigLine =
+                      lw.godView && Array.isArray(e.triggers) && e.triggers.length
+                        ? `<span class="nl4-muted">（钥匙：${esc(e.triggers.join(" / "))}）</span>`
+                        : "";
+                    return `<div class="nl4-card">
+                      <div class="nl4-card-head">
+                        <div><span class="nl4-badge">${badge}</span> <span class="nl4-badge">${esc(stText)}</span>${e.location ? ` <span class="nl4-muted">@${esc(e.location)}</span>` : ""} ${trigLine}</div>
+                        <div class="nl4-row-gap">
+                          ${!isDone ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="resolve-echo" data-id="${esc(eid)}">翻篇</button>` : ""}
+                          <button type="button" class="nl4-btn nl4-btn-sm" data-act="edit-entry" data-kind="echo" data-id="${esc(eid)}">改</button>
+                          <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-echo" data-id="${esc(eid)}">删</button>
+                        </div>
+                      </div>
+                      <div style="margin-top:4px"><span class="nl4-muted">因：</span>${esc(e.originCause)} → <b>现：</b>${esc(e.currentForm)}</div>
+                      ${evoHtml}
+                    </div>`;
+                  })
+                  .join("")
+              : !hiddenBanner
+                ? `<div class="nl4-muted" style="margin-top:6px">暂无因果余响或心底旧印。当剧情出现重大抉择或冲击时会自动埋下，静候十来轮后拐着弯兑现。</div>`
+                : "";
+            return `${hiddenBanner}<div class="nl4-card-list" style="margin-top:6px">${cardsHtml}</div>`;
+          })()}
+          ${renderAddDrawer(
+            "＋ 手动埋下因果 / 旧印",
+            "add-echo",
+            "埋下余响",
+            `<label>类型<select class="nl4-input" id="nl4-ec-kind"><option value="world">🌍 世界余响（外人滤镜/回旋镖）</option><option value="npc">💭 角色心底旧印</option></select></label>
+             <label>归属角色（旧印填）<input class="nl4-input" id="nl4-ec-owner" placeholder="世界余响留空"></label>
+             <label>触发钥匙（顿号分隔）<input class="nl4-input" id="nl4-ec-triggers" placeholder="如：帮忙、货款、商业街"></label>
+             <label>关联地点<input class="nl4-input" id="nl4-ec-loc" placeholder="可选"></label>
+             <label class="nl4-span-2">当年原事 *<input class="nl4-input" id="nl4-ec-cause" placeholder="如：在集市当众揭穿了摊主的短斤少两"></label>
+             <label class="nl4-span-2">潜伏/初始心态（可选）<input class="nl4-input" id="nl4-ec-form" placeholder="留空则沿用原事"></label>`,
+            "add-echo"
           )}
         </div>
 
@@ -1587,10 +1830,15 @@ export function mountUi(host, engine) {
                        <label class="nl4-span-2">传闻内容 *<textarea class="nl4-textarea" rows="2" data-entry-field="content">${esc(r.content || "")}</textarea></label>`
                     );
                   }
-                  const tag = r.isSecret ? "暗消息" : surfacedSet.has(rid) ? "已入正文" : "待渗入";
+                  const tag = r.faded ? "已淡" : r.isSecret ? "暗消息" : surfacedSet.has(rid) ? "已入正文" : "待渗入";
+                  const tierLabel = r.tier || ((Number(r.hops) || 0) >= 2 ? "街巷热议" : Number(r.hops) === 1 ? "圈内谈资" : "耳语");
                   const heardCount = Array.isArray(r.heardBy) ? r.heardBy.length : 0;
-                  return `<div class="nl4-mini-item">
-                    <div class="nl4-mini-body"><span class="nl4-badge">${esc(tag)}</span> ${r.location ? `<b>@${esc(r.location)}</b> ` : ""}${esc(r.content)} <span class="nl4-muted">（已传 ${esc(r.hops || 0)} 跳 / ${esc(heardCount)} 人知晓）</span></div>
+                  const rawLine =
+                    r.rawFact && r.rawFact !== r.content
+                      ? `<div class="nl4-muted" style="font-size:11.5px;margin-top:2px">原事：${esc(r.rawFact)}</div>`
+                      : "";
+                  return `<div class="nl4-mini-item"${r.faded ? ' style="opacity:0.65"' : ""}>
+                    <div class="nl4-mini-body"><span class="nl4-badge">${esc(tag)}</span> <span class="nl4-badge nl4-rumor-tier">${esc(tierLabel)}</span> ${r.location ? `<b>@${esc(r.location)}</b> ` : ""}${esc(r.content)} <span class="nl4-muted">（已传 ${esc(r.hops || 0)} 跳 / ${esc(heardCount)} 人知晓）</span>${rawLine}</div>
                     <div class="nl4-mini-actions">
                       <button type="button" class="nl4-btn nl4-btn-sm" data-act="edit-entry" data-kind="rumor" data-id="${esc(rid)}">改</button>
                       <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-rumor" data-id="${esc(rid)}">删</button>
@@ -1616,10 +1864,21 @@ export function mountUi(host, engine) {
           <b>📜 NPC 幕后交互簿与关系网（非聊天 · 动作/交易/冲突/赠物与余波 · 0 额外请求）</b>
           ${(() => {
             const rels = Array.isArray(w.relations) ? w.relations : [];
+            const circleGroups = new Map();
+            for (const [nName, nCard] of Object.entries(chatState.npcs || {})) {
+              for (const cName of nCard?.["圈子"] || []) {
+                if (!circleGroups.has(cName)) circleGroups.set(cName, []);
+                circleGroups.get(cName).push(nName);
+              }
+            }
+            const circlesHtml = circleGroups.size
+              ? `<div class="nl4-card" style="margin-bottom:6px"><div class="nl4-muted" style="font-size:11.5px;margin-bottom:3px"><b>🫧 活跃日常小圈子</b></div>${Array.from(circleGroups.entries()).map(([cName, members]) => `<div><span class="nl4-badge nl4-circle-tag">${esc(cName)}</span> ${esc(members.join("、"))}</div>`).join("")}</div>`
+              : "";
             const hasEditingRel = Boolean(editingEntry && editingEntry.kind === "relation");
             return `<details style="margin-top:8px" data-details-id="world-relations" ${hasEditingRel ? "open" : ""}>
-              <summary class="nl4-muted" style="cursor:pointer">🕸️ 人物关系网（${rels.length} 对 · 可增改删）</summary>
+              <summary class="nl4-muted" style="cursor:pointer">🕸️ 人物关系网与小圈子（${rels.length} 对关系 · ${circleGroups.size} 个圈子 · 可增改删）</summary>
               <div class="nl4-card-list" style="margin-top:6px">
+                ${circlesHtml}
                 ${
                   rels.length
                     ? rels
@@ -2011,7 +2270,7 @@ export function mountUi(host, engine) {
                 <option value="hardcore" ${lw.worldFriction === "hardcore" ? "selected" : ""}>硬核（高阻力 · 主动布局与代价）</option>
               </select>`
             })}
-            ${renderToggleRow({ title: "启用轻量「世界近况」（0 额外请求）", desc: "记录封城/天灾/祭典等公共大事并同轮喂给幕后 NPC，保持大环境连贯", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
+            ${renderToggleRow({ title: "启用活世界事件与公共局势（0 额外请求）", desc: "支持世界事件自动创造、分阶段推演、余波转传闻及环境判词注入（暗流自动隔离防全知）", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
             ${renderControlRow({
               title: "🎭 离场群像自动推演（0 正文防全知）",
               desc: "满足离场人数门槛（≥2 核心 或 ≥1 核心+2 常驻）且剧情推进时，主更新专注在场，离场角色交由独立无正文群像推演，绝不重复覆盖",
@@ -2086,16 +2345,38 @@ export function mountUi(host, engine) {
             ).join("")}
           </div>
           <details style="margin-top:10px">
-            <summary class="nl4-muted" style="cursor:pointer">👁️ 预览当前注入给主模型的内容（总计约 ${esc(preview.totalTokens)} Token）</summary>
+            <summary class="nl4-muted" style="cursor:pointer">👁️ 预览当前注入给主模型的内容（总计约 ${esc(preview?.totalTokens || 0)} Token）</summary>
             <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px">
-              <div class="nl4-muted"><b>通道 A · 世界书条目：</b>${preview.worldbookActive ? "已启用" : "未启用（已走通道 B1 原生兜底）"}</div>
-              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview.worldbookText || "（当前无世界书条目输出）")}</pre>
+              <div class="nl4-muted"><b>通道 A · 世界书条目：</b>${preview?.worldbookActive ? "已启用" : "未启用（已走通道 B1 原生兜底）"}</div>
+              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview?.worldbookText || "（当前无世界书条目输出）")}</pre>
               <div class="nl4-muted"><b>通道 B1 · 背景直注（Depth ${esc(wb.injectDepth ?? 3)}）：</b></div>
-              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview.nativeInjectionText || "（当前无额外背景注入内容）")}</pre>
-              <div class="nl4-muted"><b>通道 B2 · 本轮演出直注（Depth ${esc(preview.stageDepth ?? 1)}${preview.stageActive ? "" : " · 已关闭"}）：</b></div>
-              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview.stageInjectionText || "（当前无在场暗剧本或命中偶遇）")}</pre>
+              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview?.nativeInjectionText || "（当前无额外背景注入内容）")}</pre>
+              <div class="nl4-muted"><b>通道 B2 · 本轮演出直注（Depth ${esc(preview?.stageDepth ?? 1)}${preview?.stageActive ? "" : " · 已关闭"}）：</b></div>
+              <pre class="nl4-card nl4-pre" style="margin:0;max-height:130px;overflow:auto;font-size:11.5px">${esc(preview?.stageInjectionText || "（当前无在场暗剧本或命中偶遇）")}</pre>
             </div>
           </details>
+          ${(() => {
+            const diag = preview && typeof preview === "object" ? preview.stageDiagnostics : null;
+            if (!diag) return "";
+            const inSceneStr = diag.inScene?.length ? diag.inScene.join("、") : "暂无";
+            const cardsHtml = diag.disabledReason
+              ? `<div class="nl4-muted">${esc(diag.disabledReason)}</div>`
+              : diag.activeCards?.length
+                ? `<ul style="margin:4px 0 0 18px;padding:0;font-size:12px">${diag.activeCards.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>`
+                : `<div class="nl4-muted" style="font-size:12px">本轮无额外演出提醒，按角色档案正常推进</div>`;
+            const deferredHtml = diag.deferredItems?.length
+              ? `<ul style="margin:4px 0 0 18px;padding:0;font-size:12px">${diag.deferredItems.map((d) => `<li><b>${esc(d.npc)}</b>：${esc(d.reason)}</li>`).join("")}</ul>`
+              : `<div class="nl4-muted" style="font-size:12px">暂无被暂缓的角色</div>`;
+            return `
+            <details data-details-id="stage-diag" style="margin-top:8px" ${persistedOpenDetails.has("stage-diag") ? "open" : ""}>
+              <summary class="nl4-muted" style="cursor:pointer">🔍 下轮出牌透明板（看清插件准备递什么、拦了谁）</summary>
+              <div class="nl4-card" style="margin-top:6px;display:flex;flex-direction:column;gap:8px;font-size:12px">
+                <div><b>当前场景：</b>${esc(diag.sceneLabel)}（${esc(diag.sceneSource)}）${diag.doorLocked ? " · 🔒 房门反锁" : ""} ｜ <b>同场：</b>${esc(inSceneStr)}</div>
+                <div><b>下一轮准备递给正文的牌：</b>${cardsHtml}</div>
+                <div><b>本轮暂缓 / 未触发的角色：</b>${deferredHtml}</div>
+              </div>
+            </details>`;
+          })()}
         </div>
 
         <div class="nl4-box">
@@ -2110,6 +2391,7 @@ export function mountUi(host, engine) {
             ${renderControlRow({ title: "读取最近回复条数", desc: "每次后台更新附带最近几楼 AI 回复作为上下文（1~6 条）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="6" data-setting-num="recentReplyCount" value="${esc(settings.recentReplyCount)}">` })}
             ${renderToggleRow({ title: "显示屏幕悬浮「小地球」图标", desc: "关闭后仍可从酒馆魔法棒菜单或扩展设置里打开浮窗", attrs: 'data-setting="showFloatingButton"', checked: settings.showFloatingButton !== false })}
             ${renderToggleRow({ title: "悬浮「小地球」贴边半隐藏", desc: "闲置时自动半隐藏在屏幕左右边缘只露出一点不挡正文，轻点或拖动即滑出", attrs: 'data-setting="orbAutoHideEdge"', checked: settings.orbAutoHideEdge !== false })}
+            ${renderToggleRow({ title: "悬浮球旁飘过极轻世界快报", desc: "后台刚生出世界事件或场外交集时，在悬浮球旁闪过 1 行 3 秒小提示（不占正文）", attrs: 'data-setting="showOrbPulse"', checked: settings.showOrbPulse !== false })}
             ${renderControlRow({
               title: "面板布局模式",
               desc: "自动模式在手机窄屏下启用「左人右信息」紧凑双栏，电脑端保持完整手账布局",
@@ -2324,7 +2606,8 @@ export function mountUi(host, engine) {
     if (act === "add-promise-row") {
       const listEl = panel.querySelector("#nl4-promise-list");
       if (listEl) {
-        listEl.insertAdjacentHTML("beforeend", renderPromiseRowHtml({ 状态: "进行中" }));
+        listEl.insertAdjacentHTML("afterbegin", renderPromiseRowHtml({ 状态: "进行中" }));
+        listEl.querySelector('.nl4-promise-row [data-p-field="内容"]')?.focus?.();
       }
       return;
     }
@@ -2361,6 +2644,16 @@ export function mountUi(host, engine) {
         });
       }
       fields["未完成事项"] = promiseList;
+      if (fields["圈子"] !== undefined) {
+        fields["圈子"] = normalizeNpcCircles(fields["圈子"]);
+      }
+      if (fields["主观小记"] !== undefined) {
+        const st = engine.getChatState();
+        fields["主观小记"] = normalizeSubjectiveNotes(fields["主观小记"], {
+          storyTime: st.storyTime || "",
+          floor: st.lastProcessedFloor || 0
+        });
+      }
       if (fields.tier && fields.tier !== prevTier) {
         fields.tierLocked = true;
       }
@@ -2374,6 +2667,29 @@ export function mountUi(host, engine) {
     }
 
     if (act === "toggle-npc") return await engine.toggleNpcTracked(actBtn.dataset.npc);
+    if (act === "toggle-flavor") {
+      const fKey = String(actBtn.dataset.flavor || "").trim();
+      if (!fKey) return;
+      const curList = Array.isArray(engine.getSettings().livingWorld?.worldFlavors)
+        ? [...engine.getSettings().livingWorld.worldFlavors]
+        : [];
+      if (curList.includes(fKey)) {
+        engine.updateSettings((s) => {
+          s.livingWorld.worldFlavors = (s.livingWorld.worldFlavors || []).filter((k) => k !== fKey);
+          return s;
+        });
+      } else if (curList.length >= 2) {
+        notify("warn", "最多同时选择 2 种世界风味，请先取消 1 个");
+        return;
+      } else {
+        engine.updateSettings((s) => {
+          s.livingWorld.worldFlavors = [...(s.livingWorld.worldFlavors || []), fKey].slice(0, 2);
+          return s;
+        });
+      }
+      await engine.persistState(null, false).catch(() => {});
+      return;
+    }
     if (act === "set-stance") {
       const targetNpc = actBtn.dataset.npc || "";
       const nextStance = actBtn.dataset.stance || "";
@@ -2448,22 +2764,81 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "add-echo") {
+      const originCause = panel.querySelector("#nl4-ec-cause")?.value?.trim();
+      if (!originCause) return notify("warn", "请填写当年原事");
+      const kind = panel.querySelector("#nl4-ec-kind")?.value === "npc" ? "npc" : "world";
+      const owner = panel.querySelector("#nl4-ec-owner")?.value?.trim() || "";
+      if (kind === "npc" && !owner) return notify("warn", "角色心底旧印请填写归属角色名");
+      const chatState = engine.getChatState();
+      if (!Array.isArray(chatState.world.echoes)) chatState.world.echoes = [];
+      chatState.world.echoes.unshift(
+        normalizeEcho(
+          {
+            kind,
+            owner,
+            originCause,
+            currentForm: panel.querySelector("#nl4-ec-form")?.value?.trim() || originCause,
+            triggers: panel.querySelector("#nl4-ec-triggers")?.value?.trim() || "",
+            location: panel.querySelector("#nl4-ec-loc")?.value?.trim() || "",
+            stage: "dormant",
+            revealed: false
+          },
+          { storyTime: chatState.storyTime || "", floor: Math.max(0, chatState.lastProcessedFloor || 0) }
+        )
+      );
+      await engine.persistState(null, false);
+      notify("success", "已埋下延时因果 / 心底旧印");
+      return;
+    }
+    if (act === "resolve-echo") {
+      const e = (engine.getChatState().world.echoes || []).find((x) => x && x.id === actBtn.dataset.id);
+      if (e) {
+        e.stage = "resolved";
+        e.revealed = true;
+        await engine.persistState(null, false);
+      }
+      return;
+    }
+
     if (act === "add-trend") {
       const content = panel.querySelector("#nl4-tr-content")?.value?.trim();
-      if (!content) return notify("warn", "请填写世界近况内容");
+      if (!content) return notify("warn", "请填写活世界事件内容");
       upsertWorldTrend(engine.getChatState(), {
+        title: panel.querySelector("#nl4-tr-title")?.value?.trim() || "",
         location: panel.querySelector("#nl4-tr-loc")?.value?.trim() || "全域",
-        scope: panel.querySelector("#nl4-tr-scope")?.value || "公开",
+        stage: panel.querySelector("#nl4-tr-stage")?.value || "发酵",
+        visibility: panel.querySelector("#nl4-tr-vis")?.value || "公开",
+        origin: "manual",
         content
       });
       await engine.persistState(null, false);
-      notify("success", "已添加世界近况");
+      notify("success", "已添加活世界事件");
+      return;
+    }
+    if (act === "advance-trend") {
+      const t = (engine.getChatState().world.trends || []).find((x) => x && x.id === actBtn.dataset.id);
+      if (t) {
+        const curIdx = WORLD_EVENT_STAGES.indexOf(t.stage || "发酵");
+        if (t.status === "settled") return;
+        if (curIdx >= WORLD_EVENT_STAGES.length - 1) {
+          t.status = "settled";
+          t.stage = "尾声";
+          if (!t.fallout) t.fallout = "此事已顺势收尾";
+        } else {
+          t.stage = WORLD_EVENT_STAGES[Math.max(0, curIdx) + 1];
+        }
+        t.stageRounds = 0;
+        await engine.persistState(null, false);
+      }
       return;
     }
     if (act === "settle-trend") {
       const t = (engine.getChatState().world.trends || []).find((x) => x.id === actBtn.dataset.id);
       if (t) {
         t.status = t.status === "active" ? "settled" : "active";
+        if (t.status === "settled") t.stage = "尾声";
+        t.stageRounds = 0;
         await engine.persistState(null, false);
       }
       return;
@@ -3234,6 +3609,10 @@ export function mountUi(host, engine) {
       if (noticeTimer) {
         clearTimeout(noticeTimer);
         noticeTimer = null;
+      }
+      if (pulseTimer) {
+        clearTimeout(pulseTimer);
+        pulseTimer = null;
       }
       while (healTimers.length) {
         clearTimeout(healTimers.pop());
