@@ -169,6 +169,32 @@
   box-shadow: 0 0 6px var(--nl4-accent);
 }
 
+.nl4-orb-pulse {
+  position: fixed;
+  z-index: 9998;
+  max-width: 240px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: auto;
+  background: var(--nl4-surface, #1e232c);
+  color: var(--nl4-text, #f3efe6);
+  border: 1px solid var(--nl4-accent, rgba(229, 168, 87, 0.45));
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  transition: opacity 0.28s ease, transform 0.28s ease;
+}
+
+.nl4-orb-pulse.nl4-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(4px);
+}
+
 /* ===== Bifa-style GPU-Draggable Book-Ledger Floating Panel ===== */
 .nl4-panel {
   position: fixed;
@@ -1469,4 +1495,52 @@ select.nl4-input:focus {
 
 .nl4-root[data-layout="mobile"] .nl4-btn-sm {
   min-height: 28px;
+}
+
+/* Liveliness v4.6: world flavors, subjective diary & circle/rumor badges */
+.nl4-flavor-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nl4-flavor-chip {
+  border: 1px solid var(--nl4-line);
+  background: var(--nl4-surface-2);
+  color: var(--nl4-ink-soft);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.nl4-flavor-chip.active {
+  background: var(--nl4-accent-soft);
+  color: var(--nl4-ink);
+  border-color: var(--nl4-accent);
+  font-weight: 600;
+}
+
+.nl4-circle-tag {
+  background: rgba(92, 184, 178, 0.16);
+  border-color: rgba(92, 184, 178, 0.42);
+}
+
+.nl4-rumor-tier {
+  opacity: 0.9;
+}
+
+.nl4-diary-box {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--nl4-line);
+  background: var(--nl4-surface-2);
+}
+
+.nl4-diary-line {
+  font-size: 12.5px;
+  line-height: 1.48;
+  padding: 2px 0;
 }
