@@ -93,6 +93,37 @@ export const ISOLATED_MODES = ["off", "core", "all"];
 export const WORLD_EVENT_STAGES = ["萌芽", "发酵", "高潮", "尾声"];
 export const WORLD_EVENT_VISIBILITIES = ["暗流", "传闻", "公开"];
 export const WORLD_EVENT_PACES = ["calm", "normal", "lively"];
+export const STAGE_INJECT_PACES = ["normal", "restrained", "off"];
+export const SETTINGS_PRESET_DEFS = [
+  {
+    key: "coexist",
+    icon: "🌿",
+    label: "轻量共存",
+    tag: "多插件推荐",
+    desc: "极简字段防撞车 · 隔 2 轮更新 · 仅关键时刻出牌"
+  },
+  {
+    key: "balanced",
+    icon: "⚖️",
+    label: "标准平衡",
+    tag: "单插件默认",
+    desc: "全量档案 · 每轮更新 · 活世界与省流兼顾"
+  },
+  {
+    key: "ensemble",
+    icon: "🎭",
+    label: "群像大戏",
+    tag: "强后台生态",
+    desc: "高频活世界 · 自动离场群像 · 支线更热闹"
+  },
+  {
+    key: "silent",
+    icon: "🧊",
+    label: "静默后台",
+    tag: "零打扰正文",
+    desc: "纯面板记录与后台演活世界，不往正文插嘴"
+  }
+];
 export const MAX_WORLD_ECHOES = 4;
 export const MAX_NPC_ECHOES_PER_NPC = 2;
 export const ECHO_STAGES = ["dormant", "ripe", "surfaced", "healed", "resolved"];
@@ -175,6 +206,7 @@ export function createDefaultSettings() {
       maxActiveWorldEvents: 3, // 1..5 active auto-created/tracked world events
       secretScriptEnabled: true, // Inject in-scene NPCs' hidden plans as actor subtext (max 3, Show Don't Tell)
       stageInjectEnabled: true, // Dedicated depth=1 stage channel for OOC-subordinate actor subtext & encounters
+      stageInjectPace: "normal", // "normal" | "restrained" | "off"
       stageInjectDepth: 1,
       stageInjectRole: "system", // "system" | "user"
       npcInteractionsEnabled: true, // 0-extra-request off-stage NPC-to-NPC interactions

@@ -4818,7 +4818,10 @@ export function commitSurfacedProseHints(chatState, { lastAmbientHint = null, tr
  * so engine can commit surfaced markers cleanly on the next runUpdateTurn.
  */
 export function buildStagePromptInjectionDetailed(chatState, settings, context = {}) {
-  if (!settings?.enabled || !settings?.livingWorld?.enabled || settings.livingWorld?.stageInjectEnabled === false) {
+  const stagePace =
+    settings?.livingWorld?.stageInjectPace ||
+    (settings?.livingWorld?.stageInjectEnabled === false ? "off" : "normal");
+  if (!settings?.enabled || !settings?.livingWorld?.enabled || settings.livingWorld?.stageInjectEnabled === false || stagePace === "off") {
     return { text: "", ambientHint: null, triggeredEchoIds: [] };
   }
   const recentReply = String(context.recentReply || "");
@@ -4866,9 +4869,11 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       const card = chatState.npcs?.[name];
       if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
       const stance = resolveNpcStance(card);
+      const hasDir = Boolean(String(card.playerDirective || "").trim());
+      if (stagePace === "restrained" && stance === "戒备" && !hasDir) continue;
       const nuance = describeRelationshipNuance(card);
       const nuanceSuffix = nuance.label ? `（当前微妙状态：${nuance.label}）` : "";
-      const directiveYield = String(card.playerDirective || "").trim()
+      const directiveYield = hasDir
         ? "若与下方玩家嘱咐方向冲突，优先顺玩家嘱咐自然过渡。"
         : "";
       if (stance === "敌对") {
@@ -5153,10 +5158,13 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   }
 
   // Pick at most 2 spotlight items, preferring 2 distinct NPCs first so one character never hogs everything
-  spotlightCandidates.sort((a, b) => b.priority - a.priority);
+  // In "restrained" pace (multi-plugin coexistence), only high-signal beats (priority >= 88: playerDirective, arc handover, manual edits, reunion, triggered echo) surface.
+  const eligibleSpotlights =
+    stagePace === "restrained" ? spotlightCandidates.filter((x) => (Number(x.priority) || 0) >= 88) : spotlightCandidates;
+  eligibleSpotlights.sort((a, b) => b.priority - a.priority);
   const pickedSpotlight = [];
   const usedSpotlightNpcs = new Set();
-  for (const item of spotlightCandidates) {
+  for (const item of eligibleSpotlights) {
     if (pickedSpotlight.length >= 2) break;
     if (item.npc && !usedSpotlightNpcs.has(item.npc)) {
       pickedSpotlight.push(item);
@@ -5164,7 +5172,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     }
   }
   if (pickedSpotlight.length < 2) {
-    for (const item of spotlightCandidates) {
+    for (const item of eligibleSpotlights) {
       if (pickedSpotlight.length >= 2) break;
       if (!pickedSpotlight.includes(item)) pickedSpotlight.push(item);
     }
@@ -5202,7 +5210,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   const encounter = useUrgentClockSlot ? null : rawEncounter;
 
   // 4. Channels 4A / 4B / 5(rumor) / 3: Off-stage prose hint ONLY when neither encounter nor urgent world clock occupies Slot 3
-  const ambientHint =
+  const rawAmbientHint =
     !hasOoc && !isContinue && !encounter && !useUrgentClockSlot
       ? selectAmbientProseHint(chatState, settings, {
           inSceneNames: inScene,
@@ -5211,6 +5219,12 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
           playerLocation: chatState.playerLocation || ""
         })
       : null;
+  const ambientHint =
+    stagePace === "restrained"
+      ? rawAmbientHint && (rawAmbientHint.urgent || rawAmbientHint.kind === "delayed_echo")
+        ? rawAmbientHint
+        : null
+      : rawAmbientHint;
 
   if (
     !stanceLockLines.length &&
@@ -5401,11 +5415,15 @@ export function buildStageDiagnostics(chatState, settings, context = {}) {
     keyword: "关键词兜底"
   };
 
+  const stagePace =
+    settings?.livingWorld?.stageInjectPace ||
+    (settings?.livingWorld?.stageInjectEnabled === false ? "off" : "normal");
   const base = {
     inScene,
     sceneMode: sceneCtx.mode,
     sceneLabel: sceneLabelMap[sceneCtx.mode] || "日常公开",
     sceneSource: sourceLabelMap[sceneCtx.source] || "关键词兜底",
+    stagePaceLabel: stagePace === "restrained" ? "克制（仅关键时刻）" : stagePace === "off" ? "已关闭" : "标准",
     doorLocked: Boolean(sceneCtx.doorLocked),
     disabledReason: "",
     activeCards: [],
@@ -5413,7 +5431,7 @@ export function buildStageDiagnostics(chatState, settings, context = {}) {
     relationshipSummary: []
   };
 
-  if (!settings?.enabled || !settings?.livingWorld?.enabled || settings.livingWorld?.stageInjectEnabled === false) {
+  if (!settings?.enabled || !settings?.livingWorld?.enabled || settings.livingWorld?.stageInjectEnabled === false || stagePace === "off") {
     base.disabledReason = !settings?.enabled
       ? "插件总开关已关闭"
       : !settings?.livingWorld?.enabled

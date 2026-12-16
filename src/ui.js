@@ -9,6 +9,7 @@ import {
   NPC_STANCES,
   NPC_TIERS,
   PLUGIN_NAME,
+  SETTINGS_PRESET_DEFS,
   VERSION,
   WB_FIELD_DEFS,
   WB_PRESETS,
@@ -150,6 +151,7 @@ export function mountUi(host, engine) {
   let panelNotice = null;
   let noticeTimer = null;
   let pulseTimer = null;
+  let deferredPersistTimer = null;
   let lastShownPulseId = "";
   const healTimers = [];
   let isOrbDragging = false;
@@ -707,6 +709,157 @@ export function mountUi(host, engine) {
       suppressSubRender = false;
     }
     refreshFootAndOrb();
+  };
+
+  const FREQ_SLIDER_GRADS = [
+    "linear-gradient(90deg, #6b7280, #94a3b8)",
+    "linear-gradient(90deg, #4b86b4, #7cc4e8)",
+    "linear-gradient(90deg, #cf8e38, #f0c26b)",
+    "linear-gradient(90deg, #d6623d, #f49b56)"
+  ];
+  const FREQ_RAIL_GRAD = "linear-gradient(90deg, #64748b 0%, #4b86b4 34%, #e5a857 68%, #e06d44 100%)";
+  const FREQ_KNOB_COLORS = ["#94a3b8", "#6cb8e6", "#e5a857", "#e8764c"];
+  const INTERVAL_SLIDER_GRADS = [
+    "linear-gradient(90deg, #d89b48, #f0c26b)",
+    "linear-gradient(90deg, #7fb069, #a8d08d)",
+    "linear-gradient(90deg, #4b9c8e, #79cbb8)",
+    "linear-gradient(90deg, #4b86b4, #7cc4e8)",
+    "linear-gradient(90deg, #4b86b4, #7cc4e8)"
+  ];
+  const INTERVAL_RAIL_GRAD = "linear-gradient(90deg, #e5a857 0%, #82b366 34%, #4b9c8e 68%, #5b9bd5 100%)";
+  const INTERVAL_KNOB_COLORS = ["#e5a857", "#82b366", "#4b9c8e", "#5b9bd5", "#4b86b4"];
+  const INTERVAL_LABELS = [
+    "每 1 轮自动更新（实时跟进）",
+    "每 2 轮自动更新（省流防撞车）",
+    "每 3 轮自动更新（轻量慢推）",
+    "每 4 轮自动更新（低频省流）",
+    "每 5 轮自动更新（极简省流）"
+  ];
+
+  const syncRangeTrackVisual = (inputEl, val, minVal, maxVal, grads, knobColors = []) => {
+    if (!inputEl) return;
+    const span = Math.max(1, maxVal - minVal);
+    const idx = Math.max(0, Math.min(grads.length - 1, Math.round(val - minVal)));
+    const pct = Math.max(0, Math.min(100, Math.round(((val - minVal) / span) * 100)));
+    const grad = grads[idx] || grads[0];
+    const knobColor = knobColors[idx] || "";
+    if (inputEl.style?.setProperty) {
+      inputEl.style.setProperty("--nl4-pct", `${pct}%`);
+      inputEl.style.setProperty("--nl4-grad", grad);
+    }
+    const box = inputEl.closest?.(".nl4-range-box");
+    const fillEl = box?.querySelector?.(".nl4-range-fill");
+    if (fillEl?.style) {
+      const clipVal = `inset(0 ${100 - pct}% 0 0 round 999px)`;
+      fillEl.style.clipPath = clipVal;
+      fillEl.style.webkitClipPath = clipVal;
+    }
+    const knobEl = box?.querySelector?.(".nl4-range-knob");
+    if (knobEl?.style) {
+      knobEl.style.left = `${pct}%`;
+      if (knobColor) knobEl.style.borderColor = knobColor;
+    }
+  };
+
+  const detectActiveSettingsPreset = (s) => {
+    if (!s || typeof s !== "object") return "";
+    const lw = s.livingWorld || {};
+    const wb = s.worldbook || {};
+    const pace = lw.stageInjectPace || (lw.stageInjectEnabled === false ? "off" : "normal");
+    if ((!lw.stageInjectEnabled || pace === "off") && wb.writeTarget === "off") return "silent";
+    if (wb.injectMode === "minimal" && pace === "restrained") return "coexist";
+    if ((lw.arbiterMode || "off") !== "off" && lw.arcIntensity === "lively") return "ensemble";
+    if (
+      wb.injectMode === "full" &&
+      pace === "normal" &&
+      (lw.arbiterMode || "off") === "off" &&
+      (s.autoUpdateInterval ?? 1) === 1
+    ) {
+      return "balanced";
+    }
+    return "";
+  };
+
+  const refreshPresetCardHighlight = () => {
+    if (!isOpen) return;
+    const activePreset = detectActiveSettingsPreset(engine.getSettings());
+    for (const cardBtn of panel.querySelectorAll('[data-act="apply-settings-preset"]')) {
+      cardBtn.classList.toggle("active", cardBtn.dataset.preset === activePreset);
+    }
+  };
+
+  const scheduleDeferredPersist = (syncWb = false) => {
+    if (deferredPersistTimer) clearTimeout(deferredPersistTimer);
+    deferredPersistTimer = setTimeout(() => {
+      deferredPersistTimer = null;
+      suppressSubRender = true;
+      Promise.resolve(engine.persistState(null, syncWb))
+        .catch(() => {})
+        .finally(() => {
+          suppressSubRender = false;
+          refreshFootAndOrb();
+        });
+    }, 180);
+  };
+
+  const applySettingsPreset = async (key) => {
+    const def = SETTINGS_PRESET_DEFS.find((x) => x.key === key);
+    if (!def) return;
+    engine.updateSettings((s) => {
+      s.enabled = true;
+      s.autoUpdate = true;
+      if (key === "coexist") {
+        s.autoUpdateInterval = 2;
+        s.livingWorld.enabled = true;
+        s.livingWorld.stageInjectEnabled = true;
+        s.livingWorld.stageInjectPace = "restrained";
+        s.livingWorld.encounterFrequency = "low";
+        s.livingWorld.arbiterMode = "off";
+        s.livingWorld.arcIntensity = "normal";
+        s.worldbook.writeTarget = "chat";
+        s.worldbook.nativeInjectFallback = true;
+        s.worldbook.injectMode = "minimal";
+        s.worldbook.customFields = [...WB_PRESETS.minimal];
+      } else if (key === "balanced") {
+        s.autoUpdateInterval = 1;
+        s.livingWorld.enabled = true;
+        s.livingWorld.stageInjectEnabled = true;
+        s.livingWorld.stageInjectPace = "normal";
+        s.livingWorld.encounterFrequency = "normal";
+        s.livingWorld.arbiterMode = "off";
+        s.livingWorld.arcIntensity = "normal";
+        s.livingWorld.worldEventPace = "normal";
+        s.worldbook.writeTarget = "chat";
+        s.worldbook.nativeInjectFallback = true;
+        s.worldbook.injectMode = "full";
+        s.worldbook.customFields = [...WB_PRESETS.full];
+      } else if (key === "ensemble") {
+        s.autoUpdateInterval = 1;
+        s.livingWorld.enabled = true;
+        s.livingWorld.stageInjectEnabled = true;
+        s.livingWorld.stageInjectPace = "normal";
+        s.livingWorld.encounterFrequency = "high";
+        s.livingWorld.arbiterMode = "auto";
+        s.livingWorld.arcIntensity = "lively";
+        s.livingWorld.worldEventPace = "lively";
+        s.worldbook.writeTarget = "chat";
+        s.worldbook.nativeInjectFallback = true;
+        s.worldbook.injectMode = "full";
+        s.worldbook.customFields = [...WB_PRESETS.full];
+      } else if (key === "silent") {
+        s.autoUpdateInterval = 2;
+        s.livingWorld.enabled = true;
+        s.livingWorld.stageInjectEnabled = false;
+        s.livingWorld.stageInjectPace = "off";
+        s.livingWorld.encounterFrequency = "off";
+        s.livingWorld.arbiterMode = "off";
+        s.worldbook.writeTarget = "off";
+        s.worldbook.nativeInjectFallback = false;
+      }
+      return s;
+    });
+    await engine.persistState(null, true).catch(() => {});
+    notify("success", `已切换为「${def.icon} ${def.label}」方案`);
   };
 
   const flushApiInputs = () => {
@@ -2182,7 +2335,7 @@ export function mountUi(host, engine) {
       </div>`;
   };
 
-  // Tab 4: Worldbook, Cost Controls (One-per-row Toggles), & Diagnostics
+  // Tab 4: One-Click Presets, Clean Common Controls, & Collapsible Advanced Drawers
   const renderSettingsTab = (settings) => {
     const wb = settings.worldbook;
     const cost = settings.cost;
@@ -2191,6 +2344,23 @@ export function mountUi(host, engine) {
     const preview = engine.getMainInjectionPreview();
     const activeFields =
       wb.injectMode === "minimal" ? WB_PRESETS.minimal : wb.injectMode === "custom" ? wb.customFields : WB_PRESETS.full;
+    const activePreset = detectActiveSettingsPreset(settings);
+    const stagePace = lw.stageInjectPace || (lw.stageInjectEnabled === false ? "off" : "normal");
+
+    const freqIdx = Math.max(
+      0,
+      ENCOUNTER_FREQ_LEVELS.findIndex((x) => x.key === (lw.encounterFrequency || "normal"))
+    );
+    const curFreq = ENCOUNTER_FREQ_LEVELS[freqIdx] || ENCOUNTER_FREQ_LEVELS[2];
+    const freqPct = Math.round((freqIdx / 3) * 100);
+    const freqGrad = FREQ_SLIDER_GRADS[freqIdx] || FREQ_SLIDER_GRADS[2];
+    const freqKnobColor = FREQ_KNOB_COLORS[freqIdx] || FREQ_KNOB_COLORS[2];
+
+    const ivVal = Math.max(1, Math.min(5, Math.round(Number(settings.autoUpdateInterval) || 1)));
+    const ivPct = Math.round(((ivVal - 1) / 4) * 100);
+    const ivGrad = INTERVAL_SLIDER_GRADS[ivVal - 1] || INTERVAL_SLIDER_GRADS[0];
+    const ivKnobColor = INTERVAL_KNOB_COLORS[ivVal - 1] || INTERVAL_KNOB_COLORS[0];
+    const ivDesc = INTERVAL_LABELS[ivVal - 1] || INTERVAL_LABELS[0];
 
     const logsHtml = logs.length
       ? logs
@@ -2211,149 +2381,77 @@ export function mountUi(host, engine) {
     return `
       <div class="nl4-section">
         <div class="nl4-box">
-          <h3 class="nl4-h3">⚙️ 核心运行开关</h3>
-          <div class="nl4-setting-list" style="margin-top:6px">
-            ${renderToggleRow({ title: "启用 NPC Life 后台引擎", desc: "总开关；关闭后不会自动请求副 API 或向主模型注入提示词", attrs: 'data-setting="enabled"', checked: settings.enabled })}
-            ${renderToggleRow({ title: "AI 回复后自动更新角色", desc: "每轮新剧情结束后自动用副 API 推进在场与幕后角色状态", attrs: 'data-setting="autoUpdate"', checked: settings.autoUpdate })}
-            ${renderControlRow({ title: "自动更新步长（攒批省流）", desc: "默认每 1 条回复更新 1 次；设为 2~5 可攒够 N 条再一次更新（手动「立即更新」不受限）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="5" data-setting-num="autoUpdateInterval" value="${esc(settings.autoUpdateInterval ?? 1)}">` })}
-            ${renderToggleRow({ title: "自动识别并建档新 NPC", desc: "关闭后仅更新已追踪名单中的角色，不再为新出场人物建卡", attrs: 'data-setting="autoTrack"', checked: settings.autoTrack })}
-          </div>
-        </div>
-
-        <div class="nl4-box">
-          <h3 class="nl4-h3">🌍 活世界与命运钟开关</h3>
-          <div class="nl4-setting-list" style="margin-top:6px">
-            ${renderToggleRow({ title: "启用活世界引擎", desc: "开启防全知知情账本、本地传闻扩散与主动偶遇队列", attrs: 'data-lw="enabled"', checked: lw.enabled })}
-            ${(() => {
-              const idx = Math.max(
-                0,
-                ENCOUNTER_FREQ_LEVELS.findIndex((x) => x.key === (lw.encounterFrequency || "normal"))
-              );
-              const cur = ENCOUNTER_FREQ_LEVELS[idx] || ENCOUNTER_FREQ_LEVELS[2];
-              return renderControlRow({
-                title: "偶遇与重逢频率",
-                desc: "非固定回合不规则喘息防机械卡点；回家与同地地标照面不受全局冷却限制",
-                controlHtml: `<div class="nl4-slider-wrap">
-                  <input class="nl4-range" type="range" min="0" max="3" step="1" data-lw-freq-slider value="${idx}" aria-label="偶遇与重逢频率">
-                  <div class="nl4-range-ticks">
-                    ${ENCOUNTER_FREQ_LEVELS.map((lv, i) => `<span class="${i === idx ? "active" : ""}">${esc(lv.label.replace("（推荐）", ""))}</span>`).join("")}
-                  </div>
-                  <div class="nl4-muted" id="nl4-freq-desc" style="font-size:11.5px">${esc(cur.label)}：${esc(cur.desc)}</div>
-                </div>`
-              });
-            })()}
-            ${renderToggleRow({ title: "在场 NPC 暗剧本（只演行动不剧透）", desc: "把在场角色的「藏起来的打算」以分步演出、防洗白原则注给主模型（最多 3 人，连续未变自动防复读）", attrs: 'data-lw="secretScriptEnabled"', checked: lw.secretScriptEnabled !== false })}
-            ${renderToggleRow({ title: "启用独立即时演出通道（Depth 1）", desc: "把暗剧本与本轮偶遇放进紧贴玩家输入上方的独立通道，执行力强且严格低于玩家 OOC 指令", attrs: 'data-lw="stageInjectEnabled"', checked: lw.stageInjectEnabled !== false })}
-            ${renderControlRow({ title: "即时演出通道深度 (Depth)", desc: "默认 1（紧贴玩家最新输入上方，既防被长文稀释又让位于 OOC）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw-depth="stageInjectDepth" value="${esc(lw.stageInjectDepth ?? 1)}">` })}
-            ${renderControlRow({
-              title: "即时演出通道注入角色",
-              desc: "默认 system；若所用中转站会丢弃或弱化中段 system 消息，可切换为 user",
-              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="stageInjectRole">
-                <option value="system" ${(lw.stageInjectRole || "system") === "system" ? "selected" : ""}>system（默认）</option>
-                <option value="user" ${lw.stageInjectRole === "user" ? "selected" : ""}>user（兼容易吞 system 中转）</option>
-              </select>`
-            })}
-            ${renderToggleRow({ title: "启用 NPC 幕后交集（0 额外请求）", desc: "允许离场或关联 NPC 在剧情外私下碰面/传信/交易，并仅写入参与者知情账本", attrs: 'data-lw="npcInteractionsEnabled"', checked: lw.npcInteractionsEnabled !== false })}
-            ${renderControlRow({
-              title: "幕后支线导演（三层生态驱动）",
-              desc: "⭐ 核心角色优先主导 2~4 拍个人大事件，🔹 常驻角色可结伴同行/帮忙联动，▫️ 边缘角色仅低频背景活动（0 额外请求）",
-              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="arcIntensity">
-                <option value="off" ${lw.arcIntensity === "off" ? "selected" : ""}>关闭 · 纯生活流</option>
-                <option value="normal" ${(lw.arcIntensity || "normal") === "normal" ? "selected" : ""}>标准 · 推荐（同时最多 1 条）</option>
-                <option value="lively" ${lw.arcIntensity === "lively" ? "selected" : ""}>群像大戏（同时最多 2 条）</option>
-              </select>`
-            })}
-            ${renderControlRow({
-              title: "主角定位（叙事视角）",
-              desc: "反派/恶役视角下，弱势角色懂畏惧顺从与私下求援，对立正道/官方会派探子搜证，己方手下存在争功甩锅心理",
-              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="playerRole">
-                <option value="auto" ${(lw.playerRole || "auto") === "auto" ? "selected" : ""}>自动 / 常规（阵营中立）</option>
-                <option value="villain" ${lw.playerRole === "villain" ? "selected" : ""}>反派 / 恶役 / 幕后黑手</option>
-              </select>`
-            })}
-            ${renderToggleRow({ title: "场外传闻与隔空动态透入正文", desc: "按世界观媒介在公共场合/闲聊间隙把传闻消息、熟人顺口提及与隔空传信自然揉进正文（每轮至多 1 条，带冷却不刷屏）", attrs: 'data-lw="proseSurfacingEnabled"', checked: lw.proseSurfacingEnabled !== false })}
-            ${renderControlRow({
-              title: "世界阻力 / 真实度",
-              desc: "柔和几乎 0 额外消耗；写实/硬核让 NPC 按利益算计、拒绝或设局，幕后也会遇真实挫折",
-              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="worldFriction">
-                <option value="gentle" ${(lw.worldFriction || "gentle") === "gentle" ? "selected" : ""}>柔和（默认 · 0 额外消耗）</option>
-                <option value="realistic" ${lw.worldFriction === "realistic" ? "selected" : ""}>写实（推荐 · 灰度算计与合理拒绝）</option>
-                <option value="hardcore" ${lw.worldFriction === "hardcore" ? "selected" : ""}>硬核（高阻力 · 主动布局与代价）</option>
-              </select>`
-            })}
-            ${renderToggleRow({ title: "启用活世界事件与公共局势（0 额外请求）", desc: "支持世界事件自动创造、分阶段推演、余波转传闻及环境判词注入（暗流自动隔离防全知）", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
-            ${renderControlRow({
-              title: "🎭 离场群像自动推演（0 正文防全知）",
-              desc: "满足离场人数门槛（≥2 核心 或 ≥1 核心+2 常驻）且剧情推进时，主更新专注在场，离场角色交由独立无正文群像推演，绝不重复覆盖",
-              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="arbiterMode">
-                <option value="off" ${(lw.arbiterMode || "off") === "off" ? "selected" : ""}>关闭（默认 · 0 额外请求，可手动点推演）</option>
-                <option value="auto" ${lw.arbiterMode === "auto" ? "selected" : ""}>智能自动（隔 3 轮 · 满足离场门槛）</option>
-                <option value="slow" ${lw.arbiterMode === "slow" ? "selected" : ""}>慢节奏自动（隔 5 轮 · 满足离场门槛）</option>
-              </select>`
-            })}
-            ${renderToggleRow({ title: "启用命运钟与真实死亡后果", desc: "支持公历与「第 X 天」推进；世界钟不受照顾词重置，死亡自动生成现场遗留痕迹", attrs: 'data-lw="fateClocks"', checked: lw.fateClocks })}
-            ${renderToggleRow({ title: "正文危机自动挂命运钟（0 额外请求）", desc: "正文出现限时危机或全局倒计时时由主更新顺带收录（走动态大事槽位上限）", attrs: 'data-lw="autoCreateClocksFromProse"', checked: lw.autoCreateClocksFromProse !== false })}
-            ${renderControlRow({ title: "动态大事钟同时活跃上限", desc: "世界书/手动主线倒计时不限数；此项限制角色自主产出的动态大事钟上限（默认 1 个结束才出下一个，0=关闭自动产出）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw="maxDynamicWorldClocks" value="${esc(lw.maxDynamicWorldClocks ?? 1)}">` })}
-            ${renderToggleRow({ title: "自动增量扫描世界书危机", desc: "按条目哈希增量提取世界书里的潜伏命运钟（默认关，可去活世界页手动扫）", attrs: 'data-lw="autoScanWorldbook"', checked: lw.autoScanWorldbook })}
-            <details style="margin-top:6px">
-              <summary class="nl4-muted" style="cursor:pointer">🧪 旧版实验项：按角色隔离侧写（已由上方群像推演替代，默认关）</summary>
-              <div class="nl4-setting-list" style="margin-top:6px">
-                ${renderControlRow({
-                  title: "按角色隔离侧写（旧版防全知）",
-                  desc: "每轮按单个角色隔离上下文独立请求副 API（开启会增加本轮请求次数，且建议优先使用上方「离场群像自动推演」）",
-                  controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="isolatedMode">
-                    <option value="off" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "off" ? "selected" : ""}>关闭隔离侧写（默认 · 省请求）</option>
-                    <option value="core" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "core" ? "selected" : ""}>仅 ⭐ 核心角色隔离侧写</option>
-                    <option value="all" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "all" ? "selected" : ""}>全部角色隔离侧写（上限 10 人）</option>
-                  </select>`
-                })}
-                ${renderControlRow({ title: "隔离侧写单轮人数上限", desc: "限制开启隔离侧写时每轮最多更新多少个角色（1~10 人；人数多时请同步调大下方每轮请求硬上限）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="10" data-lw="isolatedMaxNpcs" value="${esc(lw.isolatedMaxNpcs)}">` })}
-              </div>
-            </details>
-          </div>
-        </div>
-
-        <div class="nl4-box">
           <div class="nl4-card-head">
-            <h3 class="nl4-h3">📚 世界书读写与主模型注入</h3>
-            <button type="button" class="nl4-btn nl4-btn-sm" data-act="sync-wb">立即同步世界书</button>
+            <h3 class="nl4-h3">🎯 一键场景方案</h3>
+            <span class="nl4-muted" style="font-size:11.5px">${activePreset ? "当前使用预设方案" : "当前为自定义细调"}</span>
           </div>
+          <div class="nl4-preset-grid" style="margin-top:8px">
+            ${SETTINGS_PRESET_DEFS.map(
+              (p) => `
+              <button type="button" class="nl4-preset-card ${activePreset === p.key ? "active" : ""}" data-act="apply-settings-preset" data-preset="${esc(p.key)}">
+                <div class="nl4-preset-head">
+                  <span><b>${esc(p.icon)} ${esc(p.label)}</b></span>
+                  <span class="nl4-badge">${esc(p.tag)}</span>
+                </div>
+                <div class="nl4-muted" style="font-size:11.5px;margin-top:4px;line-height:1.35">${esc(p.desc)}</div>
+              </button>`
+            ).join("")}
+          </div>
+        </div>
+
+        <div class="nl4-box">
+          <h3 class="nl4-h3">⚙️ 日常常用设置</h3>
           <div class="nl4-setting-list" style="margin-top:6px">
-            ${renderToggleRow({ title: "后台更新时读取世界书参考", desc: "按与当前 NPC 的相关度筛选设定条目喂给副 API", attrs: 'data-wb="readEnabled"', checked: wb.readEnabled !== false })}
+            ${renderToggleRow({ title: "启用 NPC Life 后台引擎", desc: "总开关；关闭后不再自动请求后台或向正文送入提醒", attrs: 'data-setting="enabled"', checked: settings.enabled })}
+            ${renderToggleRow({ title: "AI 回复后自动更新角色", desc: "每轮新剧情结束后自动推进在场与幕后角色状态", attrs: 'data-setting="autoUpdate"', checked: settings.autoUpdate })}
             ${renderControlRow({
-              title: "世界书写入目标",
-              desc: "群聊选主世界书时会自动平滑回退到聊天世界书",
-              controlHtml: `<select class="nl4-input nl4-select-sm" data-wb="writeTarget">
-                <option value="chat" ${wb.writeTarget === "chat" ? "selected" : ""}>聊天世界书（推荐）</option>
-                <option value="primary" ${wb.writeTarget === "primary" ? "selected" : ""}>角色卡主世界书</option>
-                <option value="off" ${wb.writeTarget === "off" ? "selected" : ""}>关闭写入</option>
+              title: "自动更新间隔（攒批省流）",
+              desc: "装了其他插件或想省流时可调成隔 2~5 轮更新一次（手动点「立即更新」不受限）",
+              controlHtml: `<div class="nl4-slider-wrap">
+                <div class="nl4-range-box">
+                  <input class="nl4-range" type="range" min="1" max="5" step="1" data-interval-slider value="${ivVal}" style="--nl4-pct:${ivPct}%;--nl4-grad:${ivGrad}" aria-label="自动更新间隔">
+                  <div class="nl4-range-rail"><div class="nl4-range-fill" style="background:${INTERVAL_RAIL_GRAD};clip-path:inset(0 ${100 - ivPct}% 0 0 round 999px)"></div></div>
+                  <div class="nl4-range-knob-track"><div class="nl4-range-knob" style="left:${ivPct}%;border-color:${ivKnobColor}"></div></div>
+                </div>
+                <div class="nl4-range-ticks">
+                  ${[1, 2, 3, 4, 5].map((n) => `<span class="${n === ivVal ? "active" : ""}" data-tick-target="interval" data-tick-val="${n}">${n}轮</span>`).join("")}
+                </div>
+                <div class="nl4-muted" id="nl4-interval-desc" style="font-size:11.5px">${esc(ivDesc)}</div>
+              </div>`
+            })}
+            ${renderControlRow({
+              title: "偶遇与重逢频率",
+              desc: "不规则冷却防机械卡点；回家与同地地标照面不受全局冷却限制",
+              controlHtml: `<div class="nl4-slider-wrap">
+                <div class="nl4-range-box">
+                  <input class="nl4-range" type="range" min="0" max="3" step="1" data-lw-freq-slider value="${freqIdx}" style="--nl4-pct:${freqPct}%;--nl4-grad:${freqGrad}" aria-label="偶遇与重逢频率">
+                  <div class="nl4-range-rail"><div class="nl4-range-fill" style="background:${FREQ_RAIL_GRAD};clip-path:inset(0 ${100 - freqPct}% 0 0 round 999px)"></div></div>
+                  <div class="nl4-range-knob-track"><div class="nl4-range-knob" style="left:${freqPct}%;border-color:${freqKnobColor}"></div></div>
+                </div>
+                <div class="nl4-range-ticks">
+                  ${ENCOUNTER_FREQ_LEVELS.map((lv, i) => `<span class="${i === freqIdx ? "active" : ""}" data-tick-target="freq" data-tick-val="${i}">${esc(lv.label.replace("（推荐）", ""))}</span>`).join("")}
+                </div>
+                <div class="nl4-muted" id="nl4-freq-desc" style="font-size:11.5px">${esc(curFreq.label)}：${esc(curFreq.desc)}</div>
+              </div>`
+            })}
+            ${renderControlRow({
+              title: "正文演出通道节奏",
+              desc: "觉得平时插嘴太频繁，或装了其他剧情插件，推荐选「克制 · 仅关键时刻出手」",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="stageInjectPace">
+                <option value="normal" ${stagePace === "normal" ? "selected" : ""}>标准（每轮照顾在场心事与局势）</option>
+                <option value="restrained" ${stagePace === "restrained" ? "selected" : ""}>克制（仅偶遇·嘱咐·旧印·高潮出手，推荐多插件）</option>
+                <option value="off" ${stagePace === "off" ? "selected" : ""}>关闭（仅靠角色表，不插嘴正文）</option>
               </select>`
             })}
             ${renderControlRow({
-              title: "注入主模型字段模式",
-              desc: "搭配总结/数据库插件时推荐切「极简动态」，插件内部仍保留全量记录；「藏起来的打算」默认不注入防剧透",
+              title: "送入正文的档案详略",
+              desc: "装了记忆表格/总结插件时选「极简动态」防信息重复，插件内部依然保留完整档案",
               controlHtml: `<select class="nl4-input nl4-select-sm" data-wb="injectMode">
-                <option value="full" ${wb.injectMode === "full" ? "selected" : ""}>全量注入（默认）</option>
-                <option value="minimal" ${wb.injectMode === "minimal" ? "selected" : ""}>极简动态（仅位置/在做/状态）</option>
+                <option value="full" ${wb.injectMode === "full" ? "selected" : ""}>全量档案（默认）</option>
+                <option value="minimal" ${wb.injectMode === "minimal" ? "selected" : ""}>极简动态（仅位置/在做/状态 · 多插件推荐）</option>
                 <option value="custom" ${wb.injectMode === "custom" ? "selected" : ""}>自定义勾选列</option>
               </select>`
             })}
-            ${renderToggleRow({
-              title: "无世界书时原生直注 NPC 状态表",
-              desc: "关闭世界书写入或未安装酒馆助手时，自动通过酒馆原生扩展提示词直接注入 NPC 状态表",
-              attrs: 'data-wb="nativeInjectFallback"',
-              checked: wb.nativeInjectFallback !== false
-            })}
-            ${renderControlRow({
-              title: "原生提示词注入深度 (Depth)",
-              desc: "活世界边界 / 死亡铁律 / 原生直注状态表在聊天历史中的插入深度（0~10，默认 3）",
-              controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="10" data-wb-num="injectDepth" value="${esc(wb.injectDepth ?? 3)}">`
-            })}
-          </div>
-          <div class="nl4-field-chips" style="margin-top:10px">
-            ${WB_FIELD_DEFS.map(
-              (f) => `<label class="nl4-chip"><input type="checkbox" data-wb-field="${esc(f.key)}" ${activeFields.includes(f.key) ? "checked" : ""}> ${esc(f.label)}</label>`
-            ).join("")}
           </div>
           <details style="margin-top:10px">
             <summary class="nl4-muted" style="cursor:pointer">👁️ 预览当前注入给主模型的内容（总计约 ${esc(preview?.totalTokens || 0)} Token）</summary>
@@ -2389,7 +2487,7 @@ export function mountUi(host, engine) {
             <details data-details-id="stage-diag" style="margin-top:8px" ${persistedOpenDetails.has("stage-diag") ? "open" : ""}>
               <summary class="nl4-muted" style="cursor:pointer">🔍 下轮出牌透明板（看清插件准备递什么、拦了谁）</summary>
               <div class="nl4-card" style="margin-top:6px;display:flex;flex-direction:column;gap:8px;font-size:12px">
-                <div><b>当前场景：</b>${esc(diag.sceneLabel)}（${esc(diag.sceneSource)}）${diag.doorLocked ? " · 🔒 房门反锁" : ""} ｜ <b>同场：</b>${esc(inSceneStr)}</div>
+                <div><b>当前场景：</b>${esc(diag.sceneLabel)}（${esc(diag.sceneSource)}）${diag.doorLocked ? " · 🔒 房门反锁" : ""} ｜ <b>演出：</b>${esc(diag.stagePaceLabel || "标准")} ｜ <b>同场：</b>${esc(inSceneStr)}</div>
                 ${landingHtml}
                 <div><b>下一轮准备递给正文的牌：</b>${cardsHtml}</div>
                 <div><b>本轮暂缓 / 未触发的角色：</b>${deferredHtml}</div>
@@ -2400,27 +2498,149 @@ export function mountUi(host, engine) {
         </div>
 
         <div class="nl4-box">
-          <h3 class="nl4-h3">💰 成本熔断与省 Token</h3>
-          <div class="nl4-setting-list" style="margin-top:6px">
-            ${renderToggleRow({ title: "智能省 Token 瘦身", desc: "世界书相关度上限 + 人设一次性注入 + 紧凑 JSON + 缓存前缀（保留完整正文与状态卡）", attrs: 'data-cost="tokenSlimMode"', checked: cost.tokenSlimMode !== false })}
-            ${renderToggleRow({ title: "跳过无变化空转轮（可选省钱）", desc: "无在场 NPC 且剧情时间未推进时省 1 次请求；默认关以保持幕后每轮活跃", attrs: 'data-cost="skipIdleTurns"', checked: cost.skipIdleTurns === true })}
-            ${renderControlRow({ title: "每轮副 API 请求硬上限", desc: "设为 0 即纯本地零消耗模式，彻底防止意外刷爆额度（0~20 次；开 10 人隔离侧写建议 ≥ 11）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20" data-cost="maxSubApiCallsPerTurn" value="${esc(cost.maxSubApiCallsPerTurn)}">` })}
-            ${renderControlRow({ title: "单轮最多更新 NPC 数（0 = 不限）", desc: "优先更新在场、支线与 ⭐ 核心角色，其余常驻/边缘角色按间隔轮换，防止一次更新太多角色导致模型偷懒", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20" data-cost="maxNpcsPerUpdate" value="${esc(cost.maxNpcsPerUpdate ?? 6)}">` })}
-            ${renderControlRow({ title: "世界书读取字数上限", desc: "控制单次喂给副 API 的世界书总量（1,000 ~ 30,000 字）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1000" max="30000" step="500" data-cost="worldbookCharCap" value="${esc(cost.worldbookCharCap)}">` })}
-            ${renderControlRow({ title: "单条正文字数上限（0 = 不截断）", desc: "默认 0 完整保留全部正文与状态栏，仅清思维链噪音", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20000" step="500" data-cost="replyCharCap" value="${esc(cost.replyCharCap)}">` })}
-            ${renderControlRow({ title: "读取最近回复条数", desc: "每次后台更新附带最近几楼 AI 回复作为上下文（1~6 条）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="6" data-setting-num="recentReplyCount" value="${esc(settings.recentReplyCount)}">` })}
-            ${renderToggleRow({ title: "显示屏幕悬浮「小地球」图标", desc: "关闭后仍可从酒馆魔法棒菜单或扩展设置里打开浮窗", attrs: 'data-setting="showFloatingButton"', checked: settings.showFloatingButton !== false })}
-            ${renderToggleRow({ title: "悬浮「小地球」贴边半隐藏", desc: "闲置时自动半隐藏在屏幕左右边缘只露出一点不挡正文，轻点或拖动即滑出", attrs: 'data-setting="orbAutoHideEdge"', checked: settings.orbAutoHideEdge !== false })}
-            ${renderToggleRow({ title: "悬浮球旁飘过极轻世界快报", desc: "后台刚生出世界事件或场外交集时，在悬浮球旁闪过 1 行 3 秒小提示（不占正文）", attrs: 'data-setting="showOrbPulse"', checked: settings.showOrbPulse !== false })}
-            ${renderControlRow({
-              title: "面板布局模式",
-              desc: "自动模式在手机窄屏下启用「左人右信息」紧凑双栏，电脑端保持完整手账布局",
-              controlHtml: `<select class="nl4-input nl4-select-sm" data-setting="uiLayout">
-                <option value="auto" ${(settings.uiLayout || "auto") === "auto" ? "selected" : ""}>自动识别电脑 / 手机端（推荐）</option>
-                <option value="mobile" ${settings.uiLayout === "mobile" ? "selected" : ""}>强制手机端（左人右信息）</option>
-                <option value="desktop" ${settings.uiLayout === "desktop" ? "selected" : ""}>强制电脑端手账布局</option>
-              </select>`
-            })}
+          <div class="nl4-card-head">
+            <h3 class="nl4-h3">🛠️ 进阶细调</h3>
+            <span class="nl4-muted" style="font-size:11.5px">老手精调都在这里，平时可收起</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+            <details class="nl4-adv-group" data-details-id="set-adv-lw" ${persistedOpenDetails.has("set-adv-lw") ? "open" : ""}>
+              <summary>🌍 活世界与命运钟细调</summary>
+              <div class="nl4-setting-list" style="margin-top:8px">
+                ${renderToggleRow({ title: "启用活世界引擎", desc: "开启防全知知情账本、本地传闻扩散与主动偶遇队列", attrs: 'data-lw="enabled"', checked: lw.enabled })}
+                ${renderToggleRow({ title: "自动识别并建档新 NPC", desc: "关闭后仅更新已追踪名单中的角色，不再为新出场人物建卡", attrs: 'data-setting="autoTrack"', checked: settings.autoTrack })}
+                ${renderToggleRow({ title: "在场 NPC 暗剧本（只演行动不剧透）", desc: "把在场角色的「藏起来的打算」以分步演出注给主模型（最多 3 人，防复读）", attrs: 'data-lw="secretScriptEnabled"', checked: lw.secretScriptEnabled !== false })}
+                ${renderToggleRow({ title: "启用独立即时演出通道（Depth 1）", desc: "关闭后等同于将上方正文演出节奏切为「关闭」", attrs: 'data-lw="stageInjectEnabled"', checked: lw.stageInjectEnabled !== false })}
+                ${renderControlRow({ title: "即时演出通道深度 (Depth)", desc: "默认 1（紧贴玩家最新输入上方，既防稀释又让位于 OOC）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw-depth="stageInjectDepth" value="${esc(lw.stageInjectDepth ?? 1)}">` })}
+                ${renderControlRow({
+                  title: "即时演出通道注入角色",
+                  desc: "默认 system；若所用中转站会吞中段 system，可切换为 user",
+                  controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="stageInjectRole">
+                    <option value="system" ${(lw.stageInjectRole || "system") === "system" ? "selected" : ""}>system（默认）</option>
+                    <option value="user" ${lw.stageInjectRole === "user" ? "selected" : ""}>user（兼容易吞 system 中转）</option>
+                  </select>`
+                })}
+                ${renderToggleRow({ title: "启用 NPC 幕后交集（0 额外请求）", desc: "允许离场或关联 NPC 私下碰面/传信/交易，并仅写入参与者知情账本", attrs: 'data-lw="npcInteractionsEnabled"', checked: lw.npcInteractionsEnabled !== false })}
+                ${renderControlRow({
+                  title: "幕后支线导演（三层生态驱动）",
+                  desc: "⭐ 核心角色主导 2~4 拍个人大事件，🔹 常驻角色结伴联动，▫️ 边缘角色低频活动",
+                  controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="arcIntensity">
+                    <option value="off" ${lw.arcIntensity === "off" ? "selected" : ""}>关闭 · 纯生活流</option>
+                    <option value="normal" ${(lw.arcIntensity || "normal") === "normal" ? "selected" : ""}>标准 · 推荐（同时最多 1 条）</option>
+                    <option value="lively" ${lw.arcIntensity === "lively" ? "selected" : ""}>群像大戏（同时最多 2 条）</option>
+                  </select>`
+                })}
+                ${renderControlRow({
+                  title: "主角定位（叙事视角）",
+                  desc: "反派/恶役视角下，弱势角色懂畏惧顺从与求援，对立正道会派探子搜证",
+                  controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="playerRole">
+                    <option value="auto" ${(lw.playerRole || "auto") === "auto" ? "selected" : ""}>自动 / 常规（阵营中立）</option>
+                    <option value="villain" ${lw.playerRole === "villain" ? "selected" : ""}>反派 / 恶役 / 幕后黑手</option>
+                  </select>`
+                })}
+                ${renderToggleRow({ title: "场外传闻与隔空动态透入正文", desc: "在公共场合/闲聊间隙把传闻、熟人提及与隔空传信自然揉进正文", attrs: 'data-lw="proseSurfacingEnabled"', checked: lw.proseSurfacingEnabled !== false })}
+                ${renderControlRow({
+                  title: "世界阻力 / 真实度",
+                  desc: "柔和几乎 0 额外消耗；写实/硬核让 NPC 按利益算计、拒绝或设局",
+                  controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="worldFriction">
+                    <option value="gentle" ${(lw.worldFriction || "gentle") === "gentle" ? "selected" : ""}>柔和（默认 · 0 额外消耗）</option>
+                    <option value="realistic" ${lw.worldFriction === "realistic" ? "selected" : ""}>写实（推荐 · 灰度算计与合理拒绝）</option>
+                    <option value="hardcore" ${lw.worldFriction === "hardcore" ? "selected" : ""}>硬核（高阻力 · 主动布局与代价）</option>
+                  </select>`
+                })}
+                ${renderToggleRow({ title: "启用活世界事件与公共局势（0 额外请求）", desc: "支持世界事件自动创造、分阶段推演、余波转传闻及环境判词注入", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
+                ${renderControlRow({
+                  title: "🎭 离场群像自动推演（0 正文防全知）",
+                  desc: "满足离场人数门槛时，离场角色交由独立无正文群像推演，绝不偷窥主角正文",
+                  controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="arbiterMode">
+                    <option value="off" ${(lw.arbiterMode || "off") === "off" ? "selected" : ""}>关闭（默认 · 0 额外请求，可手动点推演）</option>
+                    <option value="auto" ${lw.arbiterMode === "auto" ? "selected" : ""}>智能自动（隔 3 轮 · 满足离场门槛）</option>
+                    <option value="slow" ${lw.arbiterMode === "slow" ? "selected" : ""}>慢节奏自动（隔 5 轮 · 满足离场门槛）</option>
+                  </select>`
+                })}
+                ${renderToggleRow({ title: "启用命运钟与真实死亡后果", desc: "支持公历与「第 X 天」推进；死亡自动生成现场遗留痕迹", attrs: 'data-lw="fateClocks"', checked: lw.fateClocks })}
+                ${renderToggleRow({ title: "正文危机自动挂命运钟（0 额外请求）", desc: "正文出现限时危机或全局倒计时时由主更新顺带收录", attrs: 'data-lw="autoCreateClocksFromProse"', checked: lw.autoCreateClocksFromProse !== false })}
+                ${renderControlRow({ title: "动态大事钟同时活跃上限", desc: "世界书/手动主线倒计时不限数；此项限制角色自主产出的动态大事钟上限", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw="maxDynamicWorldClocks" value="${esc(lw.maxDynamicWorldClocks ?? 1)}">` })}
+                ${renderToggleRow({ title: "自动增量扫描世界书危机", desc: "增量提取世界书里的潜伏命运钟（默认关，可去活世界页手动扫）", attrs: 'data-lw="autoScanWorldbook"', checked: lw.autoScanWorldbook })}
+                <details style="margin-top:6px">
+                  <summary class="nl4-muted" style="cursor:pointer">🧪 旧版实验项：按角色隔离侧写（已由上方群像推演替代，默认关）</summary>
+                  <div class="nl4-setting-list" style="margin-top:6px">
+                    ${renderControlRow({
+                      title: "按角色隔离侧写（旧版防全知）",
+                      desc: "每轮按单个角色隔离上下文独立请求副 API（开启会增加请求次数）",
+                      controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="isolatedMode">
+                        <option value="off" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "off" ? "selected" : ""}>关闭隔离侧写（默认 · 省请求）</option>
+                        <option value="core" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "core" ? "selected" : ""}>仅 ⭐ 核心角色隔离侧写</option>
+                        <option value="all" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "all" ? "selected" : ""}>全部角色隔离侧写（上限 10 人）</option>
+                      </select>`
+                    })}
+                    ${renderControlRow({ title: "隔离侧写单轮人数上限", desc: "限制开启隔离侧写时每轮最多更新多少个角色（1~10 人）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="10" data-lw="isolatedMaxNpcs" value="${esc(lw.isolatedMaxNpcs)}">` })}
+                  </div>
+                </details>
+              </div>
+            </details>
+
+            <details class="nl4-adv-group" data-details-id="set-adv-wb" ${persistedOpenDetails.has("set-adv-wb") ? "open" : ""}>
+              <summary>📚 世界书读写与字段勾选</summary>
+              <div style="margin-top:8px">
+                <div class="nl4-card-head" style="margin-bottom:6px">
+                  <span class="nl4-muted" style="font-size:12px">世界书同步与注入通道</span>
+                  <button type="button" class="nl4-btn nl4-btn-sm" data-act="sync-wb">立即同步世界书</button>
+                </div>
+                <div class="nl4-setting-list">
+                  ${renderToggleRow({ title: "后台更新时读取世界书参考", desc: "按与当前 NPC 的相关度筛选设定条目喂给副 API", attrs: 'data-wb="readEnabled"', checked: wb.readEnabled !== false })}
+                  ${renderControlRow({
+                    title: "世界书写入目标",
+                    desc: "群聊选主世界书时会自动平滑回退到聊天世界书",
+                    controlHtml: `<select class="nl4-input nl4-select-sm" data-wb="writeTarget">
+                      <option value="chat" ${wb.writeTarget === "chat" ? "selected" : ""}>聊天世界书（推荐）</option>
+                      <option value="primary" ${wb.writeTarget === "primary" ? "selected" : ""}>角色卡主世界书</option>
+                      <option value="off" ${wb.writeTarget === "off" ? "selected" : ""}>关闭写入</option>
+                    </select>`
+                  })}
+                  ${renderToggleRow({
+                    title: "无世界书时原生直注 NPC 状态表",
+                    desc: "关闭世界书写入或未安装酒馆助手时，自动通过酒馆原生扩展提示词注入状态表",
+                    attrs: 'data-wb="nativeInjectFallback"',
+                    checked: wb.nativeInjectFallback !== false
+                  })}
+                  ${renderControlRow({
+                    title: "原生提示词注入深度 (Depth)",
+                    desc: "活世界边界 / 死亡铁律 / 原生直注状态表在聊天历史中的插入深度（0~10，默认 3）",
+                    controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="10" data-wb-num="injectDepth" value="${esc(wb.injectDepth ?? 3)}">`
+                  })}
+                </div>
+                <div class="nl4-field-chips" style="margin-top:10px">
+                  ${WB_FIELD_DEFS.map(
+                    (f) => `<label class="nl4-chip"><input type="checkbox" data-wb-field="${esc(f.key)}" ${activeFields.includes(f.key) ? "checked" : ""}> ${esc(f.label)}</label>`
+                  ).join("")}
+                </div>
+              </div>
+            </details>
+
+            <details class="nl4-adv-group" data-details-id="set-adv-cost" ${persistedOpenDetails.has("set-adv-cost") ? "open" : ""}>
+              <summary>💰 省流限额与外观布局</summary>
+              <div class="nl4-setting-list" style="margin-top:8px">
+                ${renderToggleRow({ title: "智能省 Token 瘦身", desc: "世界书相关度上限 + 人设一次性注入 + 紧凑 JSON + 缓存前缀", attrs: 'data-cost="tokenSlimMode"', checked: cost.tokenSlimMode !== false })}
+                ${renderToggleRow({ title: "跳过无变化空转轮（可选省钱）", desc: "无在场 NPC 且剧情时间未推进时省 1 次请求；默认关以保持幕后活跃", attrs: 'data-cost="skipIdleTurns"', checked: cost.skipIdleTurns === true })}
+                ${renderControlRow({ title: "每轮副 API 请求硬上限", desc: "设为 0 即纯本地零消耗模式，彻底防止意外刷爆额度（0~20 次）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20" data-cost="maxSubApiCallsPerTurn" value="${esc(cost.maxSubApiCallsPerTurn)}">` })}
+                ${renderControlRow({ title: "单轮最多更新 NPC 数（0 = 不限）", desc: "优先更新在场、支线与 ⭐ 核心角色，其余常驻/边缘角色按间隔轮换", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20" data-cost="maxNpcsPerUpdate" value="${esc(cost.maxNpcsPerUpdate ?? 6)}">` })}
+                ${renderControlRow({ title: "世界书读取字数上限", desc: "控制单次喂给副 API 的世界书总量（1,000 ~ 30,000 字）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1000" max="30000" step="500" data-cost="worldbookCharCap" value="${esc(cost.worldbookCharCap)}">` })}
+                ${renderControlRow({ title: "单条正文字数上限（0 = 不截断）", desc: "默认 0 完整保留全部正文与状态栏，仅清思维链噪音", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20000" step="500" data-cost="replyCharCap" value="${esc(cost.replyCharCap)}">` })}
+                ${renderControlRow({ title: "读取最近回复条数", desc: "每次后台更新附带最近几楼 AI 回复作为上下文（1~6 条）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="6" data-setting-num="recentReplyCount" value="${esc(settings.recentReplyCount)}">` })}
+                ${renderToggleRow({ title: "显示屏幕悬浮「小地球」图标", desc: "关闭后仍可从酒馆魔法棒菜单或扩展设置里打开浮窗", attrs: 'data-setting="showFloatingButton"', checked: settings.showFloatingButton !== false })}
+                ${renderToggleRow({ title: "悬浮「小地球」贴边半隐藏", desc: "闲置时自动半隐藏在屏幕左右边缘只露出一点不挡正文", attrs: 'data-setting="orbAutoHideEdge"', checked: settings.orbAutoHideEdge !== false })}
+                ${renderToggleRow({ title: "悬浮球旁飘过极轻世界快报", desc: "后台刚生出世界事件或场外交集时，在悬浮球旁闪过 1 行 3 秒小提示", attrs: 'data-setting="showOrbPulse"', checked: settings.showOrbPulse !== false })}
+                ${renderControlRow({
+                  title: "面板布局模式",
+                  desc: "自动模式在手机窄屏下启用「左人右信息」紧凑双栏，电脑端保持完整手账布局",
+                  controlHtml: `<select class="nl4-input nl4-select-sm" data-setting="uiLayout">
+                    <option value="auto" ${(settings.uiLayout || "auto") === "auto" ? "selected" : ""}>自动识别电脑 / 手机端（推荐）</option>
+                    <option value="mobile" ${settings.uiLayout === "mobile" ? "selected" : ""}>强制手机端（左人右信息）</option>
+                    <option value="desktop" ${settings.uiLayout === "desktop" ? "selected" : ""}>强制电脑端手账布局</option>
+                  </select>`
+                })}
+              </div>
+            </details>
           </div>
         </div>
 
@@ -2529,6 +2749,48 @@ export function mountUi(host, engine) {
         s.customSegments.splice(idx, 1);
         return s;
       });
+      return;
+    }
+
+    const tickEl = e.target.closest("[data-tick-target]");
+    if (tickEl) {
+      if (isPanelTextInputFocused()) document.activeElement?.blur?.();
+      const targetKind = tickEl.dataset.tickTarget;
+      const wrap = tickEl.closest(".nl4-slider-wrap");
+      if (targetKind === "interval") {
+        const iv = Math.max(1, Math.min(5, Math.round(Number(tickEl.dataset.tickVal) || 1)));
+        const slider = wrap?.querySelector("input[data-interval-slider]");
+        if (slider) {
+          slider.value = String(iv);
+          syncRangeTrackVisual(slider, iv, 1, 5, INTERVAL_SLIDER_GRADS, INTERVAL_KNOB_COLORS);
+        }
+        const descEl = wrap?.querySelector("#nl4-interval-desc");
+        if (descEl) descEl.textContent = INTERVAL_LABELS[iv - 1] || INTERVAL_LABELS[0];
+        wrap?.querySelectorAll(".nl4-range-ticks span").forEach((sp, i) => sp.classList.toggle("active", i + 1 === iv));
+        updateSettingsSilently((s) => {
+          s.autoUpdateInterval = iv;
+          return s;
+        });
+        refreshPresetCardHighlight();
+        scheduleDeferredPersist(false);
+      } else if (targetKind === "freq") {
+        const idx = Math.max(0, Math.min(3, Math.round(Number(tickEl.dataset.tickVal) || 0)));
+        const slider = wrap?.querySelector("input[data-lw-freq-slider]");
+        if (slider) {
+          slider.value = String(idx);
+          syncRangeTrackVisual(slider, idx, 0, 3, FREQ_SLIDER_GRADS, FREQ_KNOB_COLORS);
+        }
+        const cur = ENCOUNTER_FREQ_LEVELS[idx] || ENCOUNTER_FREQ_LEVELS[2];
+        const descEl = wrap?.querySelector("#nl4-freq-desc");
+        if (descEl) descEl.textContent = `${cur.label}：${cur.desc}`;
+        wrap?.querySelectorAll(".nl4-range-ticks span").forEach((sp, i) => sp.classList.toggle("active", i === idx));
+        updateSettingsSilently((s) => {
+          s.livingWorld.encounterFrequency = cur.key;
+          return s;
+        });
+        refreshPresetCardHighlight();
+        scheduleDeferredPersist(false);
+      }
       return;
     }
 
@@ -3244,6 +3506,11 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "apply-settings-preset") {
+      await applySettingsPreset(actBtn.dataset.preset || "");
+      return;
+    }
+
     if (act === "sync-wb") {
       const res = await syncWorldbook(host, engine.getChatState(), engine.getSettings());
       if (res.ok) notify("success", res.removed ? "已移除世界书条目" : `已同步到「${res.bookName || "世界书"}」`);
@@ -3322,15 +3589,25 @@ export function mountUi(host, engine) {
     }
   });
 
-  // Live roster search filter & encounter frequency slider preview without losing input focus
+  // Live roster search filter & gradient slider preview without losing focus or breaking transition
   panel.addEventListener("input", (e) => {
     if (e.target.dataset?.lwFreqSlider != null) {
       const idx = Math.max(0, Math.min(3, Math.round(Number(e.target.value) || 0)));
+      syncRangeTrackVisual(e.target, idx, 0, 3, FREQ_SLIDER_GRADS, FREQ_KNOB_COLORS);
       const cur = ENCOUNTER_FREQ_LEVELS[idx] || ENCOUNTER_FREQ_LEVELS[2];
       const wrap = e.target.closest(".nl4-slider-wrap");
       const descEl = wrap?.querySelector("#nl4-freq-desc");
       if (descEl) descEl.textContent = `${cur.label}：${cur.desc}`;
       wrap?.querySelectorAll(".nl4-range-ticks span").forEach((sp, i) => sp.classList.toggle("active", i === idx));
+      return;
+    }
+    if (e.target.dataset?.intervalSlider != null) {
+      const iv = Math.max(1, Math.min(5, Math.round(Number(e.target.value) || 1)));
+      syncRangeTrackVisual(e.target, iv, 1, 5, INTERVAL_SLIDER_GRADS, INTERVAL_KNOB_COLORS);
+      const wrap = e.target.closest(".nl4-slider-wrap");
+      const descEl = wrap?.querySelector("#nl4-interval-desc");
+      if (descEl) descEl.textContent = INTERVAL_LABELS[iv - 1] || INTERVAL_LABELS[0];
+      wrap?.querySelectorAll(".nl4-range-ticks span").forEach((sp, i) => sp.classList.toggle("active", i + 1 === iv));
       return;
     }
     if (e.target.id === "nl4-roster-search") {
@@ -3388,10 +3665,16 @@ export function mountUi(host, engine) {
     }
     if (el.dataset.setting) {
       const k = el.dataset.setting;
-      engine.updateSettings((s) => {
+      const fn = (s) => {
         s[k] = el.type === "checkbox" ? el.checked : el.value;
         return s;
-      });
+      };
+      if (el.type === "checkbox") {
+        updateSettingsSilently(fn);
+        refreshPresetCardHighlight();
+      } else {
+        engine.updateSettings(fn);
+      }
       if (k === "orbAutoHideEdge") {
         const curLeft = parseFloat(orb.style.left);
         const curTop = parseFloat(orb.style.top);
@@ -3400,6 +3683,18 @@ export function mountUi(host, engine) {
         }
         syncOrbStatus();
       }
+      if (k === "enabled") scheduleDeferredPersist(false);
+      return;
+    }
+    if (el.dataset.intervalSlider != null) {
+      const iv = Math.max(1, Math.min(5, Math.round(Number(el.value) || 1)));
+      syncRangeTrackVisual(el, iv, 1, 5, INTERVAL_SLIDER_GRADS, INTERVAL_KNOB_COLORS);
+      updateSettingsSilently((s) => {
+        s.autoUpdateInterval = iv;
+        return s;
+      });
+      refreshPresetCardHighlight();
+      scheduleDeferredPersist(false);
       return;
     }
     if (el.dataset.settingNum) {
@@ -3428,12 +3723,14 @@ export function mountUi(host, engine) {
     }
     if (el.dataset.lwFreqSlider != null) {
       const idx = Math.max(0, Math.min(3, Math.round(Number(el.value) || 0)));
+      syncRangeTrackVisual(el, idx, 0, 3, FREQ_SLIDER_GRADS, FREQ_KNOB_COLORS);
       const picked = ENCOUNTER_FREQ_LEVELS[idx] || ENCOUNTER_FREQ_LEVELS[2];
-      engine.updateSettings((s) => {
+      updateSettingsSilently((s) => {
         s.livingWorld.encounterFrequency = picked.key;
         return s;
       });
-      await engine.persistState(null, false).catch(() => {});
+      refreshPresetCardHighlight();
+      scheduleDeferredPersist(false);
       return;
     }
     if (el.dataset.lwDepth) {
@@ -3449,10 +3746,17 @@ export function mountUi(host, engine) {
     if (el.dataset.lw) {
       const k = el.dataset.lw;
       const fn = (s) => {
-        if (el.type === "checkbox") s.livingWorld[k] = el.checked;
-        else if (k === "isolatedMode") {
+        if (el.type === "checkbox") {
+          s.livingWorld[k] = el.checked;
+          if (k === "stageInjectEnabled") {
+            s.livingWorld.stageInjectPace = el.checked ? (s.livingWorld.stageInjectPace === "off" ? "normal" : s.livingWorld.stageInjectPace || "normal") : "off";
+          }
+        } else if (k === "isolatedMode") {
           s.livingWorld.isolatedMode = el.value;
           s.livingWorld.isolatedNpcCalls = el.value !== "off";
+        } else if (k === "stageInjectPace") {
+          s.livingWorld.stageInjectPace = el.value;
+          s.livingWorld.stageInjectEnabled = el.value !== "off";
         } else if (k === "maxDynamicWorldClocks") {
           const val = Number(el.value);
           s.livingWorld.maxDynamicWorldClocks = Number.isFinite(val) ? Math.max(0, Math.min(5, Math.round(val))) : 1;
@@ -3460,9 +3764,17 @@ export function mountUi(host, engine) {
         else s.livingWorld[k] = Math.max(1, Math.min(10, Math.round(Number(el.value) || 3)));
         return s;
       };
-      if (el.type === "checkbox" || el.tagName === "SELECT") engine.updateSettings(fn);
-      else updateSettingsSilently(fn);
-      await engine.persistState(null, false).catch(() => {});
+      if (el.type === "checkbox") {
+        updateSettingsSilently(fn);
+        refreshPresetCardHighlight();
+        scheduleDeferredPersist(false);
+      } else if (el.tagName === "SELECT") {
+        engine.updateSettings(fn);
+        await engine.persistState(null, false).catch(() => {});
+      } else {
+        updateSettingsSilently(fn);
+        await engine.persistState(null, false).catch(() => {});
+      }
       return;
     }
     if (el.dataset.api) {
@@ -3482,13 +3794,20 @@ export function mountUi(host, engine) {
     }
     if (el.dataset.wb) {
       const k = el.dataset.wb;
-      engine.updateSettings((s) => {
+      const fn = (s) => {
         s.worldbook[k] = el.type === "checkbox" ? el.checked : el.value;
         if (k === "injectMode" && el.value === "minimal") s.worldbook.customFields = [...WB_PRESETS.minimal];
         else if (k === "injectMode" && el.value === "full") s.worldbook.customFields = [...WB_PRESETS.full];
         return s;
-      });
-      await engine.persistState(null, true).catch(() => {});
+      };
+      if (el.type === "checkbox") {
+        updateSettingsSilently(fn);
+        refreshPresetCardHighlight();
+        scheduleDeferredPersist(true);
+      } else {
+        engine.updateSettings(fn);
+        await engine.persistState(null, true).catch(() => {});
+      }
       return;
     }
     if (el.dataset.wbNum) {
@@ -3502,7 +3821,7 @@ export function mountUi(host, engine) {
     }
     if (el.dataset.wbField) {
       const fieldKey = el.dataset.wbField;
-      engine.updateSettings((s) => {
+      updateSettingsSilently((s) => {
         const cur = new Set(
           s.worldbook.injectMode === "minimal"
             ? WB_PRESETS.minimal
@@ -3516,7 +3835,10 @@ export function mountUi(host, engine) {
         s.worldbook.customFields = Array.from(cur);
         return s;
       });
-      await syncWorldbook(host, engine.getChatState(), engine.getSettings()).catch(() => {});
+      const modeSel = panel.querySelector('select[data-wb="injectMode"]');
+      if (modeSel) modeSel.value = "custom";
+      refreshPresetCardHighlight();
+      scheduleDeferredPersist(true);
       return;
     }
     if (el.dataset.cost) {
@@ -3532,13 +3854,12 @@ export function mountUi(host, engine) {
         }
         return s;
       };
-      if (el.type === "checkbox") engine.updateSettings(fn);
-      else updateSettingsSilently(fn);
+      updateSettingsSilently(fn);
       return;
     }
     if (el.dataset.segToggle != null) {
       const idx = Number(el.dataset.segToggle);
-      engine.updateSettings((s) => {
+      updateSettingsSilently((s) => {
         if (s.customSegments[idx]) s.customSegments[idx].enabled = el.checked;
         return s;
       });
@@ -3633,6 +3954,10 @@ export function mountUi(host, engine) {
       if (pulseTimer) {
         clearTimeout(pulseTimer);
         pulseTimer = null;
+      }
+      if (deferredPersistTimer) {
+        clearTimeout(deferredPersistTimer);
+        deferredPersistTimer = null;
       }
       while (healTimers.length) {
         clearTimeout(healTimers.pop());

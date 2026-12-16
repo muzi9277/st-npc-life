@@ -13,6 +13,7 @@ import {
   NPC_STANCES,
   NPC_TIERS,
   REASONING_EFFORT_LEVELS,
+  STAGE_INJECT_PACES,
   WB_PRESETS,
   WORLD_EVENT_PACES,
   WORLD_EVENT_STAGES,
@@ -107,6 +108,11 @@ function mergeSettings(raw) {
     ? Math.max(0, Math.min(20, Math.round(rawMaxSubCalls)))
     : base.cost.maxSubApiCallsPerTurn;
   const validEventPace = WORLD_EVENT_PACES.includes(lwRaw.worldEventPace) ? lwRaw.worldEventPace : "normal";
+  const validStagePace = STAGE_INJECT_PACES.includes(lwRaw.stageInjectPace)
+    ? lwRaw.stageInjectPace
+    : lwRaw.stageInjectEnabled === false
+      ? "off"
+      : "normal";
   const rawMaxEvents = Number(lwRaw.maxActiveWorldEvents);
   const maxActiveWorldEvents = Number.isFinite(rawMaxEvents)
     ? Math.max(1, Math.min(5, Math.round(rawMaxEvents)))
@@ -144,7 +150,8 @@ function mergeSettings(raw) {
       worldEventsEnabled: lwRaw.worldEventsEnabled !== false,
       worldEventPace: validEventPace,
       maxActiveWorldEvents,
-      stageInjectEnabled: lwRaw.stageInjectEnabled !== false,
+      stageInjectEnabled: lwRaw.stageInjectEnabled !== false && validStagePace !== "off",
+      stageInjectPace: validStagePace,
       stageInjectDepth,
       stageInjectRole,
       npcInteractionsEnabled: lwRaw.npcInteractionsEnabled !== false,
