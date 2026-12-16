@@ -35,6 +35,7 @@ import {
   trimLedger,
   upsertWorldTrend
 } from "./livingWorld.js";
+import { describeRelationshipNuance } from "./relationship.js";
 import { normalizeAliases } from "./text.js";
 import { syncWorldbook } from "./worldbook.js";
 
@@ -1235,6 +1236,13 @@ export function mountUi(host, engine) {
                 return `<button type="button" class="nl4-stance-pill ${cls} ${curStance === st ? "active" : ""}" data-act="set-stance" data-npc="${esc(name)}" data-stance="${esc(st)}">${esc(st)}</button>`;
               }).join("")}
             </div>
+            ${(() => {
+              const bk = resolveNpcBondKind(card);
+              const nu = describeRelationshipNuance(card);
+              if (!bk && !nu.label) return "";
+              const parts = [bk, nu.label].filter(Boolean).join(" · ");
+              return `<div class="nl4-muted" style="font-size:12px;margin:4px 0 6px" title="${esc(nu.reason)}">🤝 关系判断：<b>${esc(parts)}</b>${nu.reason ? ` <span style="opacity:.8">（${esc(nu.reason)}）</span>` : ""}</div>`;
+            })()}
             <div class="nl4-stance-bar" title="核心角色每轮必更且可用顶栏「⭐ 仅更核心」精修；常驻与边缘按轮换间隔节省 Token 防偷懒">
               <span class="nl4-muted">重要度：</span>
               ${TIER_DEFS.map((t) => {
@@ -2367,13 +2375,22 @@ export function mountUi(host, engine) {
             const deferredHtml = diag.deferredItems?.length
               ? `<ul style="margin:4px 0 0 18px;padding:0;font-size:12px">${diag.deferredItems.map((d) => `<li><b>${esc(d.npc)}</b>：${esc(d.reason)}</li>`).join("")}</ul>`
               : `<div class="nl4-muted" style="font-size:12px">暂无被暂缓的角色</div>`;
+            const relSummaryHtml = diag.relationshipSummary?.length
+              ? `<ul style="margin:4px 0 0 18px;padding:0;font-size:12px">${diag.relationshipSummary.map((r) => `<li><b>${esc(r.npc)}</b>：${esc(r.stance)} · ${esc(r.bondKind)}${r.nuance ? `（${esc(r.nuance)}）` : ""}<span class="nl4-muted"> — ${esc(r.reason)}</span></li>`).join("")}</ul>`
+              : `<div class="nl4-muted" style="font-size:12px">暂无已追踪角色</div>`;
+            const landing = preview && typeof preview === "object" ? preview.lastTurnLanding : null;
+            const landingHtml = landing
+              ? `<div style="font-size:12px"><b>上轮正文接牌核对（第 ${esc(landing.floor)} 楼）：</b>${landing.landed?.length ? `✅ 已体现：${esc(landing.landed.join("、"))}` : ""}${landing.landed?.length && landing.missed?.length ? " ｜ " : ""}${landing.missed?.length ? `⚠️ 正文未提：${esc(landing.missed.join("、"))}` : ""}</div>`
+              : "";
             return `
             <details data-details-id="stage-diag" style="margin-top:8px" ${persistedOpenDetails.has("stage-diag") ? "open" : ""}>
               <summary class="nl4-muted" style="cursor:pointer">🔍 下轮出牌透明板（看清插件准备递什么、拦了谁）</summary>
               <div class="nl4-card" style="margin-top:6px;display:flex;flex-direction:column;gap:8px;font-size:12px">
                 <div><b>当前场景：</b>${esc(diag.sceneLabel)}（${esc(diag.sceneSource)}）${diag.doorLocked ? " · 🔒 房门反锁" : ""} ｜ <b>同场：</b>${esc(inSceneStr)}</div>
+                ${landingHtml}
                 <div><b>下一轮准备递给正文的牌：</b>${cardsHtml}</div>
                 <div><b>本轮暂缓 / 未触发的角色：</b>${deferredHtml}</div>
+                <div><b>角色关系自动判定依据：</b>${relSummaryHtml}</div>
               </div>
             </details>`;
           })()}

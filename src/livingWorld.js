@@ -32,12 +32,17 @@ import {
   textMentionsNpc
 } from "./text.js";
 import { formatWorldbookEntry } from "./worldbook.js";
+import {
+  describeRelationshipNuance,
+  resolveNpcBondKindSmart,
+  updateNpcRelationshipProfile
+} from "./relationship.js";
 
 const INTERNAL_CARD_KEYS = new Set([
   "lastSeenFloor", "lastSeenTime", "leaveSnapshot", "bondScore", "intimateTurns",
   "hostilityScore", "bossPressure", "bossLastDispatchFloor", "bossPeakFloor",
   "seekingSinceFloor", "tierLocked", "lastUpdatedFloor", "stanceSoftenStreak", "activityModeLocked",
-  "stanceShiftHint", "bondKindLocked", "userEditedAtFloor", "userEditedFields"
+  "stanceShiftHint", "bondKindLocked", "userEditedAtFloor", "userEditedFields", "relProfile"
 ]);
 
 export function isRecentlyUserEdited(card, currentFloor = 0, maxFloors = 10) {
@@ -496,8 +501,6 @@ export function updatePresenceAndSnapshots(
   const skipIxSet = new Set(Array.isArray(skipInteractionIds) ? skipInteractionIds : []);
 
   const sceneText = [narrativeText, latestUserText].filter(Boolean).join("\n");
-  const hasIntimateBeat = Boolean(sceneText && INTIMATE_INTERACT_RE.test(sceneText));
-  const hasHostileBeat = Boolean(sceneText && HOSTILE_INTERACT_RE.test(sceneText));
   const playerCalledSet = new Set(latestUserText ? detectInSceneNpcs(latestUserText, chatState.npcs) : []);
   const freq = settings?.livingWorld?.encounterFrequency || "normal";
   const bossThreshold = (ENCOUNTER_FREQ_CFG[freq] || ENCOUNTER_FREQ_CFG.normal).bossThreshold || 36;
@@ -524,19 +527,14 @@ export function updatePresenceAndSnapshots(
       meta.inSceneStreak[name] = (Number(meta.inSceneStreak[name]) || 0) + 1;
       if (meta.pinnedNpc === name) meta.pinnedNpc = "";
 
-      if (hasIntimateBeat && stance !== "敌对") {
-        card.bondScore = Math.min(100, (Number(card.bondScore) || 0) + 10);
-        card.intimateTurns = (Number(card.intimateTurns) || 0) + 1;
-      } else if (hasHostileBeat) {
-        if (stance === "敌对" || stance === "戒备" || (stance === "中立" && computeEffectiveBond(card) < 24)) {
-          card.hostilityScore = Math.min(100, (Number(card.hostilityScore) || 0) + 10);
-        }
-      } else if (stance !== "敌对" && stance !== "戒备") {
-        const curBond = Number(card.bondScore) || 0;
-        if (curBond < 20) {
-          card.bondScore = Math.min(20, curBond + 4);
-        }
-      }
+      updateNpcRelationshipProfile(chatState, name, card, {
+        inScene: true,
+        inSceneNames,
+        sceneText,
+        currentFloor: safeFloor,
+        effectiveStance: stance,
+        effectiveBond: computeEffectiveBond(card)
+      });
 
       const plan = String(card["藏起来的打算"] || "").trim();
       if (!plan || /^(无|没有|暂无|已清空|已解决)$/i.test(plan)) {
@@ -558,6 +556,22 @@ export function updatePresenceAndSnapshots(
     } else {
       if (!card.leaveSnapshot) {
         card.leaveSnapshot = buildLeaveSnapshot(card, safeFloor, curTime);
+      }
+      const hasCrossSignals = Boolean(
+        card.relProfile ||
+          (Array.isArray(card["未完成事项"]) && card["未完成事项"].length) ||
+          (Array.isArray(card["主观小记"]) && card["主观小记"].length) ||
+          (chatState.world?.echoes || []).some((e) => e && e.kind === "npc" && e.owner === name)
+      );
+      if (hasCrossSignals) {
+        updateNpcRelationshipProfile(chatState, name, card, {
+          inScene: false,
+          inSceneNames,
+          sceneText: "",
+          currentFloor: safeFloor,
+          effectiveStance: resolveNpcStance(card),
+          effectiveBond: computeEffectiveBond(card)
+        });
       }
       delete meta.inSceneStreak[name];
       delete meta.secretRepeat[name];
@@ -1374,20 +1388,8 @@ export function isHighBondNpc(card) {
   );
 }
 
-const BOND_ROMANTIC_RE = /(恋人|伴侣|妻子|太太|老婆|丈夫|老公|未婚妻|女友|男友|爱人|暗恋|爱慕|倾心|心悦|暧昧|情愫|心动)/;
-const BOND_SUB_RE = /(随从|部下|侍卫|护卫|管家|女仆|弟子|徒弟|手下|下属|效忠|主公|主上|少主)/;
-const BOND_MENTOR_FAM_RE = /(师父|师尊|导师|老师|长辈|父亲|母亲|爸爸|妈妈|姐姐|哥哥|妹妹|弟弟|兄长|家人|亲人|叔父|姑姑)/;
-const BOND_FRIEND_RE = /(挚友|死党|好友|战友|搭档|同袍|兄弟|闺蜜|伙伴|同伴|队友|同学|同事)/;
-
 export function resolveNpcBondKind(card) {
-  if (!card || typeof card !== "object") return "";
-  if (NPC_BOND_KINDS.includes(card["关系性质"])) return card["关系性质"];
-  const blob = `${card["身份锚点"] || ""} ${card["心事"] || ""}`;
-  if (BOND_SUB_RE.test(blob)) return "随从部下";
-  if (BOND_ROMANTIC_RE.test(blob) || (Number(card.intimateTurns) || 0) >= 2) return "暧昧恋人";
-  if (BOND_MENTOR_FAM_RE.test(blob)) return "师长亲人";
-  if (BOND_FRIEND_RE.test(blob)) return "挚友同袍";
-  return "";
+  return resolveNpcBondKindSmart(card);
 }
 
 export function classifyBondTemperament(card) {
@@ -4821,13 +4823,15 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       const card = chatState.npcs?.[name];
       if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
       const stance = resolveNpcStance(card);
+      const nuance = describeRelationshipNuance(card);
+      const nuanceSuffix = nuance.label ? `（当前微妙状态：${nuance.label}）` : "";
       if (stance === "敌对") {
         stanceLockLines.push(
-          `- 【${name} · 敌对立场】：保留原本的敌意与防备底色，不因廉价几句空话凭空洗白；若其档案中已有明确认输、妥协、权宜配合或新打算，则按其自身性格与处境演出，勿机械死扛。`
+          `- 【${name} · 敌对立场】${nuanceSuffix}：保留原本的敌意与防备底色，不因廉价几句空话凭空洗白；若其档案中已有明确认输、妥协、权宜配合或新打算，则按其自身性格与处境演出，勿机械死扛。`
         );
       } else if (stance === "戒备") {
         stanceLockLines.push(
-          `- 【${name} · 戒备立场】：保持应有的警惕与分寸，严禁无端突然自来熟或毫无防备地交底；至于如何试探、留余地或是否松口，完全顺其自身性格与最新心事/打算自然演出。`
+          `- 【${name} · 戒备立场】${nuanceSuffix}：保持应有的警惕与分寸，严禁无端突然自来熟或毫无防备地交底；至于如何试探、留余地或是否松口，完全顺其自身性格与最新心事/打算自然演出。`
         );
       }
       if (stanceLockLines.length >= 2) break;
@@ -5342,7 +5346,8 @@ export function buildStageDiagnostics(chatState, settings, context = {}) {
     doorLocked: Boolean(sceneCtx.doorLocked),
     disabledReason: "",
     activeCards: [],
-    deferredItems: []
+    deferredItems: [],
+    relationshipSummary: []
   };
 
   if (!settings?.enabled || !settings?.livingWorld?.enabled || settings.livingWorld?.stageInjectEnabled === false) {
@@ -5478,6 +5483,39 @@ export function buildStageDiagnostics(chatState, settings, context = {}) {
       }
       base.deferredItems.push({ npc: name, reason });
     }
+  }
+
+  // 3. Relationship judgment summary (code-driven evidence readout for key NPCs, max 6)
+  const relCandidates = Object.keys(chatState?.npcs || {})
+    .filter((n) => {
+      const c = chatState.npcs[n];
+      return c && c.tracked !== false && !isDeceased(chatState, n);
+    })
+    .sort((a, b) => {
+      const ia = inSceneSet.has(a) ? 1 : 0;
+      const ib = inSceneSet.has(b) ? 1 : 0;
+      if (ib !== ia) return ib - ia;
+      const ea = isRecentlyUserEdited(chatState.npcs[a], currentFloor, 10) ? 1 : 0;
+      const eb = isRecentlyUserEdited(chatState.npcs[b], currentFloor, 10) ? 1 : 0;
+      if (eb !== ea) return eb - ea;
+      const ca = resolveNpcTier(chatState.npcs[a]) === "core" ? 1 : 0;
+      const cb = resolveNpcTier(chatState.npcs[b]) === "core" ? 1 : 0;
+      return cb - ca;
+    })
+    .slice(0, 6);
+
+  for (const name of relCandidates) {
+    const card = chatState.npcs[name];
+    const stance = resolveNpcStance(card);
+    const bondKind = resolveNpcBondKind(card);
+    const nuance = describeRelationshipNuance(card);
+    base.relationshipSummary.push({
+      npc: name,
+      stance,
+      bondKind: bondKind || "未细分",
+      nuance: nuance.label || "",
+      reason: nuance.reason
+    });
   }
 
   return base;

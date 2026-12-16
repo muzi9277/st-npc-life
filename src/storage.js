@@ -23,6 +23,7 @@ import {
   createEmptyChatState
 } from "./constants.js";
 import { normalizeAliases } from "./text.js";
+import { sanitizeRelProfile } from "./relationship.js";
 
 function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj));
@@ -351,6 +352,9 @@ export function sanitizeNpcCard(name, raw = {}) {
       if (deduped.length >= 10) break;
     }
     if (deduped.length) card.userEditedFields = deduped;
+  }
+  if (src.relProfile && typeof src.relProfile === "object") {
+    card.relProfile = sanitizeRelProfile(src.relProfile);
   }
   return card;
 }

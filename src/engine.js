@@ -76,8 +76,10 @@ import {
   extractStoryDate,
   fastHash,
   normalizeAliases,
-  stripEjsTemplates
+  stripEjsTemplates,
+  textMentionsNpc
 } from "./text.js";
+import { ensureRelProfile, reconcileSubApiStance } from "./relationship.js";
 import { findNpcPersonaRef, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
 
 export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状态引擎：让世界里的 NPC 在主角视野之外也保持真实立体生活与人际往来。
@@ -115,7 +117,7 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
     "身份锚点": "性格底色 + 常去场所 + 行为底线（新建必填）",
     "活动模式": "坐镇幕后|一线奔走|受制/边缘（建档必填）",
     "对主角立场": "亲密|友善|中立|戒备|敌对",
-    "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下（仅亲密/友善且明确时填，平时省略）",
+    "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下（仅首次建档明显时可填，平时省略）",
     "别名": ["昵称"],
     "位置": "归属/具名地标",
     "当前在做": "此刻具体动作",
@@ -719,40 +721,9 @@ export function mergeUpdateResponse(
         card["关系性质"] = nextBondKind;
       }
 
-      // Code-level Stance Anti-Sycophancy Hysteresis: worsening applies fast; softening clamps to 1 step & hostile requires streak >= 2
-      const prevStance = card["对主角立场"] || resolveNpcStance(card);
+      // Code-level Stance Anti-Sycophancy Hysteresis & behavioral evidence reconciliation
       const nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
-      if (NPC_STANCES.includes(nextStance)) {
-        const curIdx = NPC_STANCES.indexOf(card["对主角立场"]);
-        const nextIdx = NPC_STANCES.indexOf(nextStance);
-        if (curIdx === -1) {
-          card["对主角立场"] = nextStance;
-          delete card.stanceSoftenStreak;
-        } else if (nextIdx > curIdx) {
-          card["对主角立场"] = nextStance;
-          delete card.stanceSoftenStreak;
-        } else if (nextIdx < curIdx) {
-          const curStance = NPC_STANCES[curIdx];
-          const clampedTarget = NPC_STANCES[curIdx - 1];
-          if (curStance === "敌对") {
-            const streak = (Number(card.stanceSoftenStreak) || 0) + 1;
-            if (streak >= 2) {
-              card["对主角立场"] = clampedTarget;
-              delete card.stanceSoftenStreak;
-            } else {
-              card.stanceSoftenStreak = streak;
-            }
-          } else {
-            card["对主角立场"] = clampedTarget;
-            delete card.stanceSoftenStreak;
-          }
-        } else {
-          delete card.stanceSoftenStreak;
-        }
-      }
-      if (card["对主角立场"] && prevStance && card["对主角立场"] !== prevStance) {
-        card.stanceShiftHint = `${prevStance}->${card["对主角立场"]}`;
-      }
+      reconcileSubApiStance(card, nextStance, floorId);
       for (const f of strFields) {
         if (typeof val[f] === "string") {
           const trimmed = val[f].trim();
@@ -914,7 +885,36 @@ export function createNpcLifeEngine(host) {
   let runningBeforeGen = null;
   let pendingAmbientHint = null;
   let pendingTriggeredEchoIds = [];
+  let pendingStageTrack = null;
+  let lastTurnLanding = null;
   let latestWorldPulse = null;
+
+  const extractStageTrackItems = (stageText = "", npcs = {}) => {
+    const inner = String(stageText || "")
+      .replace(/^<npc_life_stage>\s*|\s*<\/npc_life_stage>$/g, "")
+      .trim();
+    if (!inner) return [];
+    const npcNames = Object.keys(npcs || {});
+    if (!npcNames.length) return [];
+    const items = [];
+    const seen = new Set();
+    for (const blk of inner.split(/\n{2,}/)) {
+      const lines = blk.split("\n").map((l) => l.trim()).filter(Boolean);
+      if (!lines.length || lines[0].startsWith("【本轮即时演出准则")) continue;
+      const head = lines[0].replace(/^【|】.*$/g, "").slice(0, 14);
+      for (const line of lines.slice(1)) {
+        if (!line.startsWith("- ")) continue;
+        const hitNpc = npcNames.find((n) => line.includes(n));
+        if (!hitNpc) continue;
+        const key = `${hitNpc}|${head}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push({ npc: hitNpc, label: `${hitNpc}（${head}）` });
+        if (items.length >= 4) return items;
+      }
+    }
+    return items;
+  };
 
   const recordWorldPulse = (rawText) => {
     const text = String(rawText || "").trim().slice(0, 32);
@@ -992,6 +992,7 @@ export function createNpcLifeEngine(host) {
       if (trackPendingAmbient) {
         pendingAmbientHint = null;
         pendingTriggeredEchoIds = [];
+        pendingStageTrack = null;
       }
       await host.prompt.setInjection("", depth);
       await host.prompt.setStageInjection?.("", stageDepth);
@@ -1018,6 +1019,8 @@ export function createNpcLifeEngine(host) {
     if (trackPendingAmbient) {
       pendingAmbientHint = stageRes.ambientHint ? { ...stageRes.ambientHint, floor: currentFloor } : null;
       pendingTriggeredEchoIds = Array.isArray(stageRes.triggeredEchoIds) ? stageRes.triggeredEchoIds : [];
+      const tracked = extractStageTrackItems(stageText, chatState.npcs);
+      pendingStageTrack = tracked.length ? { floor: currentFloor, items: tracked } : null;
     }
     await host.prompt.setInjection(parallelText, depth);
     await host.prompt.setStageInjection?.(stageText, stageDepth, stageRole);
@@ -1395,15 +1398,28 @@ export function createNpcLifeEngine(host) {
     if (!card || !NPC_STANCES.includes(cleanStance)) return chatState;
     card["对主角立场"] = cleanStance;
     delete card.stanceSoftenStreak;
+    const rp = ensureRelProfile(card);
     if (cleanStance === "亲密") {
       card.bondScore = Math.max(24, Number(card.bondScore) || 0);
       if ((Number(card.hostilityScore) || 0) >= 20) card.hostilityScore = 0;
+      rp.tension = Math.min(rp.tension, 10);
+      rp.trust = Math.max(rp.trust, 28);
     } else if (cleanStance === "友善" || cleanStance === "中立") {
       if ((Number(card.hostilityScore) || 0) >= 20) card.hostilityScore = 0;
       if (cleanStance === "中立" && (Number(card.bondScore) || 0) >= 24) card.bondScore = 12;
+      rp.tension = Math.min(rp.tension, 15);
+    } else if (cleanStance === "戒备") {
+      rp.tension = Math.max(rp.tension, 28);
     } else if (cleanStance === "敌对") {
       card.hostilityScore = Math.max(24, Number(card.hostilityScore) || 0);
+      rp.tension = Math.max(rp.tension, 55);
     }
+    const editFloor = Math.max(0, Number(chatState.lastProcessedFloor) || 0);
+    const prevEdited = card.userEditedAtFloor === editFloor && Array.isArray(card.userEditedFields)
+      ? card.userEditedFields
+      : [];
+    card.userEditedAtFloor = editFloor;
+    card.userEditedFields = Array.from(new Set([...prevEdited, "对主角立场"])).slice(0, 10);
     return await persistState(null, true);
   };
 
@@ -1479,6 +1495,7 @@ export function createNpcLifeEngine(host) {
       nativeInjectionText,
       stageInjectionText,
       stageDiagnostics,
+      lastTurnLanding,
       stageActive: stageEnabled,
       stageDepth,
       totalTokens
@@ -1880,6 +1897,17 @@ export function createNpcLifeEngine(host) {
         });
         pendingAmbientHint = null;
         pendingTriggeredEchoIds = [];
+        if (pendingStageTrack && Array.isArray(pendingStageTrack.items) && pendingStageTrack.items.length) {
+          const landed = [];
+          const missed = [];
+          for (const it of pendingStageTrack.items) {
+            const hit = textMentionsNpc(narrativeLatest, it.npc, chatState.npcs?.[it.npc]?.aliases);
+            if (hit) landed.push(it.label);
+            else missed.push(it.label);
+          }
+          lastTurnLanding = { floor: floorId, landed, missed };
+        }
+        pendingStageTrack = null;
 
         // Local living-world tick (0 extra API calls)
         updatePresenceAndSnapshots(chatState, {
