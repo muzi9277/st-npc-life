@@ -196,17 +196,22 @@ async function boot() {
     host.events.on(ev.CHARACTER_MESSAGE_RENDERED, () => scheduleAutoUpdate("CHARACTER_MESSAGE_RENDERED"));
   }
 
-  // 2. Before main generation -> filter quiet/dryRun/impersonate, track real generation window, single-flight prompt injection
+  // 2. Before main generation -> filter quiet/dryRun/impersonate, rollback BEFORE regenerate/swipe, track real generation window, single-flight prompt injection
   host.events.on(ev.GENERATION_STARTED, async (type, _params, dryRun) => {
     if (dryRun || type === "quiet" || type === "impersonate") return;
+    const genType = String(type || "");
     recentGeneration = {
       active: true,
       chatId: host.chat.currentChatId(),
       startedAt: Date.now(),
       endedAt: 0,
-      type: String(type || "")
+      type: genType
     };
-    await engine.handleBeforeGeneration({ type: String(type || ""), dryRun: Boolean(dryRun) });
+    if (genType === "regenerate" || genType === "swipe") {
+      lastAutoTriggeredKey = "";
+      await engine.prepareForFloorReroll(host.chat.lastMessageId());
+    }
+    await engine.handleBeforeGeneration({ type: genType, dryRun: Boolean(dryRun) });
   });
 
   if (ev.GENERATION_ENDED) {
@@ -222,16 +227,18 @@ async function boot() {
     });
   }
 
-  // 3. Swipe / delete -> unified rollback for BOTH NPC cards & living-world/clocks!
+  // 3. Swipe / delete -> unified rollback & per-swipe instant cache restore for BOTH NPC cards & living-world/clocks!
   host.events.on(ev.MESSAGE_DELETED, async () => {
     lastAutoTriggeredKey = "";
     await engine.handleRollback();
   });
 
-  host.events.on(ev.MESSAGE_SWIPED, async () => {
+  host.events.on(ev.MESSAGE_SWIPED, async (mesId) => {
     lastAutoTriggeredKey = "";
-    const lastId = host.chat.lastMessageId();
-    await engine.handleRollback(Math.max(-1, lastId - 1));
+    const swRes = await engine.handleSwipe(mesId);
+    if (swRes?.restoredFromCache) {
+      lastAutoTriggeredKey = buildProcessedKeyFromState(host.chat.currentChatId(), engine.getChatState());
+    }
   });
 
   // 4. Switch chat & app ready -> reload independent v4 chat state & refresh injections ONLY (never trigger isolated API calls)
