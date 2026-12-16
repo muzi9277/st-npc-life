@@ -353,6 +353,9 @@ export function sanitizeNpcCard(name, raw = {}) {
     }
     if (deduped.length) card.userEditedFields = deduped;
   }
+  if (typeof src.playerDirective === "string" && src.playerDirective.trim()) {
+    card.playerDirective = src.playerDirective.trim().slice(0, 240);
+  }
   if (src.relProfile && typeof src.relProfile === "object") {
     card.relProfile = sanitizeRelProfile(src.relProfile);
   }

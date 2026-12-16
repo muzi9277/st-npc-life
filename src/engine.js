@@ -117,7 +117,7 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
     "身份锚点": "性格底色 + 常去场所 + 行为底线（新建必填）",
     "活动模式": "坐镇幕后|一线奔走|受制/边缘（建档必填）",
     "对主角立场": "亲密|友善|中立|戒备|敌对",
-    "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下（仅首次建档明显时可填，平时省略）",
+    "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路（仅关系明确时可填，初识临时合作填合作同路或省略）",
     "别名": ["昵称"],
     "位置": "归属/具名地标",
     "当前在做": "此刻具体动作",
@@ -171,7 +171,7 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
    - 每个 NPC 只知道自己亲眼看到、亲耳听到、亲身经历或正文明确写明被告知/传信的事。未出场的 NPC 不知道最新正文与【最新用户输入】里的任何内容，即使以“听说/担心”的形式也不得泄露未告知事件。
    - 旧状态卡内容是其过往亲历，默认可信，严禁清洗旧记忆；若旧卡误写入越界信息，本轮修正为它自己知道的内容。
 8. 身份锚点、客观活动模式与对主角立场：
-   - 新建必填 1~2 句「身份锚点」（性格底色 + 常去场所/日常习惯 + 行为底线）、客观「活动模式」（"坐镇幕后" / "一线奔走" / "受制/边缘"）与「对主角立场」（"亲密|友善|中立|戒备|敌对" 之一）；若与主角亲密或友善且定位清晰，可附「关系性质」（"暧昧恋人|挚友同袍|师长亲人|随从部下"）。立场变动须有客观事实支撑，一次最多挪一档，禁止廉价洗白。
+   - 新建必填 1~2 句「身份锚点」（性格底色 + 常去场所/日常习惯 + 行为底线）、客观「活动模式」（"坐镇幕后" / "一线奔走" / "受制/边缘"）与「对主角立场」（"亲密|友善|中立|戒备|敌对" 之一）；若定位清晰可附「关系性质」（"暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路"，初识临时合作请填合作同路或省略）。立场变动须有客观事实支撑，一次最多挪一档，禁止廉价洗白。
 
 输出格式要求：
 - 只输出一个完整 JSON 对象，首个非空白字符必须是 {，最后一个必须是 }。禁止任何解释、Markdown 代码围栏及 <think> / <reasoning> 等思维标签；JSON 字符串内禁止裸换行。
@@ -336,6 +336,13 @@ export function buildUpdateMessages({
     ? `【最新手动改定以档案为准】以下角色档案刚被手动调整（${recentlyEditedNames.join("、")}）：本轮推演一律以他们当前卡片里的「心事 / 藏起来的打算 / 接下来想做 / 当前目标」为最高事实基准，严禁被改前旧剧情或旧事件拽回老思路。`
     : "";
 
+  const directiveLines = Object.keys(currentCards || {})
+    .filter((n) => String(chatState.npcs?.[n]?.playerDirective || "").trim())
+    .map((n) => `- ${n}：${String(chatState.npcs[n].playerDirective).trim()}`);
+  const directiveBlock = directiveLines.length
+    ? `【玩家隐性嘱咐 · 最高优先联动填卡（本轮必消化）】\n以下角色收到了玩家直接写的发展/性格/行动要求，请本轮优先按其要求自然偏移，并顺手把下方卡片的「心事 / 当前状态 / 藏起来的打算 / 接下来想做 / 当前目标」一整套联动改顺；如要求涉及性格或态度偏移，允许在保留原背景的前提下微调「身份锚点」与「对主角立场」（严禁删光原背景）：\n${directiveLines.join("\n")}`
+    : "";
+
   const userBody = stripEjsTemplates(
     [
       `【最近正文回复（共 ${replyCount} 条，最后一条为最新剧情）】\n${repliesText}`,
@@ -348,6 +355,7 @@ export function buildUpdateMessages({
       autoTrackHint,
       directorBlock,
       editedTruthAnchor,
+      directiveBlock,
       offstageMustReturnHint,
       `【现有幕后状态卡（全量保留，如附带人设参考为只读请勿回写）】\n${cardsJson}`,
       "请严格按系统规则输出本轮更新的纯 JSON 对象："
@@ -699,6 +707,7 @@ export function mergeUpdateResponse(
       }
     } else {
       const card = chatState.npcs[existingName];
+      const hasDirective = Boolean(String(card.playerDirective || "").trim());
       const strFields = [
         "位置", "当前在做", "当前状态", "生活状态",
         "心事", "藏起来的打算", "当前目标", "接下来想做",
@@ -706,10 +715,13 @@ export function mergeUpdateResponse(
       ];
       const clearableFields = new Set(["藏起来的打算", "伤势/体力"]);
       const clearSentinelRe = /^(无|没有|暂无|已清空|已解决|已放弃|已暴露|已恢复|痊愈|无伤)$/i;
-      // Preserve stable 身份锚点 unless empty or explicitly provided when short
+      // Preserve stable 身份锚点 unless empty/short, OR temporarily unlocked by a pending playerDirective (guarding against destructive wipes)
       if (typeof val["身份锚点"] === "string" && val["身份锚点"].trim()) {
+        const nextAnc = val["身份锚点"].trim();
         if (!card["身份锚点"] || card["身份锚点"].length < 8) {
-          card["身份锚点"] = val["身份锚点"].trim();
+          card["身份锚点"] = nextAnc;
+        } else if (hasDirective && nextAnc.length >= Math.min(8, Math.floor(card["身份锚点"].length * 0.5))) {
+          card["身份锚点"] = nextAnc;
         }
       }
       const nextActivityMode = String(val["活动模式"] || val.activityMode || "").trim();
@@ -723,7 +735,7 @@ export function mergeUpdateResponse(
 
       // Code-level Stance Anti-Sycophancy Hysteresis & behavioral evidence reconciliation
       const nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
-      reconcileSubApiStance(card, nextStance, floorId);
+      reconcileSubApiStance(card, nextStance, floorId, { allowDirectiveShift: hasDirective });
       for (const f of strFields) {
         if (typeof val[f] === "string") {
           const trimmed = val[f].trim();
@@ -733,6 +745,10 @@ export function mergeUpdateResponse(
             card[f] = trimmed;
           }
         }
+      }
+      // One-shot playerDirective has now been absorbed into the updated card -> auto-clear so it never loops!
+      if (hasDirective) {
+        delete card.playerDirective;
       }
       if (typeof val["近期关键事件"] === "string" && val["近期关键事件"].trim()) {
         const prevLines = String(card["近期关键事件"] || "")
@@ -1183,7 +1199,7 @@ export function createNpcLifeEngine(host) {
   };
 
   const MANUAL_EDIT_TRACK_FIELDS = [
-    "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
+    "playerDirective", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
     "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点"
   ];
   const updateNpc = async (name, fields = {}) => {

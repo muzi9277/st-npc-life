@@ -42,7 +42,7 @@ const INTERNAL_CARD_KEYS = new Set([
   "lastSeenFloor", "lastSeenTime", "leaveSnapshot", "bondScore", "intimateTurns",
   "hostilityScore", "bossPressure", "bossLastDispatchFloor", "bossPeakFloor",
   "seekingSinceFloor", "tierLocked", "lastUpdatedFloor", "stanceSoftenStreak", "activityModeLocked",
-  "stanceShiftHint", "bondKindLocked", "userEditedAtFloor", "userEditedFields", "relProfile"
+  "stanceShiftHint", "bondKindLocked", "userEditedAtFloor", "userEditedFields", "playerDirective", "relProfile"
 ]);
 
 export function isRecentlyUserEdited(card, currentFloor = 0, maxFloors = 10) {
@@ -531,6 +531,8 @@ export function updatePresenceAndSnapshots(
         inScene: true,
         inSceneNames,
         sceneText,
+        narrativeText,
+        latestUserText,
         currentFloor: safeFloor,
         effectiveStance: stance,
         effectiveBond: computeEffectiveBond(card)
@@ -1229,7 +1231,15 @@ export function refreshEncounterQueue(chatState, inSceneNames = []) {
     }
     const nextPlan = String(card["接下来想做"] || "").trim();
     const secretPlan = String(card["藏起来的打算"] || "").trim();
-    const matchedPlan = nextPlan && seekRe.test(nextPlan) ? nextPlan : secretPlan && seekRe.test(secretPlan) ? secretPlan : "";
+    const directive = String(card.playerDirective || "").trim();
+    const matchedPlan =
+      directive && seekRe.test(directive)
+        ? directive.slice(0, 60)
+        : nextPlan && seekRe.test(nextPlan)
+          ? nextPlan
+          : secretPlan && seekRe.test(secretPlan)
+            ? secretPlan
+            : "";
     if (matchedPlan) {
       if (!queue.some((q) => q.npc === name && q.action === matchedPlan)) {
         queue.push({
@@ -1509,7 +1519,9 @@ export function formatHighBondOffstageHints(chatState, currentFloor = 0, setting
             ? "师长/亲人记挂"
             : bondKind === "随从部下"
               ? "随从照看/候命"
-              : "熟稔牵挂";
+              : bondKind === "合作同路"
+                ? "同路照应"
+                : "熟稔牵挂";
     const crossRealm = isCrossRealmSeparated(card["位置"], chatState.playerLocation || "");
     const doingNow = String(card["当前在做"] || "");
     const alreadyDoingQuietCare = /(祈福|祝福|偷偷看|远远看|暗中照拂|暗自牵挂)/.test(doingNow);
@@ -1889,25 +1901,27 @@ export function selectBestEncounterCandidate(
     let bestOppScore = -1;
     for (const [name, card] of Object.entries(chatState.npcs || {})) {
       if (!isEligible(name) || isBossAntagonist(card)) continue;
-      const planBlob = `${card["藏起来的打算"] || ""} ${card["接下来想做"] || ""}`.trim();
+      const directive = String(card.playerDirective || "").trim();
+      const planBlob = `${directive} ${card["藏起来的打算"] || ""} ${card["接下来想做"] || ""}`.trim();
       if (!planBlob || !SLEEP_OPPORTUNITY_RE.test(planBlob)) continue;
       if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
       if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
       if (isCrossRealmSeparated(effectivePlayerLoc, card["位置"])) continue;
       const dist = estimateSoftDistance(card, effectivePlayerLoc, recentReply, latestUserText);
       if (dist === "far") continue;
-      const freshEdited = isRecentlyUserEdited(card, safeFloor, 10);
+      const hasDirective = Boolean(directive);
+      const freshEdited = hasDirective || isRecentlyUserEdited(card, safeFloor, 10);
       if (freshEdited ? !passesMinLeave(name, 1) : !passesCooldown(name)) continue;
       if (!freshEdited && dist !== "near" && globalCooldownBlocked) continue;
       const fit = scoreNpcSceneFit(chatState, name, card, { focusText: sceneCtx.focusText, inSceneNames });
-      const score = (freshEdited ? 40 : 0) + (dist === "near" ? 20 : 6) + fit.score;
+      const score = (hasDirective ? 55 : freshEdited ? 40 : 0) + (dist === "near" ? 20 : 6) + fit.score;
       if (score > bestOppScore) {
         bestOppScore = score;
         bestOpp = {
           npc: name,
           kind: "opportunity_action",
           stance: resolveNpcStance(card),
-          reason: String(card["藏起来的打算"] || card["接下来想做"] || "").trim().slice(0, 60),
+          reason: String(directive || card["藏起来的打算"] || card["接下来想做"] || "").trim().slice(0, 72),
           location: String(card["位置"] || "").trim(),
           sceneMode: sceneCtx.mode,
           doorLocked: sceneCtx.doorLocked,
@@ -1923,6 +1937,32 @@ export function selectBestEncounterCandidate(
   if (sameAreaHit) return sameAreaHit;
 
   if (sceneCtx.mode === "crowded") return null;
+
+  // 2.8 Off-stage playerDirective explicit approach fast-track (bypasses stale global cooldown while respecting space & distance)
+  if (sceneCtx.mode !== "intimate_or_sleep") {
+    const dirSeekRe =
+      /(去找|联系|拜访|送去|告知|找主角|找你|见面|登门|等主角|等你|迎接|守在门口|主动来|过来|找来|出现|偶遇|偷偷看|远远看|暗中跟踪|尾随|求见|投靠|追随|搭话)/;
+    for (const [name, card] of Object.entries(chatState.npcs || {})) {
+      if (!isEligible(name) || isBossAntagonist(card)) continue;
+      const directive = String(card.playerDirective || "").trim();
+      if (!directive || !dirSeekRe.test(directive)) continue;
+      if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
+      if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
+      if (isCrossRealmSeparated(effectivePlayerLoc, card["位置"])) continue;
+      if (estimateSoftDistance(card, effectivePlayerLoc, recentReply, latestUserText) === "far") continue;
+      return {
+        npc: name,
+        kind: "approach",
+        stance: resolveNpcStance(card),
+        reason: `玩家嘱咐方向：${directive.slice(0, 72)}`,
+        location: String(card["位置"] || "").trim(),
+        sceneMode: sceneCtx.mode,
+        doorLocked: sceneCtx.doorLocked,
+        dramaticTag: "",
+        reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+      };
+    }
+  }
 
   // Enforce jittered global encounter cooldown before passive encounters
   if (globalCooldownBlocked) {
@@ -3022,9 +3062,12 @@ export function selectNpcsForUpdateTurn(
     selectedNames.push(n);
   };
 
-  // 1 & 2: Unconditional priority for in-scene & active spotlight arc NPCs
+  // 1 & 2: Unconditional priority for in-scene, active spotlight arc NPCs & NPCs with a pending hidden playerDirective
   for (const n of inSceneNames || []) addName(n);
   for (const n of arcNpcs || []) addName(n);
+  for (const n of trackedNames) {
+    if (String(npcs[n]?.playerDirective || "").trim()) addName(n);
+  }
 
   const effectiveLimit = cap > 0 ? cap : Infinity;
 
@@ -4825,13 +4868,16 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       const stance = resolveNpcStance(card);
       const nuance = describeRelationshipNuance(card);
       const nuanceSuffix = nuance.label ? `（当前微妙状态：${nuance.label}）` : "";
+      const directiveYield = String(card.playerDirective || "").trim()
+        ? "若与下方玩家嘱咐方向冲突，优先顺玩家嘱咐自然过渡。"
+        : "";
       if (stance === "敌对") {
         stanceLockLines.push(
-          `- 【${name} · 敌对立场】${nuanceSuffix}：保留原本的敌意与防备底色，不因廉价几句空话凭空洗白；若其档案中已有明确认输、妥协、权宜配合或新打算，则按其自身性格与处境演出，勿机械死扛。`
+          `- 【${name} · 敌对立场】${nuanceSuffix}：保留原本的敌意与防备底色，不因廉价几句空话凭空洗白；若其档案中已有明确认输、妥协、权宜配合或新打算，则按其自身性格与处境演出，勿机械死扛。${directiveYield}`
         );
       } else if (stance === "戒备") {
         stanceLockLines.push(
-          `- 【${name} · 戒备立场】${nuanceSuffix}：保持应有的警惕与分寸，严禁无端突然自来熟或毫无防备地交底；至于如何试探、留余地或是否松口，完全顺其自身性格与最新心事/打算自然演出。`
+          `- 【${name} · 戒备立场】${nuanceSuffix}：保持应有的警惕与分寸，严禁无端突然自来熟或毫无防备地交底；至于如何试探、留余地或是否松口，完全顺其自身性格与最新心事/打算自然演出。${directiveYield}`
         );
       }
       if (stanceLockLines.length >= 2) break;
@@ -4928,7 +4974,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     for (const name of inScene) {
       const card = chatState.npcs?.[name];
       if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
-      if (isRecentlyUserEdited(card, currentFloor, 10)) continue;
+      if (String(card.playerDirective || "").trim() || isRecentlyUserEdited(card, currentFloor, 10)) continue;
       const streak = Number(meta.inSceneStreak?.[name]) || 0;
       const task = String(card["接下来想做"] || card["当前目标"] || "").trim();
       if (
@@ -4944,6 +4990,21 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
         });
         break;
       }
+    }
+  }
+
+  // 1.98 Player hidden top-of-edit natural-language directive (ABSOLUTE TOP spotlight priority for in-scene NPCs!)
+  if (!isContinue && inScene.length) {
+    for (const name of inScene) {
+      const card = chatState.npcs?.[name];
+      if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+      const directive = String(card.playerDirective || "").trim();
+      if (!directive) continue;
+      spotlightCandidates.push({
+        priority: 105,
+        npc: name,
+        text: `- [玩家嘱咐 · 最高优先] ${name}：${directive}（本轮优先顺此方向自然演绎与过渡，若与旧心事/旧打算冲突以本条为准，勿生硬机械秒变）`
+      });
     }
   }
 
@@ -5268,7 +5329,9 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
             ? "【随从 / 部下前来照应】"
             : encBondKind === "师长亲人"
               ? "【亲人 / 师长顺道探看】"
-              : "【高亲密角色前来照面】";
+              : encBondKind === "合作同路"
+                ? "【合作同路人顺道照面】"
+                : "【高亲密角色前来照面】";
       blocks.push(
         `${seekHeader}\n` +
           `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}。${arrivalNote}请完全顺其原本人设性格与彼此关系，把这次现身或暗中留意自然落地进正文，严禁跳过忽略，也勿套用与人设不符的固定套路。`
@@ -5727,6 +5790,12 @@ export async function runBackstageArbiter(
   const editedTruthAnchor = editedOffstage.length
     ? `【最新手动改定以档案为准】以下角色档案刚被手动调整（${editedOffstage.join("、")}）：推演一律以他们当前卡片里的「心事 / 藏起来的打算 / 接下来想做 / 当前目标」为最高事实基准，严禁被改前旧剧情或旧事件拽回老思路。`
     : "";
+  const directiveOffstageLines = offstageCandidates
+    .filter((n) => String(npcs[n]?.playerDirective || "").trim())
+    .map((n) => `- ${n}：${String(npcs[n].playerDirective).trim()}`);
+  const arbiterDirectiveBlock = directiveOffstageLines.length
+    ? `【玩家隐性嘱咐 · 最高优先联动填卡】以下离场角色收到了玩家的直接要求，本轮推演请优先顺此方向自然偏移，并联动更新其心事/状态/打算/目标（涉及性格偏移可在保留原背景基础上返回微调后的「身份锚点」）：\n${directiveOffstageLines.join("\n")}`
+    : "";
   const userPayload = stripEjsTemplates(
     [
       chatState.storyTime ? `【当前剧情时间】${chatState.storyTime}` : "",
@@ -5742,6 +5811,7 @@ export async function runBackstageArbiter(
       Object.keys(knowsByNpc).length ? `【各角色真实已知情报（严禁越界）】\n${JSON.stringify(knowsByNpc)}` : "",
       playerRoleLine,
       editedTruthAnchor,
+      arbiterDirectiveBlock,
       `【离场角色档案（共 ${offstageCandidates.length} 人）】\n${JSON.stringify(compactCards)}`,
       "请贴合档案原本的世界观与画风，客观推演一幕打破观望的离场角色动态，直接输出纯 JSON："
     ]
@@ -5804,6 +5874,12 @@ export async function runBackstageArbiter(
       : Object.keys(npcs).find((k) => Array.isArray(npcs[k]?.aliases) && npcs[k].aliases.includes(rawName));
     if (!formal || !npcs[formal] || isDeceased(chatState, formal)) continue;
     const card = npcs[formal];
+    const hadDirective = Boolean(String(card.playerDirective || "").trim());
+    if (hadDirective && typeof val["身份锚点"] === "string" && val["身份锚点"].trim().length >= 6) {
+      const nextAnc = val["身份锚点"].trim();
+      const minLen = Math.min(8, Math.floor((card["身份锚点"] || "").length * 0.5));
+      if (nextAnc.length >= minLen) card["身份锚点"] = nextAnc;
+    }
     for (const f of ["位置", "当前在做", "当前状态", "心事", "藏起来的打算", "当前目标", "接下来想做", "衣物/随身物", "伤势/体力"]) {
       if (typeof val[f] === "string") {
         const trimmed = val[f].trim();
@@ -5811,6 +5887,7 @@ export async function runBackstageArbiter(
         else if (trimmed) card[f] = trimmed;
       }
     }
+    if (hadDirective) delete card.playerDirective;
     if (typeof val["近期关键事件"] === "string" && val["近期关键事件"].trim()) {
       card["近期关键事件"] = mergeArbiterKeyEvents(card["近期关键事件"], val["近期关键事件"]);
     }

@@ -1123,6 +1123,9 @@ export function mountUi(host, engine) {
               </div>
             </div>
             <div class="nl4-form-grid" style="margin-top:10px">
+              <label class="nl4-span-2" style="padding:8px 10px;border:1px dashed var(--nl4-accent,#7c9cff);border-radius:8px;background:rgba(124,156,255,.06)">✨ 顺手嘱咐 AI（隐藏项 · 选填，下一轮优先照此演绎并帮你联动填顺下方各栏，消化后自动清空）
+                <textarea class="nl4-textarea" rows="2" data-edit="playerDirective" placeholder="例：希望她接下来慢慢变得傲娇嘴硬心软，嘴上嫌弃但暗中护着主角；或：今晚趁主角睡着偷偷摸走钥匙（下方各栏可不填，直接保存）">${esc(card.playerDirective || "")}</textarea>
+              </label>
               <label>正式名（修改自动留旧名为别名）<input class="nl4-input" data-edit="newName" value="${esc(name)}"></label>
               <label>别名（顿号/逗号分隔）<input class="nl4-input" data-edit="aliases" value="${esc(aliasesStr)}"></label>
               <label class="nl4-span-2">身份锚点<input class="nl4-input" data-edit="身份锚点" value="${esc(card["身份锚点"])}"></label>

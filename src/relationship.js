@@ -8,8 +8,9 @@ import { fastHash } from "./text.js";
 
 const BOND_ROMANTIC_RE =
   /(恋人|伴侣|妻子|太太|老婆|丈夫|老公|未婚妻|女友|男友|爱人|暗恋|爱慕|倾心|心悦|暧昧|情愫|心动)/;
-const BOND_SUB_RE =
-  /(随从|部下|旧部|降将|归降|归顺|家臣|门客|亲信|侍卫|护卫|管家|女仆|弟子|徒弟|手下|下属|效忠|主公|主上|少主|亲卫|跟班)/;
+const BOND_PLAYER_SUB_RE =
+  /(?:主角(?:的|麾下|身边)(?:随从|部下|手下|下属|护卫|侍卫|亲卫|管家|女仆|弟子|跟班|门客|亲信)|(?:效忠|归顺|归降|追随|听命于|认)主角|贴身(?:随从|侍卫|护卫|丫鬟|女仆|管家))/;
+const BOND_COOP_RE = /(合作|同路|临时搭档|交易伙伴|共同目标|利益一致)/;
 const BOND_MENTOR_FAM_RE =
   /(师父|师尊|导师|老师|长辈|父亲|母亲|爸爸|妈妈|姐姐|哥哥|妹妹|弟弟|兄长|家人|亲人|叔父|姑姑|义父|义母)/;
 const BOND_FRIEND_RE =
@@ -18,17 +19,19 @@ const BOND_FRIEND_RE =
 const COMBAT_CONTEXT_RE =
   /(交手|拔刀|挥剑|攻击|刺杀|偷袭|打斗|厮杀|搏斗|格挡|剑气|拳脚|刀刃|武器|怪物|魔物|击飞|压制|制伏|擒拿|锁喉|搏杀|敌军|敌人|反击|格斗)/;
 const REJECTION_NEG_RE =
-  /(推开|甩开|拒绝|躲开|避开|冷冷抽回|厌恶|滚开|别碰我|并不爱|没有兴趣|只是利用|冷哼|不领情|扇了一巴掌|打掉.{0,4}手|不想理)/;
+  /(推开|甩开|拒绝|躲开|避开|冷冷抽回|厌恶|滚开|别碰我|并不爱|没有兴趣|只是利用|冷哼|不领情|扇了一巴掌|打掉.{0,4}手|不想理|绝不低头|岂会听你)/;
 const ROMANCE_STRONG_RE =
   /(亲吻|拥吻|轻吻|吻了|吻住|吻上|亲了|耳鬓厮磨|温存|缠绵|同床|同眠|告白|表白|爱意|倾心|爱慕|情愫|心动|十指相扣|靠在怀里|依偎|相拥|爱抚|调情|亲昵|脸红心跳|含情脉脉)/;
 const ROMANCE_SOFT_RE =
   /(拥抱|抱紧|怀里|牵手|贴近|撒娇|吃醋|占有欲|心疼|轻抚|摸头|靠在肩上|牵起.{0,4}手)/;
 const CAMARADERIE_RE =
   /(并肩|掩护|挡刀|挡下|救了|相救|救命|托付|把后背交给|信任|配合默契|一起扛|联手|共患难|拉了一把|护在身后|帮了大忙|解围|雪中送炭|肝胆相照|兄弟|哥们|战友|搭档|一起喝酒|碰杯|勾肩搭背)/;
-const DEFERENCE_STRONG_RE =
-  /(效忠|归顺|归降|追随|随从|属下|部下|听令|遵命|领命|单膝跪|护主|主公|主上|少主|鞍前马后|愿效犬马|请罪|叩拜)/;
+const COOP_GOAL_RE =
+  /(暂时合作|临时合作|统一目标|目标一致|达成一致|暂且同行|互相配合|按计划|先合作|共同目标|各取所需|暂时听.{0,4}安排|先按.{0,4}说的|一起查|合作一次|暂且联手|同行一段|联手对付)/;
+const DEFERENCE_OATH_RE =
+  /(单膝跪|叩拜|俯首称臣|自称属下|属下遵命|属下领命|愿效犬马|誓死效忠|正式归顺|正式归降|认主|拜见主|主公|主上|少主|鞍前马后|甘愿追随)/;
 const DEFERENCE_SOFT_RE =
-  /(行礼|拱手|鞠躬|听从吩咐|拜见|前辈|请教)/;
+  /(听令|遵命|领命|行礼|拱手|鞠躬|听从吩咐|请罪|护主|效忠|归顺|归降)/;
 const MENTOR_KIN_RE =
   /(教导|指点|传授|叮嘱|嘱咐|管教|照顾周全|操心|挂念|护短|家常|像家人|视如己出)/;
 const RECONCILE_RE =
@@ -67,6 +70,7 @@ export function sanitizeRelProfile(raw) {
     camaraderie: clamp100(src.camaraderie),
     deference: clamp100(src.deference),
     tension: clamp100(src.tension),
+    seenTurns: Math.max(0, Math.min(999, Math.round(Number(src.seenTurns) || 0))),
     evidenceTags: tags,
     syncedPromiseSig: String(src.syncedPromiseSig || "").trim().slice(0, 32),
     syncedEchoSig: String(src.syncedEchoSig || "").trim().slice(0, 64),
@@ -101,7 +105,7 @@ export function ensureRelProfile(card) {
 
   if (bondKind === "暧昧恋人" || BOND_ROMANTIC_RE.test(anchor)) {
     rp.romance = Math.max(rp.romance, 12);
-  } else if (bondKind === "随从部下" || BOND_SUB_RE.test(anchor)) {
+  } else if (bondKind === "随从部下" || BOND_PLAYER_SUB_RE.test(anchor)) {
     rp.deference = Math.max(rp.deference, 12);
   } else if (bondKind === "挚友同袍" || BOND_FRIEND_RE.test(anchor)) {
     rp.camaraderie = Math.max(rp.camaraderie, 12);
@@ -109,12 +113,13 @@ export function ensureRelProfile(card) {
     rp.trust = Math.max(rp.trust, 16);
   }
 
-  // Only carry legacy intimateTurns into romance if the NPC is NOT explicitly platonic/subordinate/kin
+  // Only carry legacy intimateTurns into romance if the NPC is NOT explicitly platonic/subordinate/kin/coop
   const isNonRomanticKind =
     bondKind === "挚友同袍" ||
     bondKind === "随从部下" ||
     bondKind === "师长亲人" ||
-    BOND_SUB_RE.test(anchor) ||
+    bondKind === "合作同路" ||
+    BOND_PLAYER_SUB_RE.test(anchor) ||
     BOND_MENTOR_FAM_RE.test(anchor);
   if (it >= 2 && !isNonRomanticKind && stance !== "敌对" && stance !== "戒备") {
     rp.romance = Math.max(rp.romance, Math.min(48, it * 10));
@@ -179,6 +184,8 @@ function extractLocalWindows(clause, selfTerms, otherTerms, radius = 18) {
  */
 export function analyzeTurnInteractionsForNpc({
   sceneText = "",
+  narrativeText = "",
+  latestUserText = "",
   npcName = "",
   card = null,
   inSceneNames = [],
@@ -189,7 +196,8 @@ export function analyzeTurnInteractionsForNpc({
     romanceStrong: false,
     romanceSoft: false,
     camaraderie: false,
-    deferenceStrong: false,
+    cooperation: false,
+    deferenceOath: false,
     deferenceSoft: false,
     warmCare: false,
     reconcile: false,
@@ -198,7 +206,9 @@ export function analyzeTurnInteractionsForNpc({
     rejected: false,
     attributedClauses: 0
   };
-  const cleanText = String(sceneText || "").trim();
+  const narStr = String(narrativeText || "").trim();
+  const usrStr = String(latestUserText || "").trim();
+  const cleanText = String(sceneText || [narStr, usrStr].filter(Boolean).join("\n")).trim();
   if (!cleanText || !npcName) return out;
 
   const selfTerms = buildTermsForNpc(npcName, card);
@@ -209,70 +219,77 @@ export function analyzeTurnInteractionsForNpc({
   }
   const isMultiNpc = (inSceneNames || []).filter((n) => n && n !== npcName).length > 0;
 
-  const rawSentences = cleanText
-    .split(/[。！？!?\n；;]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const extractAttributed = (rawSource) => {
+    const src = String(rawSource || "").trim();
+    if (!src) return [];
+    const rawSentences = src
+      .split(/[。！？!?\n；;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const segs = [];
+    let prevOwnedBySelf = false;
 
-  const attributedSegments = [];
-  let prevOwnedBySelf = false;
+    for (const sent of rawSentences) {
+      const mentionsSelf = hasAnyTerm(sent, selfTerms);
+      const mentionsOther = hasAnyTerm(sent, otherTerms);
 
-  for (const sent of rawSentences) {
-    const mentionsSelf = hasAnyTerm(sent, selfTerms);
-    const mentionsOther = hasAnyTerm(sent, otherTerms);
+      if (!isMultiNpc) {
+        segs.push(sent);
+        prevOwnedBySelf = true;
+        continue;
+      }
 
-    if (!isMultiNpc) {
-      // 1-on-1 scene: every sentence not exclusively about an off-stage third party belongs to the sole in-scene NPC
-      attributedSegments.push(sent);
-      prevOwnedBySelf = true;
-      continue;
-    }
+      if (mentionsSelf && !mentionsOther) {
+        segs.push(sent);
+        prevOwnedBySelf = true;
+        continue;
+      }
 
-    if (mentionsSelf && !mentionsOther) {
-      attributedSegments.push(sent);
-      prevOwnedBySelf = true;
-      continue;
-    }
-
-    if (mentionsSelf && mentionsOther) {
-      // Split by Chinese/English comma first to separate parallel actions ("我吻了苏晴，铁柱在旁边擦剑")
-      const subClauses = sent
-        .split(/[，,]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      let subOwnerSelf = false;
-      for (const sub of subClauses) {
-        const subSelf = hasAnyTerm(sub, selfTerms);
-        const subOther = hasAnyTerm(sub, otherTerms);
-        if (subSelf && !subOther) {
-          attributedSegments.push(sub);
-          subOwnerSelf = true;
-        } else if (subSelf && subOther) {
-          const wins = extractLocalWindows(sub, selfTerms, otherTerms, 16);
-          for (const w of wins) attributedSegments.push(w);
-          subOwnerSelf = false;
-        } else if (!subSelf && !subOther && subOwnerSelf && PRONOUN_CONT_RE.test(sub)) {
-          attributedSegments.push(sub);
-        } else {
-          subOwnerSelf = false;
+      if (mentionsSelf && mentionsOther) {
+        const subClauses = sent
+          .split(/[，,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        let subOwnerSelf = false;
+        for (const sub of subClauses) {
+          const subSelf = hasAnyTerm(sub, selfTerms);
+          const subOther = hasAnyTerm(sub, otherTerms);
+          if (subSelf && !subOther) {
+            segs.push(sub);
+            subOwnerSelf = true;
+          } else if (subSelf && subOther) {
+            const wins = extractLocalWindows(sub, selfTerms, otherTerms, 16);
+            for (const w of wins) segs.push(w);
+            subOwnerSelf = false;
+          } else if (!subSelf && !subOther && subOwnerSelf && PRONOUN_CONT_RE.test(sub)) {
+            segs.push(sub);
+          } else {
+            subOwnerSelf = false;
+          }
         }
+        prevOwnedBySelf = subOwnerSelf;
+        continue;
       }
-      prevOwnedBySelf = subOwnerSelf;
-      continue;
-    }
 
-    if (!mentionsSelf && !mentionsOther) {
-      if (prevOwnedBySelf && PRONOUN_CONT_RE.test(sent)) {
-        attributedSegments.push(sent);
-      } else {
-        prevOwnedBySelf = false;
+      if (!mentionsSelf && !mentionsOther) {
+        if (prevOwnedBySelf && PRONOUN_CONT_RE.test(sent)) {
+          segs.push(sent);
+        } else {
+          prevOwnedBySelf = false;
+        }
+        continue;
       }
-      continue;
-    }
 
-    // Mentions ONLY another in-scene NPC -> strictly excluded (zero bystander splash!)
-    prevOwnedBySelf = false;
-  }
+      prevOwnedBySelf = false;
+    }
+    return segs;
+  };
+
+  // Deference MUST come strictly from the NPC's own narrative actions/words — NEVER from a dominant protagonist's orders in latestUserText!
+  const npcOwnedSource = narStr || (usrStr ? "" : cleanText);
+  const npcActionSegs = extractAttributed(npcOwnedSource);
+  const userSegs = usrStr ? extractAttributed(usrStr) : [];
+  const attributedSegments = [...npcActionSegs, ...userSegs];
 
   out.attributedClauses = attributedSegments.length;
   if (!attributedSegments.length) return out;
@@ -298,21 +315,29 @@ export function analyzeTurnInteractionsForNpc({
       }
     }
 
+    if (COOP_GOAL_RE.test(seg)) out.cooperation = true;
     if (CAMARADERIE_RE.test(seg)) out.camaraderie = true;
-    if (DEFERENCE_STRONG_RE.test(seg)) out.deferenceStrong = true;
-    else if (DEFERENCE_SOFT_RE.test(seg)) out.deferenceSoft = true;
     if (MENTOR_KIN_RE.test(seg)) out.warmCare = true;
     if (RECONCILE_RE.test(seg)) out.reconcile = true;
 
     if (HOSTILE_TARGETED_RE.test(seg)) {
       const explicitBetray = INTERPERSONAL_BETRAYAL_RE.test(seg);
       if (explicitBetray) out.explicitBetrayal = true;
-      // Preserve ally combat guard: friendly/neutral allies fighting third-party enemies together don't gain hostility
       if (stance === "敌对" || stance === "戒备" || explicitBetray) {
         if (!out.camaraderie || explicitBetray) {
           out.hostile = true;
         }
       }
+    }
+  }
+
+  // Evaluate deference ONLY on NPC-owned narrative segments (and suppress soft deference if it's purely temporary cooperation or rejection)
+  for (const seg of npcActionSegs) {
+    if (REJECTION_NEG_RE.test(seg)) continue;
+    if (DEFERENCE_OATH_RE.test(seg)) {
+      out.deferenceOath = true;
+    } else if (!COOP_GOAL_RE.test(seg) && DEFERENCE_SOFT_RE.test(seg)) {
+      out.deferenceSoft = true;
     }
   }
 
@@ -346,11 +371,20 @@ export function resolveNpcBondKindSmart(card) {
     const cam = Number(rp.camaraderie) || 0;
     const def = Number(rp.deference) || 0;
     const tru = Number(rp.trust) || 0;
+    const ten = Number(rp.tension) || 0;
+    const seen = Number(rp.seenTurns) || 0;
+    const tags = Array.isArray(rp.evidenceTags) ? rp.evidenceTags : [];
+    const hasFormalOath = tags.includes("正式归顺");
+    const hasCoopTag = tags.includes("暂且合作");
 
     if (rom >= 22 && rom >= cam - 4 && rom >= def - 4 && stance !== "敌对") {
       return "暧昧恋人";
     }
-    if (def >= 20 && (BOND_SUB_RE.test(anchorBlob) || def > cam + 6)) {
+    if (
+      def >= 22 &&
+      (BOND_PLAYER_SUB_RE.test(anchorBlob) || def > cam + 6) &&
+      (hasFormalOath || seen >= 2)
+    ) {
       return "随从部下";
     }
     if (BOND_MENTOR_FAM_RE.test(anchorBlob) && rom < 28 && (tru >= 18 || cam >= 14)) {
@@ -359,15 +393,28 @@ export function resolveNpcBondKindSmart(card) {
     if (cam >= 18 && tru >= 16 && rom < 20) {
       return "挚友同袍";
     }
+    if (hasCoopTag || (tru >= 6 && ten >= 18 && def < 22 && rom < 18 && cam < 18)) {
+      return "合作同路";
+    }
   }
 
   // Soft fallback to sub-API tag before generic anchor guessing
-  if (explicit) return explicit;
+  // Guard: ignore premature sub-API "随从部下" on a 1st-meeting guarded NPC with no formal oath or explicit player-sub anchor
+  if (explicit) {
+    const isPrematureSub =
+      explicit === "随从部下" &&
+      !BOND_PLAYER_SUB_RE.test(anchorBlob) &&
+      (stance === "戒备" || stance === "敌对") &&
+      (!rp || ((Number(rp.seenTurns) || 0) <= 1 && !(rp.evidenceTags || []).includes("正式归顺") && (Number(rp.deference) || 0) < 22));
+    if (!isPrematureSub) return explicit;
+    return "合作同路";
+  }
 
-  if (BOND_SUB_RE.test(anchorBlob)) return "随从部下";
+  if (BOND_PLAYER_SUB_RE.test(anchorBlob)) return "随从部下";
   if (BOND_ROMANTIC_RE.test(anchorBlob)) return "暧昧恋人";
   if (BOND_MENTOR_FAM_RE.test(anchorBlob)) return "师长亲人";
   if (BOND_FRIEND_RE.test(anchorBlob)) return "挚友同袍";
+  if (BOND_COOP_RE.test(anchorBlob)) return "合作同路";
 
   // Only infer 暧昧恋人 from legacy intimateTurns if stance is explicitly 亲密 (no bystander false positives!)
   if ((Number(card.intimateTurns) || 0) >= 2 && stance === "亲密") {
@@ -387,11 +434,16 @@ export function describeRelationshipNuance(card) {
   const cam = Number(rp.camaraderie) || 0;
   const def = Number(rp.deference) || 0;
   const ten = Number(rp.tension) || 0;
+  const seen = Number(rp.seenTurns) || 0;
+  const tags = Array.isArray(rp.evidenceTags) ? rp.evidenceTags : [];
+  const hasFormalOath = tags.includes("正式归顺");
+  const hasCoop = tags.includes("暂且合作");
 
   let label = "";
-  if (ten >= 35 && def >= 20) label = "面上听命、心里留防";
+  if (ten >= 35 && def >= 22 && (hasFormalOath || seen >= 2)) label = "面上听命、心里留防";
   else if (ten >= 35 && rom >= 22) label = "拉扯试探、爱恨交织";
   else if (ten >= 35 && tru >= 24) label = "戒心未消但渐生信任";
+  else if (ten >= 20 && hasCoop) label = "暂且合作、仍存戒心";
   else if (rom >= 36 && tru >= 25 && ten < 20) label = "情意笃定、彼此交心";
   else if (tru >= 40 && cam >= 28 && ten < 20) label = "并肩过命、信任深厚";
   else if (def >= 28 && tru >= 22 && ten < 20) label = "忠心追随、敬重有加";
@@ -399,7 +451,6 @@ export function describeRelationshipNuance(card) {
   else if (ten >= 45 && tru < 15) label = "敌意深重、高度防备";
   else if (ten >= 22 && ten < 45 && tru < 20) label = "心存顾虑、尚在观察";
 
-  const tags = Array.isArray(rp.evidenceTags) ? rp.evidenceTags : [];
   const reason = tags.length ? `依据：${tags.slice(0, 3).join("、")}` : "依据：档案底色与相处积累";
   return { label, reason };
 }
@@ -416,6 +467,8 @@ export function updateNpcRelationshipProfile(
     inScene = false,
     inSceneNames = [],
     sceneText = "",
+    narrativeText = "",
+    latestUserText = "",
     currentFloor = 0,
     effectiveStance = "中立",
     effectiveBond = 0
@@ -428,8 +481,11 @@ export function updateNpcRelationshipProfile(
   // 1. Targeted turn interaction evidence (ONLY for in-scene NPCs, zero bystander splash!)
   let turnSignals = null;
   if (inScene) {
+    rp.seenTurns = Math.min(999, (Number(rp.seenTurns) || 0) + 1);
     turnSignals = analyzeTurnInteractionsForNpc({
       sceneText,
+      narrativeText,
+      latestUserText,
       npcName: name,
       card,
       inSceneNames,
@@ -441,7 +497,8 @@ export function updateNpcRelationshipProfile(
       turnSignals.romanceStrong ||
       turnSignals.romanceSoft ||
       turnSignals.camaraderie ||
-      turnSignals.deferenceStrong ||
+      turnSignals.cooperation ||
+      turnSignals.deferenceOath ||
       turnSignals.deferenceSoft ||
       turnSignals.warmCare ||
       turnSignals.reconcile ||
@@ -465,6 +522,15 @@ export function updateNpcRelationshipProfile(
       pushEvidenceTag(rp, "温情亲近");
     }
 
+    if (turnSignals.cooperation && !turnSignals.deferenceOath) {
+      rp.trust = clamp100(rp.trust + 6);
+      rp.camaraderie = clamp100(rp.camaraderie + 6);
+      if (effectiveStance !== "敌对") {
+        card.bondScore = clamp100((Number(card.bondScore) || 0) + 4);
+      }
+      pushEvidenceTag(rp, "暂且合作");
+    }
+
     if (turnSignals.camaraderie && effectiveStance !== "敌对") {
       rp.camaraderie = clamp100(rp.camaraderie + 14);
       rp.trust = clamp100(rp.trust + 10);
@@ -473,13 +539,20 @@ export function updateNpcRelationshipProfile(
       pushEvidenceTag(rp, "并肩相助");
     }
 
-    if (turnSignals.deferenceStrong || turnSignals.deferenceSoft) {
-      rp.deference = clamp100(rp.deference + (turnSignals.deferenceStrong ? 20 : 10));
+    if (turnSignals.deferenceOath) {
+      rp.deference = clamp100(rp.deference + 22);
       if (effectiveStance !== "敌对") {
-        rp.trust = clamp100(rp.trust + (turnSignals.deferenceStrong ? 6 : 3));
-        card.bondScore = clamp100((Number(card.bondScore) || 0) + (turnSignals.deferenceStrong ? 6 : 3));
+        rp.trust = clamp100(rp.trust + 6);
+        card.bondScore = clamp100((Number(card.bondScore) || 0) + 6);
       }
-      pushEvidenceTag(rp, turnSignals.deferenceStrong ? "归顺听命" : "敬重礼遇");
+      pushEvidenceTag(rp, "正式归顺");
+    } else if (turnSignals.deferenceSoft) {
+      rp.deference = clamp100(rp.deference + 8);
+      if (effectiveStance !== "敌对") {
+        rp.trust = clamp100(rp.trust + 3);
+        card.bondScore = clamp100((Number(card.bondScore) || 0) + 3);
+      }
+      pushEvidenceTag(rp, "敬重礼遇");
     }
 
     if (turnSignals.warmCare && effectiveStance !== "敌对") {
@@ -628,18 +701,18 @@ export function updateNpcRelationshipProfile(
 /**
  * Reconcile a sub-API's proposed stance against manual-edit locks, code behavioral evidence, and 2-turn hostile hysteresis.
  */
-export function reconcileSubApiStance(card, proposedStance, currentFloor = 0) {
+export function reconcileSubApiStance(card, proposedStance, currentFloor = 0, { allowDirectiveShift = false } = {}) {
   if (!card || typeof card !== "object") return;
   const nextStance = String(proposedStance || "").trim();
   if (!NPC_STANCES.includes(nextStance)) return;
-  if (isStanceManuallyLockedRecently(card, currentFloor)) return;
+  if (!allowDirectiveShift && isStanceManuallyLockedRecently(card, currentFloor)) return;
 
   const rp = card.relProfile && typeof card.relProfile === "object" ? card.relProfile : null;
   const prevStance = card["对主角立场"] || "";
   const curIdx = NPC_STANCES.indexOf(card["对主角立场"]);
   const nextIdx = NPC_STANCES.indexOf(nextStance);
 
-  if (curIdx === -1) {
+  if (curIdx === -1 || allowDirectiveShift) {
     card["对主角立场"] = nextStance;
     delete card.stanceSoftenStreak;
   } else if (nextIdx > curIdx) {

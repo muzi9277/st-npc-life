@@ -82,7 +82,7 @@ export const WB_PRESETS = {
 };
 
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
-export const NPC_BOND_KINDS = ["暧昧恋人", "挚友同袍", "师长亲人", "随从部下"];
+export const NPC_BOND_KINDS = ["暧昧恋人", "挚友同袍", "师长亲人", "随从部下", "合作同路"];
 export const NPC_TIERS = ["core", "normal", "minor"];
 export const PLAYER_ROLES = ["auto", "villain"];
 export const NPC_ACTIVITY_MODES = ["坐镇幕后", "一线奔走", "受制/边缘"];
