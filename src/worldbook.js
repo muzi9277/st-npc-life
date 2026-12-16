@@ -1,4 +1,4 @@
-import { KEYS, WB_FIELD_DEFS, WB_PRESETS } from "./constants.js";
+import { DETAIL_STATUS_FIELDS, KEYS, WB_FIELD_DEFS, WB_PRESETS } from "./constants.js";
 import { slimWorldbookEntries, stripEjsTemplates, textMentionsNpc } from "./text.js";
 
 export function isOwnWorldbookEntry(entry) {
@@ -117,6 +117,11 @@ export function getActiveWorldbookFields(settings) {
   if (mode === "custom") {
     const list = Array.isArray(settings.worldbook?.customFields) ? settings.worldbook.customFields : [];
     return list.length ? list : [...WB_PRESETS.minimal];
+  }
+  const detailEnabled = settings.livingWorld?.detailStatusFields === true;
+  if (!detailEnabled) {
+    const detailSet = new Set(DETAIL_STATUS_FIELDS);
+    return WB_PRESETS.full.filter((f) => !detailSet.has(f));
   }
   return [...WB_PRESETS.full];
 }

@@ -6,7 +6,7 @@
  * 但要是一声不响直接拿走，他会觉得不礼貌并且掉小珍珠的 (；′⌒`)
  */
 
-import { GENERIC_TITLES, KEYS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, createBlankNpcCard } from "./constants.js";
+import { DETAIL_STATUS_FIELDS, GENERIC_TITLES, KEYS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, createBlankNpcCard } from "./constants.js";
 import { callSubApi, createTurnBudget, parseJsonRobust, recordDiagnostic } from "./api.js";
 import {
   addClockWithRules,
@@ -54,11 +54,16 @@ import {
   upsertWorldTrend
 } from "./livingWorld.js";
 import {
+  clearRollGuard,
+  ensureFloorPreSnap,
+  getFloorRollEntry,
   loadChatState,
   loadSettings,
   normalizeChatState,
   normalizeNpcCircles,
   normalizeSubjectiveNotes,
+  recordFloorHashSnap,
+  restoreStateFromSnap,
   rollbackToLatestValidFloor,
   sanitizeApiProfile,
   sanitizeNpcCard,
@@ -69,6 +74,7 @@ import {
 import {
   attachPersonaRefSmart,
   cleanReplyText,
+  computeTextSimilarity,
   detectInSceneNpcs,
   estimateTokens,
   extractNarrativeForPresence,
@@ -87,17 +93,22 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
 
 核心铁律（按优先级）：
 1. 防全知（最高优先级）：未在最新正文中出场的 NPC 不知道正文与【最新用户输入】里的任何事（除非正文写明传信/转述）。严禁清洗旧卡已有亲历；严禁把未告知的正文事件写入离场 NPC 字段。
-2. 去中心化与三层驱动：
+2. 台上照抄、台下发挥（严防在场脑补 OOC）：在场角色的一切动作、神态与事实变化严格以【最新回复】为准，正文未提及的变化严禁替主模型脑补加戏，未变字段省略留旧；离场角色才按自身性格、人设与活世界自由推进。
+3. 去中心化与三层驱动：
    - ① 优先按本职生计与个人目标过日子（风平浪静也是常态，小事完结就散，绝不为了制造冲突硬把小事放大成阴谋或莫名在意主角）；
    - ② 与主角有羁绊、约定或利益交集者，按自身利害在幕后打听、竞争、防备或借势（外围弱关系不硬扯主角）；
    - ③ 其余时间用日常琐事与小圈子人情填充。
-3. 冷静客观、日常分寸情绪与严禁廉价洗白：
+4. 冷静客观、日常分寸情绪与严禁廉价洗白：
    - 以事实、付出成本、筹码与底线评判态度，严禁因零成本客气洗白「敌对/戒备」；同时独立人格绝不靠冷嘲热讽或端架子表现，待人先按正常社交礼仪与分寸，小事不极端崩溃。
    - 兼顾暗喜得意、心疼护短、心虚理亏、尴尬窘迫、焦虑疲惫、愧疚、敷衍不耐、较劲嫉妒等日常情绪（有惯性不秒消）；顾及面子时真念头放「心事」，外显嘴硬或强撑写进「当前状态」；私生活尺度顺从人设与世界书。
    - 文风严格跟随正文与世界书：所有用词与世界观严格对齐【最近正文回复】和【世界书】，现代及轻松奇幻一律用自然白话，严禁擅自滑向古风、玄幻修仙或苦大仇深权谋腔。
-4. 全员时间推进、自主立目标与反雷同：本轮喂入的每一位角色（含离场 NPC）都必须返回推进后的核心三字段「当前在做 / 当前状态 / 位置」，严禁只更在场而漏掉离场，严禁用“静观其变 / 等待时机 / 思索对策”原地空转；非重伤濒死却昏迷/熟睡多时的角色随时间推移必须自然苏醒并立刻行动；「位置」写清归属或具名地标；具体名词不可泛化；核心/常驻 NPC 的「当前目标」禁留空或写“过好日常/等待”；「坐镇幕后」者通常留守常驻地通过托人带话/发消息或信件/安排人出面或改「世界近况」施压；其余离场者随时间在住处与公共区流动；【活世界导演调度】提示结伴或联动时鼓励搭档同行并记入「幕后交集」。
-5. 主角识别与建档：正文“你/我”及【最新用户输入】主体是主角；伪装/马甲写入 "主角化名" 数组，严禁给主角及化名建卡！正文中实际互动/说话的重要 NPC 平铺建档（昵称入 "别名"，无名路人跳过）；新建必填「身份锚点」（底色+常去地+底线）与「活动模式」（"坐镇幕后"|"一线奔走"|"受制/边缘"）；每轮必返 "在场NPC" 数组（仅实际同场角色正式名，无人返 []）。
-6. 增量字段与清除规则：其余字段有实质变化再返（限 1 句内防截断）；换装后「衣物/随身物」只写当前实际穿着与随身物（勿保留已脱下的旧衣）；仅确定死亡写入 "移除NPC"；在场角色「藏起来的打算」已试探/受阻/暴露或「伤势/体力」痊愈时显式返回 "" 清空；有调度跟踪才返 "幕后支线"；危机或难题化解可返 "解除命运钟"。
+5. 全员时间推进、自主立目标与反雷同：本轮喂入的每一位角色（含离场 NPC）都必须返回推进后的核心三字段「当前在做 / 当前状态 / 位置」，严禁只更在场而漏掉离场，严禁用“静观其变 / 等待时机 / 思索对策”原地空转；非重伤濒死却昏迷/熟睡多时的角色随时间推移必须自然苏醒并立刻行动；「位置」写清归属或具名地标；具体名词不可泛化；核心/常驻 NPC 的「当前目标」禁留空或写“过好日常/等待”；「坐镇幕后」者通常留守常驻地通过托人带话/发消息或信件/安排人出面或改「世界近况」施压；其余离场者随时间在住处与公共区流动；【活世界导演调度】提示结伴或联动时鼓励搭档同行并记入「幕后交集」。
+6. 主角识别与建档：正文“你/我”及【最新用户输入】主体是主角；伪装/马甲写入 "主角化名" 数组，严禁给主角及化名建卡！正文中实际互动/说话的重要 NPC 平铺建档（昵称入 "别名"，无名路人跳过）；新建必填「身份锚点」（底色+常去地+底线）与「活动模式」（"坐镇幕后"|"一线奔走"|"受制/边缘"）；每轮必返 "在场NPC" 数组（仅实际同场角色正式名，无人返 []）。
+7. 字段边界与清除规则（严禁车轱辘话）：
+   - 「当前在做」只写手上的动作（勿写神态）；「当前状态」只写脸色神态与情绪（勿写动作）。
+   - 「心事」只写内心感受与顾虑（勿写行动）；「藏起来的打算」只写不想让人知道的私下行动；「当前目标」只写几天内的公开中期奔头；「接下来想做」只写眼前几分钟的下一步动作——四栏严禁互抄重复，无新变化即省略！
+   - 「未完成事项」只记录正文明确立下的具名约定，严禁自编「已过约定时间X小时 / 超时 / 迟到」等中间吐槽条目；已错过直接改原条目的「状态」为「已作废」并写「结果」。
+   - 仅确定死亡写入 "移除NPC"；在场角色「藏起来的打算」已试探/受阻/暴露时显式返回 "" 清空；有调度跟踪才返 "幕后支线"；危机化解可返 "解除命运钟"。
 
 输出 JSON 结构：
 {
@@ -120,17 +131,14 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
     "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路（仅关系明确时可填，初识临时合作填合作同路或省略）",
     "别名": ["昵称"],
     "位置": "归属/具名地标",
-    "当前在做": "此刻具体动作",
-    "当前状态": "神态/情绪/外在表现",
-    "生活状态": "作息吃睡时刻（变化时返）",
-    "心事": "情感层念头（严防全知）",
-    "藏起来的打算": "私下准备做的事或小心思",
-    "当前目标": "具体近期奔头",
-    "接下来想做": "紧接下一步动作",
-    "近期关键事件": "YYYY-MM-DD 新经历简述",
-    "未完成事项": [{"编号":"1","状态":"进行中|已完成|已作废","时间":"","内容":"具名约定","结果":""}],
-    "衣物/随身物": "穿着与随身物（变化/新建返）",
-    "伤势/体力": "客观伤情或疲惫（无伤留空）",
+    "当前在做": "此刻手上的具体动作（勿写情绪神态）",
+    "当前状态": "此刻神态与情绪（勿写动作）",
+    "心事": "内心感受与顾虑（纯情绪，勿写行动计划）",
+    "藏起来的打算": "不想让人知道的私下行动或小心思（勿与心事/目标重复）",
+    "当前目标": "公开的、几天内的中期奔头（勿写眼前小动作）",
+    "接下来想做": "眼前几分钟的下一步动作（勿复读藏起来的打算/当前目标）",
+    "近期关键事件": "YYYY-MM-DD HH:mm 本轮新经历简述（无重大新事省略）",
+    "未完成事项": [{"编号":"1","状态":"进行中|已完成|已作废","时间":"","内容":"正文明确具名约定（禁编超时吐槽）","结果":""}],
     "主观小记": ["仅核心/常驻有触动时写1条<=35字第一人称带偏见印象，极为难忘加★（无变动省略）"],
     "圈子": ["日常小圈名（最多2个，无变动省略）"],
     "传闻": "可传播的公开消息/八卦（可选）"
@@ -155,18 +163,19 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
 3. 深层动机、私密尺度自洽与角色一致性：
    - 行为由深层动机（守护所爱、生存、利益、补偿过往、野心、嫉妒等）驱动；优先贴合世界书人设，与已发生剧情冲突时以剧情为准；每个字段控制在 1~2 句。
    - 角色独处等待与幕后私生活的具体表现由其性格、既有正文尺度与世界书基调自然决定：若世界书明示成人向基调或该角色在正文中本就频繁涉及亲密/欲念纠缠，独处时可忠于人设与既有尺度自然流露私密心绪或私人举动（切勿机械洁癖化）；若正文与世界书偏清水日常，则保持日常与克制，严禁无端强行插入逾矩内容。
-4. 动态字段分工、归属地名与一致性铁律：
+4. 动态字段分工、台上照抄台下发挥与一致性铁律：
+   - 台上照抄、台下发挥：在场角色的一切动作、神态、衣着与伤势严格以【最新回复】为准，正文未写的变化严禁脑补加戏，未变字段省略留旧；离场角色才按人设与活世界自由推进。
    - 具体名词不可泛化（优先级仅次于防全知）：旧卡写下的具体物品名 / 人名 / 地点 / 约定（如“玩偶”“市二医院”），除非正文明确改换或遗失，必须原样保留，严禁泛化为“礼物 / 东西 / 某处”。
    - 「位置」必须写清归属或具名地标（如“主角家客厅”“林霜自家公寓”“商业街药店 / 公会大厅”），禁止只写“房间 / 家里 / 街道”等无主泛词。
-   - 「心事」（情感层）、「藏起来的打算」（计划层：私下准备做的事、小心思或具体手段）与「当前目标」（公开方向）分工明确。若在场角色的「藏起来的打算」本轮已试探、受阻、实施完毕、被揭穿或放弃，下轮必须推进至下一阶段或显式返回 "" 清空，严禁连续多轮原句照抄！「伤势/体力」恢复正常亦返回 "" 清空。
+   - 严格区分边界、严禁互抄车轱辘话：「当前在做」（手上具体动作，勿写神态）vs「当前状态」（脸色神态与情绪，勿写动作）；「心事」（纯内心感受与顾虑，勿写行动）vs「藏起来的打算」（不想让人知道的私下行动/小心思）vs「当前目标」（公开的、几天内的中期奔头）vs「接下来想做」（眼前几分钟内下一步动作）。若在场角色的「藏起来的打算」本轮已试探、受阻、实施完毕、被揭穿或放弃，下轮必须推进至下一阶段或显式返回 "" 清空，严禁连续多轮原句照抄！
 5. 重要 NPC 判定、主角化名隔离、在场核对与移除：
    - 【最新用户输入】的行动主体及正文中称呼的“你/我”均为主角本人；若主角在正文使用了化名或伪装身份，写入顶层 "主角化名" 数组，严禁给主角及其化名建 NPC 卡。
    - 仅实际出场/说话/行动且有明确姓名的角色（及固定核心称谓如姐姐/管家/老师）才建档；无名角色与纯背景路人/店员不建档。
    - 揭示正式姓名或出现昵称/绰号时，统一合并在正式名下并写入「别名」数组；仅明确死亡的角色列入顶层「移除NPC」，远行/失联不移除。
    - 顶层每轮必返 "在场NPC": ["仅本轮正文中实际与主角同场互动的角色正式名"]（若无人同场则必须返回空数组 []）；切勿把仅在文末状态栏/系统面板/变量块列出、或在回忆与对话里谈及的外地/离场角色算作在场。
 6. 增量更新与「未完成事项」台账：
-   - 核心三字段「当前在做 / 当前状态 / 位置」每轮必返；其余字段仅在有实质变化时返回，未返回字段自动沿用旧值。角色换装后「衣物/随身物」只写当前实际穿着与带在身上的物品，勿把已经脱下留在住处的旧睡衣/旧衣写进括号里反复占位。
-   - 「未完成事项」只记录离散、可兑现的承诺/待办，内容须带具体物品/人名/地点与明确时间锚；兑现或放弃后改为「已完成 / 已作废」并写清「结果」。
+   - 核心三字段「当前在做 / 当前状态 / 位置」每轮必返；其余字段仅在有实质变化时返回，未返回字段自动沿用旧值。
+   - 「未完成事项」只记录正文里明确说出口的离散、可兑现承诺/待办，严禁自编「已过约定时间X小时 / 超时 / 迟到」等中间吐槽条；兑现或放弃后直接把原条目的「状态」改为「已完成 / 已作废」并写清「结果」。
 7. 防全知铁律（第一优先级，覆盖所有字段）：
    - 每个 NPC 只知道自己亲眼看到、亲耳听到、亲身经历或正文明确写明被告知/传信的事。未出场的 NPC 不知道最新正文与【最新用户输入】里的任何内容，即使以“听说/担心”的形式也不得泄露未告知事件。
    - 旧状态卡内容是其过往亲历，默认可信，严禁清洗旧记忆；若旧卡误写入越界信息，本轮修正为它自己知道的内容。
@@ -343,6 +352,11 @@ export function buildUpdateMessages({
     ? `【玩家隐性嘱咐 · 最高优先联动填卡（本轮必消化）】\n以下角色收到了玩家直接写的发展/性格/行动要求，请本轮优先按其要求自然偏移，并顺手把下方卡片的「心事 / 当前状态 / 藏起来的打算 / 接下来想做 / 当前目标」一整套联动改顺；如要求涉及性格或态度偏移，允许在保留原背景的前提下微调「身份锚点」与「对主角立场」（严禁删光原背景）：\n${directiveLines.join("\n")}`
     : "";
 
+  const detailFieldsHint =
+    settings.livingWorld?.detailStatusFields === true
+      ? "【细碎状态栏已开启】如确有明确变化，角色对象可附加「生活状态 / 衣物/随身物 / 伤势/体力」（在场角色必须以正文明确描写为据，严禁脑补衣物破损/滑落或无视人设硬写体力见底；伤势痊愈返回 \"\" 清空）。"
+      : "";
+
   const userBody = stripEjsTemplates(
     [
       `【最近正文回复（共 ${replyCount} 条，最后一条为最新剧情）】\n${repliesText}`,
@@ -353,6 +367,7 @@ export function buildUpdateMessages({
         : "",
       `【本轮疑似在场 NPC】${inSceneNames.length ? inSceneNames.join("、") : "(无)"}`,
       autoTrackHint,
+      detailFieldsHint,
       directorBlock,
       editedTruthAnchor,
       directiveBlock,
@@ -396,9 +411,76 @@ function findExistingNpcByNameOrAlias(npcs, rawName) {
   return null;
 }
 
+const OVERDUE_NOISE_RE =
+  /(已过约定|已超时|超过约定|逾期.{0,6}(分钟|小时|天|未)|迟到.{0,6}(分钟|小时|天)|约定时间已过|仍未抵达|尚未赴约|错过约定时间)/;
+const OUTFIT_EVIDENCE_RE =
+  /(衣|服|裙|裤|袍|铠|甲|帽|鞋|靴|袜|袖|领|扣|带|披风|外套|内衣|睡衣|换装|换上|脱下|褪|扯|撕|破|脏|湿|沾|随身|背包|包里|口袋|佩戴|戴上|摘下|拿着|握着|取出|递出)/;
+const INJURY_EVIDENCE_RE =
+  /(伤|血|痛|疼|淤青|青紫|红肿|骨折|断|裂|肿|晕|昏|虚弱|疲惫|疲劳|累|喘|汗|力竭|体力|脱力|发烧|生病|中毒|痊愈|好转|包扎|治|药|恢复)/;
+const CONCRETE_ACTION_RE =
+  /(准备|打算|计划|决定|要去|去找|去查|查明|打听|盯梢|跟踪|试探|偷|藏|买|送|写信|带话|拦|躲|逃|约|对质|出手|动身|前往|潜入|布置)/;
+const DETAIL_STATUS_SET = new Set(DETAIL_STATUS_FIELDS);
+
+function isNearDuplicateClause(a, b, threshold = 0.68) {
+  const sa = String(a || "").trim();
+  const sb = String(b || "").trim();
+  if (!sa || !sb) return false;
+  if (sa === sb) return true;
+  if (computeTextSimilarity(sa, sb) >= threshold) return true;
+  const na = sa.replace(/[\s，。！？、；：“”‘’（）()【】\[\]—\-·.,!?;:'"]+/g, "");
+  const nb = sb.replace(/[\s，。！？、；：“”‘’（）()【】\[\]—\-·.,!?;:'"]+/g, "");
+  if (!na || !nb) return false;
+  const shorter = na.length <= nb.length ? na : nb;
+  const longer = na.length <= nb.length ? nb : na;
+  return shorter.length >= 7 && longer.includes(shorter);
+}
+
+/**
+ * Prevent small models from parroting the same sentence across 心事 / 藏起来的打算 / 当前目标 / 接下来想做.
+ */
+function dedupeOverlappingMindFields(card, prevCard = null, incomingFields = new Set()) {
+  if (!card || !incomingFields.size) return;
+  const revertOrClear = (field, againstList) => {
+    const prevVal = String(prevCard?.[field] || "").trim();
+    if (prevVal && !againstList.some((x) => isNearDuplicateClause(prevVal, x, 0.68))) {
+      card[field] = prevVal;
+    } else {
+      card[field] = "";
+    }
+  };
+
+  if (incomingFields.has("接下来想做") && card["接下来想做"]) {
+    const refs = [card["藏起来的打算"], card["当前目标"]].filter(Boolean);
+    if (refs.some((r) => isNearDuplicateClause(card["接下来想做"], r, 0.68))) {
+      revertOrClear("接下来想做", refs);
+    }
+  }
+  if (incomingFields.has("当前目标") && card["当前目标"] && card["藏起来的打算"]) {
+    if (isNearDuplicateClause(card["当前目标"], card["藏起来的打算"], 0.68)) {
+      revertOrClear("当前目标", [card["藏起来的打算"]]);
+    }
+  }
+  if ((incomingFields.has("心事") || incomingFields.has("藏起来的打算")) && card["心事"] && card["藏起来的打算"]) {
+    if (isNearDuplicateClause(card["心事"], card["藏起来的打算"], 0.68)) {
+      if (incomingFields.has("心事") && !incomingFields.has("藏起来的打算")) {
+        revertOrClear("心事", [card["藏起来的打算"]]);
+      } else if (incomingFields.has("藏起来的打算") && !incomingFields.has("心事")) {
+        if (!CONCRETE_ACTION_RE.test(card["藏起来的打算"])) {
+          revertOrClear("藏起来的打算", [card["心事"]]);
+        }
+      } else if (CONCRETE_ACTION_RE.test(card["藏起来的打算"])) {
+        revertOrClear("心事", [card["藏起来的打算"]]);
+      } else {
+        revertOrClear("藏起来的打算", [card["心事"]]);
+      }
+    }
+  }
+}
+
 /**
  * Merge 未完成事项 ledger safely:
  * - Status-only updates matching 编号 preserve original 内容 & 时间 (never generalizes concrete nouns!)
+ * - Rejects sub-API hallucinated overdue chatter ("已过约定时间1小时" etc.)
  * - New items without 编号 get a unique fresh T# ID without overwriting existing IDs
  * - Keeps active 进行中 items prioritized alongside recent terminal items (cap 12)
  */
@@ -428,9 +510,15 @@ function mergeUnfinishedItems(existingList = [], incomingList = [], storyTime = 
 
     if (target) {
       if (rawStatus) target["状态"] = rawStatus;
-      if (rawResult) target["结果"] = rawResult;
+      if (rawResult) {
+        const isStillActive = (rawStatus || target["状态"]) === "进行中";
+        if (!(isStillActive && OVERDUE_NOISE_RE.test(rawResult) && rawResult.length <= 28)) {
+          target["结果"] = rawResult;
+        }
+      }
       if (!target["时间"] && rawTime) target["时间"] = rawTime;
     } else if (rawContent) {
+      if (OVERDUE_NOISE_RE.test(rawContent)) continue;
       const assignedId = rawId && !usedIds.has(rawId) ? rawId : nextSeqId();
       usedIds.add(assignedId);
       current.push({
@@ -438,7 +526,7 @@ function mergeUnfinishedItems(existingList = [], incomingList = [], storyTime = 
         状态: rawStatus || "进行中",
         时间: rawTime || (storyTime ? storyTime.slice(0, 10) : ""),
         内容: rawContent,
-        结果: rawResult
+        结果: OVERDUE_NOISE_RE.test(rawResult) && (rawStatus || "进行中") === "进行中" ? "" : rawResult
       });
     }
   }
@@ -449,26 +537,74 @@ function mergeUnfinishedItems(existingList = [], incomingList = [], storyTime = 
   return [...active.slice(-12), ...closed.slice(-keepClosedCount)];
 }
 
+function parseKeyEventLine(rawLine) {
+  const text = String(rawLine || "").trim();
+  const m = text.match(/^(\d{1,4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2}))?\s*[:：\-—]?\s*(.*)$/);
+  if (!m) {
+    return { text, dateKey: "", timeKey: "", sortKey: null, body: text };
+  }
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const hh = m[4] != null ? Number(m[4]) : 0;
+  const mm = m[5] != null ? Number(m[5]) : 0;
+  const dateKey = `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  const timeKey = m[4] != null ? `${dateKey} ${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}` : dateKey;
+  const sortKey = (((y * 100 + mo) * 100 + d) * 100 + hh) * 100 + mm;
+  return { text, dateKey, timeKey, sortKey, body: String(m[6] || "").trim() || text };
+}
+
 /**
- * Append 近期关键事件 FIFO up to 3 lines instead of overwriting previous memories.
+ * Append 近期关键事件 chronologically (up to 3 lines), collapsing same-timestamp or near-duplicate entries.
  */
 function mergeKeyEvents(existingText, incomingText) {
   const next = String(incomingText || "").trim();
   if (!next) return String(existingText || "").trim();
-  const prevLines = String(existingText || "")
+  const prevParsed = String(existingText || "")
     .split(/\n+/)
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .map((s, idx) => ({ ...parseKeyEventLine(s), order: idx }));
   const incomingLines = next
     .split(/\n+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  for (const line of incomingLines) {
-    if (!prevLines.some((p) => p === line || p.includes(line))) {
-      prevLines.push(line);
+  let seq = prevParsed.length;
+  for (const raw of incomingLines) {
+    const inc = { ...parseKeyEventLine(raw), order: seq++ };
+    const dupIdx = prevParsed.findIndex((p) => {
+      if (p.text === inc.text || p.text.includes(inc.text)) return true;
+      if (inc.text.includes(p.text)) return true;
+      if (p.timeKey && inc.timeKey && p.timeKey === inc.timeKey && computeTextSimilarity(p.body, inc.body) >= 0.45) {
+        return true;
+      }
+      if (p.dateKey && inc.dateKey && p.dateKey === inc.dateKey && computeTextSimilarity(p.body, inc.body) >= 0.65) {
+        return true;
+      }
+      return computeTextSimilarity(p.body, inc.body) >= 0.78;
+    });
+    if (dupIdx >= 0) {
+      const existing = prevParsed[dupIdx];
+      if (existing.text !== inc.text && !existing.text.includes(inc.text)) {
+        prevParsed[dupIdx] = inc;
+      }
+    } else {
+      prevParsed.push(inc);
     }
   }
-  return prevLines.slice(-3).join("\n");
+  const hasTimed = prevParsed.some((x) => x.sortKey != null);
+  if (hasTimed) {
+    prevParsed.sort((a, b) => {
+      if (a.sortKey != null && b.sortKey != null && a.sortKey !== b.sortKey) {
+        return a.sortKey - b.sortKey;
+      }
+      return a.order - b.order;
+    });
+  }
+  return prevParsed
+    .slice(-3)
+    .map((x) => x.text)
+    .join("\n");
 }
 
 function parseSubApiSceneState(rawScene, floorId = -1) {
@@ -512,9 +648,18 @@ export function mergeUpdateResponse(
   playerName = "",
   inSceneNames = [],
   floorId = -1,
-  { skipDynamicWorldClocks = false, createdHintSeed = "" } = {}
+  { skipDynamicWorldClocks = false, createdHintSeed = "", latestNarrativeText = "" } = {}
 ) {
   if (!parsedData || typeof parsedData !== "object") return { changedNpcs: [], addedNpcs: [] };
+
+  const allowDetailFields = settings?.livingWorld?.detailStatusFields === true;
+  const narrativeForEvidence = String(latestNarrativeText || "").trim();
+  const earlyInSceneSet = new Set(Array.isArray(inSceneNames) ? inSceneNames : []);
+  if (Array.isArray(parsedData["在场NPC"])) {
+    for (const nm of parsedData["在场NPC"]) {
+      if (typeof nm === "string" && nm.trim()) earlyInSceneSet.add(nm.trim());
+    }
+  }
 
   const metaKeys = new Set([
     "剧情时间", "主角位置", "主角化名", "当前场景", "移除NPC", "势力警觉", "世界事件", "世界近况", "因果余响", "幕后交集", "幕后支线", "新命运钟", "解除命运钟",
@@ -690,7 +835,25 @@ export function mergeUpdateResponse(
 
     if (!existingName) {
       if (!settings.autoTrack) continue;
-      const newCard = sanitizeNpcCard(key, val);
+      const sanitizedIncoming = allowDetailFields
+        ? val
+        : Object.fromEntries(Object.entries(val).filter(([k]) => !DETAIL_STATUS_SET.has(k)));
+      const newCard = sanitizeNpcCard(key, sanitizedIncoming);
+      if (allowDetailFields && narrativeForEvidence && earlyInSceneSet.has(key)) {
+        if (newCard["衣物/随身物"] && !OUTFIT_EVIDENCE_RE.test(narrativeForEvidence)) {
+          newCard["衣物/随身物"] = "";
+        }
+        if (newCard["伤势/体力"] && !INJURY_EVIDENCE_RE.test(narrativeForEvidence)) {
+          newCard["伤势/体力"] = "";
+        }
+      }
+      if (Array.isArray(val["未完成事项"]) && val["未完成事项"].length) {
+        newCard["未完成事项"] = mergeUnfinishedItems([], val["未完成事项"], chatState.storyTime);
+      }
+      const newIncomingMind = new Set(
+        ["心事", "藏起来的打算", "当前目标", "接下来想做"].filter((f) => typeof val[f] === "string" && val[f].trim())
+      );
+      dedupeOverlappingMindFields(newCard, null, newIncomingMind);
       if (settings.livingWorld?.subjectiveMemoryEnabled === false || resolveNpcTier(newCard) === "minor") {
         newCard["主观小记"] = [];
       }
@@ -707,6 +870,13 @@ export function mergeUpdateResponse(
       }
     } else {
       const card = chatState.npcs[existingName];
+      const prevCardSnap = {
+        心事: card["心事"] || "",
+        藏起来的打算: card["藏起来的打算"] || "",
+        当前目标: card["当前目标"] || "",
+        接下来想做: card["接下来想做"] || ""
+      };
+      const isInSceneNpc = earlyInSceneSet.has(existingName) || earlyInSceneSet.has(key);
       const hasDirective = Boolean(String(card.playerDirective || "").trim());
       const strFields = [
         "位置", "当前在做", "当前状态", "生活状态",
@@ -736,16 +906,27 @@ export function mergeUpdateResponse(
       // Code-level Stance Anti-Sycophancy Hysteresis & behavioral evidence reconciliation
       const nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
       reconcileSubApiStance(card, nextStance, floorId, { allowDirectiveShift: hasDirective });
+      const incomingMindFields = new Set();
       for (const f of strFields) {
         if (typeof val[f] === "string") {
+          if (DETAIL_STATUS_SET.has(f) && !allowDetailFields) continue;
           const trimmed = val[f].trim();
           if (clearableFields.has(f) && (!trimmed || clearSentinelRe.test(trimmed))) {
             card[f] = "";
           } else if (trimmed) {
+            // In-scene prose-evidence guard for outfit & injury mutations when detailStatusFields is enabled
+            if (isInSceneNpc && narrativeForEvidence && trimmed !== String(card[f] || "").trim()) {
+              if (f === "衣物/随身物" && !OUTFIT_EVIDENCE_RE.test(narrativeForEvidence)) continue;
+              if (f === "伤势/体力" && !INJURY_EVIDENCE_RE.test(narrativeForEvidence)) continue;
+            }
             card[f] = trimmed;
+            if (f === "心事" || f === "藏起来的打算" || f === "当前目标" || f === "接下来想做") {
+              incomingMindFields.add(f);
+            }
           }
         }
       }
+      dedupeOverlappingMindFields(card, prevCardSnap, incomingMindFields);
       // One-shot playerDirective has now been absorbed into the updated card -> auto-clear so it never loops!
       if (hasDirective) {
         delete card.playerDirective;
@@ -1456,10 +1637,14 @@ export function createNpcLifeEngine(host) {
 
   const clearCurrentChat = async () => {
     latestWorldPulse = null;
-    // Prune all saved floor snapshots so cleared NPCs cannot resurrect on future swipe/delete
+    pendingAmbientHint = null;
+    pendingTriggeredEchoIds = [];
+    pendingStageTrack = null;
+    // Prune all saved floor snapshots & roll guard so cleared NPCs cannot resurrect on future swipe/delete
     for (const floorId of chatState.snapshotFloors || []) {
       host.storage.deleteMessageMeta?.(floorId, KEYS.FLOOR_SNAP);
     }
+    clearRollGuard(host);
     chatState = loadChatState({
       ...host,
       storage: { ...host.storage, readChatMeta: () => null, readLegacyChat: () => null }
@@ -1471,6 +1656,10 @@ export function createNpcLifeEngine(host) {
     if (!rawObj || typeof rawObj !== "object" || (!rawObj.npcs && !rawObj.world)) {
       throw new Error("无效的聊天档案 JSON 格式");
     }
+    pendingAmbientHint = null;
+    pendingTriggeredEchoIds = [];
+    pendingStageTrack = null;
+    clearRollGuard(host);
     chatState = normalizeChatState(rawObj);
     return await persistState(null, true);
   };
@@ -1541,6 +1730,56 @@ export function createNpcLifeEngine(host) {
     return personaRefs;
   };
 
+  const captureFloorManualEdits = (state, floorId) => {
+    const captured = {};
+    if (!state?.npcs || !Number.isSafeInteger(Number(floorId))) return captured;
+    for (const [name, card] of Object.entries(state.npcs)) {
+      if (!card || typeof card !== "object") continue;
+      const editedHere = Number(card.userEditedAtFloor) === Number(floorId) && Array.isArray(card.userEditedFields) && card.userEditedFields.length > 0;
+      const hasDirective = Boolean(String(card.playerDirective || "").trim());
+      if (!editedHere && !hasDirective) continue;
+      const fields = {};
+      if (editedHere) {
+        for (const k of card.userEditedFields) {
+          if (card[k] !== undefined) fields[k] = structuredClone(card[k]);
+        }
+        if (card.userEditedFields.includes("对主角立场")) {
+          if (card.bondScore != null) fields.bondScore = card.bondScore;
+          if (card.hostilityScore != null) fields.hostilityScore = card.hostilityScore;
+          if (card.relProfile) fields.relProfile = structuredClone(card.relProfile);
+        }
+        if (card.activityModeLocked) fields.activityModeLocked = true;
+        if (card.bondKindLocked) fields.bondKindLocked = true;
+        if (card.tierLocked) {
+          fields.tierLocked = true;
+          fields.tier = card.tier;
+        }
+      }
+      if (hasDirective) fields.playerDirective = card.playerDirective;
+      captured[name] = {
+        fields,
+        userEditedAtFloor: editedHere ? Number(floorId) : card.userEditedAtFloor,
+        userEditedFields: editedHere ? [...card.userEditedFields] : []
+      };
+    }
+    return captured;
+  };
+
+  const reapplyFloorManualEdits = (state, captured) => {
+    if (!state?.npcs || !captured) return;
+    for (const [name, info] of Object.entries(captured)) {
+      const card = state.npcs[name];
+      if (!card || !info) continue;
+      for (const [k, v] of Object.entries(info.fields || {})) {
+        card[k] = structuredClone(v);
+      }
+      if (info.userEditedFields?.length) {
+        card.userEditedAtFloor = info.userEditedAtFloor;
+        card.userEditedFields = [...info.userEditedFields];
+      }
+    }
+  };
+
   // --- Main Turn Update (called on MESSAGE_RECEIVED or manual button) ---
   const runUpdateTurn = async ({ force = false, bypassBudget = false, coreOnly = false } = {}) => {
     if (runningUpdate) {
@@ -1555,7 +1794,7 @@ export function createNpcLifeEngine(host) {
     if (!settings.enabled && !force) return { ok: false, skipped: true, reason: "插件已关闭" };
 
     const startChatId = host.chat.currentChatId();
-    const runStateRef = chatState;
+    let runStateRef = chatState;
     const updateBudget = createTurnBudget(settings.cost?.maxSubApiCallsPerTurn ?? 3);
 
     runningUpdateForce = Boolean(force);
@@ -1613,6 +1852,27 @@ export function createNpcLifeEngine(host) {
           recordDiagnostic({ kind: "update", status: "skipped", detail: msg });
           emitChange();
           return { ok: false, skipped: true, reason: msg };
+        }
+
+        // Ironclad same-floor re-run guard: ALWAYS restore clean pre-floor baseline before analyzing any already-processed floor
+        // (covers Regenerate, Swipe, Continue, Edit, and manual double-clicks), while preserving user manual edits made on this floor.
+        const existingRollEntry = getFloorRollEntry(host, floorId);
+        if (existingRollEntry?.preSnap) {
+          const savedManualEdits = captureFloorManualEdits(chatState, floorId);
+          chatState = restoreStateFromSnap(chatState, existingRollEntry.preSnap, Math.max(-1, floorId - 1));
+          reapplyFloorManualEdits(chatState, savedManualEdits);
+          runStateRef = chatState;
+        } else if (Number(chatState.lastProcessedFloor) >= floorId) {
+          const savedManualEdits = captureFloorManualEdits(chatState, floorId);
+          const rb = rollbackToLatestValidFloor(host, chatState, Math.max(-1, floorId - 1));
+          if (rb.rolledBack) {
+            chatState = rb.state;
+            reapplyFloorManualEdits(chatState, savedManualEdits);
+            runStateRef = chatState;
+          }
+          ensureFloorPreSnap(host, floorId, chatState);
+        } else {
+          ensureFloorPreSnap(host, floorId, chatState);
         }
 
         const turnKey = `${host.chat.currentChatId()}|${floorId}`;
@@ -1750,7 +2010,8 @@ export function createNpcLifeEngine(host) {
         for (const name of selection.selectedNames) {
           const cardCopy = stripInternalCardFields(chatState.npcs[name], {
             slim: settings.cost?.tokenSlimMode !== false,
-            keepTier: false
+            keepTier: false,
+            stripDetailFields: settings.livingWorld?.detailStatusFields !== true
           });
 
           const isSpotlight = director.spotlightPersonaNpcs.includes(name);
@@ -1851,7 +2112,8 @@ export function createNpcLifeEngine(host) {
         const effectiveMergeSettings = coreOnly ? { ...settings, autoTrack: false } : settings;
         const merged = mergeUpdateResponse(chatState, parsed, effectiveMergeSettings, playerInfo.name, inSceneNames, floorId, {
           skipDynamicWorldClocks: willAutoArbiter,
-          createdHintSeed: director.worldEventSeed || ""
+          createdHintSeed: director.worldEventSeed || "",
+          latestNarrativeText: narrativeLatest
         });
         // Keep lastStoryDate & clocks synced when sub-API updates chatState.storyTime ahead of pre-merge clock date
         if (settings.livingWorld?.fateClocks) {
@@ -1990,6 +2252,7 @@ export function createNpcLifeEngine(host) {
         chatState.lastProcessedSwipe = latestSwipe;
         chatState.lastProcessedHash = latestHash;
         await persistState(floorId, true);
+        recordFloorHashSnap(host, floorId, latestHash, latestSwipe, chatState);
         return {
           ok: true,
           floorId,
@@ -2039,7 +2302,15 @@ export function createNpcLifeEngine(host) {
         if (!runningUpdate) {
           budget.reset(guardKey, settings.cost?.maxSubApiCallsPerTurn ?? 3);
         }
-        const recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
+        let recent = "";
+        if (genType === "regenerate" || genType === "swipe") {
+          const priorMsgs = host.chat
+            .getRecentAssistantMessages(3)
+            .filter((m) => m && m.message_id < lastId);
+          recent = priorMsgs[priorMsgs.length - 1]?.message || "";
+        } else {
+          recent = host.chat.getRecentAssistantMessages(1)[0]?.message || "";
+        }
         const cleanRecent = cleanReplyText(recent, 0);
 
         await applyPromptInjections({
@@ -2056,19 +2327,111 @@ export function createNpcLifeEngine(host) {
     return runningBeforeGen;
   };
 
+  const syncAfterStateRestore = async (excludeFloorFromRecent = -1) => {
+    try {
+      await syncWorldbook(host, chatState, settings);
+    } catch {}
+    const candidates = host.chat.getRecentAssistantMessages(3);
+    const picked =
+      excludeFloorFromRecent >= 0
+        ? candidates.filter((m) => m && m.message_id < excludeFloorFromRecent).slice(-1)[0]
+        : candidates.slice(-1)[0];
+    const recent = cleanReplyText(picked?.message || "", 0);
+    const latestUserText = host.chat.getLatestUserMessage?.() || "";
+    await applyPromptInjections({ recentText: recent, latestUserText });
+    emitChange();
+  };
+
+  // --- Pre-generation Reroll Guard (called BEFORE main AI starts on Regenerate or Swipe) ---
+  const prepareForFloorReroll = async (targetFloor = null) => {
+    const fl =
+      targetFloor != null && Number.isSafeInteger(Number(targetFloor))
+        ? Number(targetFloor)
+        : host.chat.lastMessageId();
+    pendingAmbientHint = null;
+    pendingTriggeredEchoIds = [];
+    pendingStageTrack = null;
+    latestWorldPulse = null;
+    if (fl < 0) return { rolledBack: false, floor: chatState.lastProcessedFloor, state: chatState };
+
+    const entry = getFloorRollEntry(host, fl);
+    if (entry?.preSnap) {
+      chatState = saveChatState(host, restoreStateFromSnap(chatState, entry.preSnap, Math.max(-1, fl - 1)));
+      await syncAfterStateRestore(fl);
+      return { rolledBack: true, fromPreSnap: true, floor: chatState.lastProcessedFloor, state: chatState };
+    }
+    if (Number(chatState.lastProcessedFloor) >= fl) {
+      const res = rollbackToLatestValidFloor(host, chatState, Math.max(-1, fl - 1));
+      chatState = res.state;
+      if (res.rolledBack) {
+        await syncAfterStateRestore(fl);
+      }
+      return res;
+    }
+    return { rolledBack: false, floor: chatState.lastProcessedFloor, state: chatState };
+  };
+
+  // --- Smart Swipe Handler (restores cached swipe version with 0 sub-API calls, or rolls back to clean preSnap for new swipe) ---
+  const handleSwipe = async (mesId = null) => {
+    const lastId = host.chat.lastMessageId();
+    const targetFloor =
+      mesId != null && Number.isSafeInteger(Number(mesId)) ? Number(mesId) : lastId;
+    if (targetFloor < 0) return { rolledBack: false, floor: chatState.lastProcessedFloor, state: chatState };
+    // Ignore swipes on historical non-tail messages that are below already-processed later floors only if untouched
+    const rawChat = host.chat.getRawChat?.() || [];
+    const rawMsg = rawChat[targetFloor] || null;
+    const isGeneratingNewSwipe = Boolean(
+      rawMsg && Array.isArray(rawMsg.swipes) && Number(rawMsg.swipe_id) >= rawMsg.swipes.length
+    );
+    const msgList = host.chat.getMessages ? host.chat.getMessages(targetFloor, targetFloor) : [];
+    const targetMsg = msgList[0] || (rawMsg ? { message_id: targetFloor, message: String(rawMsg.mes ?? rawMsg.message ?? ""), swipe_id: Number(rawMsg.swipe_id ?? 0) } : null);
+    const targetClean = cleanReplyText(targetMsg?.message || "", 0);
+    const targetNarrative = extractNarrativeForPresence(targetClean);
+    const targetHash = targetClean && targetClean !== "..." ? fastHash(targetNarrative || targetClean) : "";
+
+    const entry = getFloorRollEntry(host, targetFloor);
+    if (!isGeneratingNewSwipe && targetHash && entry?.byHash?.[targetHash]?.snap) {
+      pendingAmbientHint = null;
+      pendingTriggeredEchoIds = [];
+      pendingStageTrack = null;
+      latestWorldPulse = null;
+      const cached = entry.byHash[targetHash];
+      chatState = saveChatState(host, restoreStateFromSnap(chatState, cached.snap, targetFloor));
+      await syncAfterStateRestore(-1);
+      return {
+        rolledBack: true,
+        restoredFromCache: true,
+        floor: targetFloor,
+        hash: targetHash,
+        state: chatState
+      };
+    }
+    return await prepareForFloorReroll(targetFloor);
+  };
+
   // --- Unified Rollback on Message Delete / Swipe ---
   const handleRollback = async (maxValidFloor = null) => {
+    pendingAmbientHint = null;
+    pendingTriggeredEchoIds = [];
+    pendingStageTrack = null;
+    const targetMax = maxValidFloor != null ? Number(maxValidFloor) : host.chat.lastMessageId();
+    const deletedFloor = targetMax + 1;
+    const preEntry = deletedFloor >= 0 ? getFloorRollEntry(host, deletedFloor) : null;
+    if (
+      preEntry?.preSnap &&
+      Number(chatState.lastProcessedFloor) > targetMax &&
+      (Number(preEntry.preSnap.lastProcessedFloor) <= targetMax || Number(preEntry.preSnap.lastProcessedFloor) < 0)
+    ) {
+      latestWorldPulse = null;
+      chatState = saveChatState(host, restoreStateFromSnap(chatState, preEntry.preSnap, targetMax));
+      await syncAfterStateRestore(-1);
+      return { rolledBack: true, fromPreSnap: true, floor: chatState.lastProcessedFloor, state: chatState };
+    }
     const res = rollbackToLatestValidFloor(host, chatState, maxValidFloor);
     chatState = res.state;
     if (res.rolledBack) {
       latestWorldPulse = null;
-      try {
-        await syncWorldbook(host, chatState, settings);
-      } catch {}
-      const recent = cleanReplyText(host.chat.getRecentAssistantMessages(1)[0]?.message || "", 0);
-      const latestUserText = host.chat.getLatestUserMessage?.() || "";
-      await applyPromptInjections({ recentText: recent, latestUserText });
-      emitChange();
+      await syncAfterStateRestore(-1);
     }
     return res;
   };
@@ -2106,6 +2469,8 @@ export function createNpcLifeEngine(host) {
     refreshPromptInjections,
     runUpdateTurn,
     handleBeforeGeneration,
+    prepareForFloorReroll,
+    handleSwipe,
     handleRollback,
     async scanClocksNow() {
       const wb = await readRelevantWorldbook(host, settings, "", [], Object.keys(chatState.npcs));

@@ -1,4 +1,4 @@
-export const VERSION = "4.6.0";
+export const VERSION = "4.6.1";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -6,6 +6,7 @@ export const KEYS = {
   SETTINGS: "npclife_v4_settings",
   CHAT_STATE: "npclife_v4_chat",
   FLOOR_SNAP: "npclife_v4_snap",
+  ROLL_GUARD: "npclife_v4_roll_guard",
   EXT_SETTINGS_SLOT: "npc_life_v4",
   PROMPT_INJECT_ID: "npc_life_v4_world",
   STAGE_INJECT_ID: "npc_life_v4_stage",
@@ -14,6 +15,8 @@ export const KEYS = {
 };
 
 export const MAX_FLOOR_SNAPSHOTS = 10;
+export const MAX_FLOOR_ROLL_VERSIONS = 3;
+export const DETAIL_STATUS_FIELDS = ["生活状态", "衣物/随身物", "伤势/体力"];
 export const MAX_DIAGNOSTIC_LOGS = 5;
 export const MAX_TERMINAL_LEDGER = 25;
 export const MAX_RUMORS = 20;
@@ -228,7 +231,8 @@ export function createDefaultSettings() {
       breezeEnabled: true, // 0-cost local breeze draw + thread convergence
       subjectiveMemoryEnabled: true, // Core/normal 1st-person subjective diary + stance re-eval
       naturalLeaveEnabled: true, // Natural leave rhythm after long stay + return-with-traces
-      echoesEnabled: true // Delayed consequences (world) & triggerable psychological imprints (NPC)
+      echoesEnabled: true, // Delayed consequences (world) & triggerable psychological imprints (NPC)
+      detailStatusFields: false // Default OFF: prevents sub-API from inventing outfit/stamina/routine conflicts with card status bars
     },
 
     // Cost control & token slimming

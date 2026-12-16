@@ -4,6 +4,7 @@ import {
   ISOLATED_MODES,
   KEYS,
   MAX_ARCS,
+  MAX_FLOOR_ROLL_VERSIONS,
   MAX_FLOOR_SNAPSHOTS,
   MAX_NPC_CIRCLES,
   MAX_RELATIONS,
@@ -169,7 +170,8 @@ function mergeSettings(raw) {
       breezeEnabled: lwRaw.breezeEnabled !== false,
       subjectiveMemoryEnabled: lwRaw.subjectiveMemoryEnabled !== false,
       naturalLeaveEnabled: lwRaw.naturalLeaveEnabled !== false,
-      echoesEnabled: lwRaw.echoesEnabled !== false
+      echoesEnabled: lwRaw.echoesEnabled !== false,
+      detailStatusFields: lwRaw.detailStatusFields === true
     },
     cost: {
       ...base.cost,
@@ -872,6 +874,149 @@ export function saveChatState(host, state) {
   return clean;
 }
 
+export function buildStateSnapPayload(state, floorId = -1) {
+  const clean = normalizeChatState(state);
+  return {
+    floor: Number.isSafeInteger(Number(floorId)) ? Number(floorId) : clean.lastProcessedFloor,
+    storyTime: clean.storyTime,
+    playerLocation: clean.playerLocation,
+    playerAliases: [...clean.playerAliases],
+    lastProcessedFloor: clean.lastProcessedFloor,
+    lastProcessedSwipe: clean.lastProcessedSwipe,
+    lastProcessedHash: clean.lastProcessedHash,
+    npcs: deepClone(clean.npcs),
+    world: deepClone(clean.world)
+  };
+}
+
+export function restoreStateFromSnap(currentState, snap, maxSnapshotFloor = null) {
+  const state = normalizeChatState(currentState);
+  if (!snap || typeof snap !== "object" || !snap.npcs) return state;
+  state.npcs = normalizeChatState({ npcs: snap.npcs }).npcs;
+  state.world = normalizeChatState({ world: snap.world }).world;
+  state.storyTime = String(snap.storyTime || "");
+  state.playerLocation = String(snap.playerLocation || "").trim();
+  state.playerAliases = Array.isArray(snap.playerAliases) ? [...snap.playerAliases] : [];
+  const restoredFloor = Number.isSafeInteger(Number(snap.lastProcessedFloor))
+    ? Number(snap.lastProcessedFloor)
+    : Number.isSafeInteger(Number(snap.floor))
+      ? Number(snap.floor)
+      : -1;
+  state.lastProcessedFloor = restoredFloor;
+  state.lastProcessedSwipe = Number.isSafeInteger(Number(snap.lastProcessedSwipe))
+    ? Number(snap.lastProcessedSwipe)
+    : -1;
+  state.lastProcessedHash = String(snap.lastProcessedHash || "");
+  if (maxSnapshotFloor != null && Number.isSafeInteger(Number(maxSnapshotFloor))) {
+    state.snapshotFloors = state.snapshotFloors.filter((f) => f <= Number(maxSnapshotFloor));
+  }
+  return state;
+}
+
+const MAX_GUARD_FLOORS = 2;
+
+function sanitizeRollGuard(raw) {
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.floors)) {
+    return { floors: [] };
+  }
+  const byFloor = new Map();
+  for (const item of raw.floors) {
+    if (!item || typeof item !== "object") continue;
+    const fl = Number(item.floor);
+    if (!Number.isSafeInteger(fl) || fl < 0) continue;
+    const preSnap = item.preSnap && typeof item.preSnap === "object" && item.preSnap.npcs ? item.preSnap : null;
+    const cleanByHash = {};
+    if (item.byHash && typeof item.byHash === "object") {
+      const entries = Object.entries(item.byHash)
+        .filter(([h, v]) => h && v && typeof v === "object" && v.snap && typeof v.snap === "object" && v.snap.npcs)
+        .sort((a, b) => (Number(a[1].savedAt) || 0) - (Number(b[1].savedAt) || 0))
+        .slice(-MAX_FLOOR_ROLL_VERSIONS);
+      for (const [h, v] of entries) {
+        cleanByHash[h] = {
+          swipeId: Number.isSafeInteger(Number(v.swipeId)) ? Number(v.swipeId) : 0,
+          savedAt: Number(v.savedAt) || 0,
+          snap: v.snap
+        };
+      }
+    }
+    if (preSnap || Object.keys(cleanByHash).length) {
+      byFloor.set(fl, { floor: fl, preSnap, byHash: cleanByHash });
+    }
+  }
+  const floors = Array.from(byFloor.values())
+    .sort((a, b) => a.floor - b.floor)
+    .slice(-MAX_GUARD_FLOORS);
+  return { floors };
+}
+
+export function loadRollGuard(host) {
+  try {
+    return sanitizeRollGuard(host?.storage?.readChatMeta?.(KEYS.ROLL_GUARD));
+  } catch {
+    return { floors: [] };
+  }
+}
+
+export function saveRollGuard(host, guard) {
+  const clean = sanitizeRollGuard(guard);
+  try {
+    host?.storage?.writeChatMeta?.(KEYS.ROLL_GUARD, clean);
+  } catch {}
+  return clean;
+}
+
+export function clearRollGuard(host) {
+  return saveRollGuard(host, { floors: [] });
+}
+
+export function getFloorRollEntry(host, floorId) {
+  const fl = Number(floorId);
+  if (!Number.isSafeInteger(fl) || fl < 0) return null;
+  const guard = loadRollGuard(host);
+  return guard.floors.find((x) => x.floor === fl) || null;
+}
+
+export function ensureFloorPreSnap(host, floorId, currentState) {
+  const fl = Number(floorId);
+  if (!Number.isSafeInteger(fl) || fl < 0) return null;
+  const guard = loadRollGuard(host);
+  const kept = guard.floors.filter((x) => x.floor <= fl);
+  let entry = kept.find((x) => x.floor === fl);
+  if (entry && entry.preSnap) {
+    if (kept.length !== guard.floors.length) saveRollGuard(host, { floors: kept });
+    return entry;
+  }
+  const preSnap = buildStateSnapPayload(currentState, currentState?.lastProcessedFloor ?? -1);
+  if (entry) {
+    entry.preSnap = preSnap;
+  } else {
+    entry = { floor: fl, preSnap, byHash: {} };
+    kept.push(entry);
+  }
+  saveRollGuard(host, { floors: kept });
+  return entry;
+}
+
+export function recordFloorHashSnap(host, floorId, contentHash, swipeId, postState) {
+  const fl = Number(floorId);
+  const hash = String(contentHash || "").trim();
+  if (!Number.isSafeInteger(fl) || fl < 0 || !hash) return null;
+  const guard = loadRollGuard(host);
+  const kept = guard.floors.filter((x) => x.floor <= fl);
+  let entry = kept.find((x) => x.floor === fl);
+  if (!entry) {
+    entry = { floor: fl, preSnap: null, byHash: {} };
+    kept.push(entry);
+  }
+  entry.byHash[hash] = {
+    swipeId: Number.isSafeInteger(Number(swipeId)) ? Number(swipeId) : 0,
+    savedAt: Date.now(),
+    snap: buildStateSnapPayload(postState, fl)
+  };
+  saveRollGuard(host, { floors: kept });
+  return entry;
+}
+
 /**
  * Save a unified per-floor snapshot (NPCs + living world + clocks) with a strict 10-floor rolling window.
  * Deletes snapshots older than the last 10 floors so chat .jsonl never bloats!
@@ -882,16 +1027,9 @@ export function saveFloorSnapshot(host, state, floorId) {
     return saveChatState(host, clean);
   }
 
-  const payload = {
-    floor: floorId,
-    storyTime: clean.storyTime,
-    playerLocation: clean.playerLocation,
-    playerAliases: [...clean.playerAliases],
-    lastProcessedSwipe: clean.lastProcessedSwipe,
-    lastProcessedHash: clean.lastProcessedHash,
-    npcs: deepClone(clean.npcs),
-    world: deepClone(clean.world)
-  };
+  const payload = buildStateSnapPayload(clean, floorId);
+  payload.floor = floorId;
+  payload.lastProcessedFloor = floorId;
   host.storage.writeMessageMeta(floorId, KEYS.FLOOR_SNAP, payload);
 
   const floors = clean.snapshotFloors.filter((f) => f !== floorId);
@@ -923,22 +1061,13 @@ export function rollbackToLatestValidFloor(host, currentState, maxValidFloor = n
   for (const f of validFloors) {
     const snap = host.storage.readMessageMeta(f, KEYS.FLOOR_SNAP);
     if (snap && typeof snap === "object" && snap.npcs) {
-      state.npcs = normalizeChatState({ npcs: snap.npcs }).npcs;
-      state.world = normalizeChatState({ world: snap.world }).world;
-      state.storyTime = String(snap.storyTime || "");
-      state.playerLocation = String(snap.playerLocation || "").trim();
-      state.playerAliases = Array.isArray(snap.playerAliases) ? [...snap.playerAliases] : [];
-      state.lastProcessedFloor = f;
-      state.lastProcessedSwipe = Number.isSafeInteger(Number(snap.lastProcessedSwipe))
-        ? Number(snap.lastProcessedSwipe)
-        : -1;
-      state.lastProcessedHash = String(snap.lastProcessedHash || "");
-      state.snapshotFloors = validFloors.slice().sort((a, b) => a - b);
-      return { rolledBack: true, floor: f, state: saveChatState(host, state) };
+      const restored = restoreStateFromSnap(state, { ...snap, lastProcessedFloor: f }, lastId);
+      restored.snapshotFloors = validFloors.slice().sort((a, b) => a - b);
+      return { rolledBack: true, floor: f, state: saveChatState(host, restored) };
     }
   }
 
-  // No valid snapshot left at or below lastId -> protect long-running chats when rolling past 10-floor rolling window
+  // No valid snapshot left at or below lastId -> protect long-running / imported chats from accidental wipe
   if (lastId < 0 || state.lastProcessedFloor > lastId) {
     if (lastId > 0 && state.snapshotFloors.length >= MAX_FLOOR_SNAPSHOTS) {
       state.snapshotFloors = [];
@@ -946,6 +1075,13 @@ export function rollbackToLatestValidFloor(host, currentState, maxValidFloor = n
       state.lastProcessedSwipe = -1;
       state.lastProcessedHash = "";
       return { rolledBack: true, floor: lastId, state: saveChatState(host, state), windowEvicted: true };
+    }
+    if (lastId > 0 && Object.keys(state.npcs || {}).length > 0) {
+      state.snapshotFloors = [];
+      state.lastProcessedFloor = lastId;
+      state.lastProcessedSwipe = -1;
+      state.lastProcessedHash = "";
+      return { rolledBack: true, floor: lastId, state: saveChatState(host, state), preservedWithoutSnap: true };
     }
     const empty = createEmptyChatState();
     empty.snapshotFloors = [];

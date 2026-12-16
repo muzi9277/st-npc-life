@@ -1410,7 +1410,7 @@ export function mountUi(host, engine) {
             <dl class="nl4-dl">
               <dt>身份锚点</dt><dd>${esc(card["身份锚点"] || "—")}</dd>
               <dt>活动模式</dt><dd>${esc(card["活动模式"] || "自动识别")}</dd>
-              <dt>生活状态</dt><dd>${esc(card["生活状态"] || "—")}</dd>
+              ${settings.livingWorld?.detailStatusFields === true || card["生活状态"] ? `<dt>生活状态</dt><dd>${esc(card["生活状态"] || "—")}</dd>` : ""}
               <dt>心事</dt><dd>${esc(card["心事"] || "—")}</dd>
               <dt>藏起来的打算</dt><dd>${(() => {
                 const secretPlan = String(card["藏起来的打算"] || "").trim();
@@ -1423,8 +1423,8 @@ export function mountUi(host, engine) {
               <dt>当前目标</dt><dd>${esc(card["当前目标"] || "—")}</dd>
               <dt>接下来想做</dt><dd>${esc(card["接下来想做"] || "—")}</dd>
               <dt>近期关键事件</dt><dd>${esc(card["近期关键事件"] || "—")}</dd>
-              <dt>衣着 / 随身物</dt><dd>${esc(card["衣物/随身物"] || "—")}</dd>
-              <dt>伤势 / 体力</dt><dd>${esc(card["伤势/体力"] || "—")}</dd>
+              ${settings.livingWorld?.detailStatusFields === true || card["衣物/随身物"] ? `<dt>衣着 / 随身物</dt><dd>${esc(card["衣物/随身物"] || "—")}</dd>` : ""}
+              ${settings.livingWorld?.detailStatusFields === true || card["伤势/体力"] ? `<dt>伤势 / 体力</dt><dd>${esc(card["伤势/体力"] || "—")}</dd>` : ""}
               <dt>未完成事项</dt>
               <dd>${
                 promises.length
@@ -2508,6 +2508,7 @@ export function mountUi(host, engine) {
               <div class="nl4-setting-list" style="margin-top:8px">
                 ${renderToggleRow({ title: "启用活世界引擎", desc: "开启防全知知情账本、本地传闻扩散与主动偶遇队列", attrs: 'data-lw="enabled"', checked: lw.enabled })}
                 ${renderToggleRow({ title: "自动识别并建档新 NPC", desc: "关闭后仅更新已追踪名单中的角色，不再为新出场人物建卡", attrs: 'data-setting="autoTrack"', checked: settings.autoTrack })}
+                ${renderToggleRow({ title: "记录细碎状态栏（衣着 / 伤势体力 / 作息）", desc: "默认关闭，防副模型脑补乱改衣物或无视人设写体力见底，也避免与角色卡自带状态栏冲突；开启后在场变动仍须正文有据可查", attrs: 'data-lw="detailStatusFields"', checked: lw.detailStatusFields === true })}
                 ${renderToggleRow({ title: "在场 NPC 暗剧本（只演行动不剧透）", desc: "把在场角色的「藏起来的打算」以分步演出注给主模型（最多 3 人，防复读）", attrs: 'data-lw="secretScriptEnabled"', checked: lw.secretScriptEnabled !== false })}
                 ${renderToggleRow({ title: "启用独立即时演出通道（Depth 1）", desc: "关闭后等同于将上方正文演出节奏切为「关闭」", attrs: 'data-lw="stageInjectEnabled"', checked: lw.stageInjectEnabled !== false })}
                 ${renderControlRow({ title: "即时演出通道深度 (Depth)", desc: "默认 1（紧贴玩家最新输入上方，既防稀释又让位于 OOC）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw-depth="stageInjectDepth" value="${esc(lw.stageInjectDepth ?? 1)}">` })}
@@ -3767,7 +3768,7 @@ export function mountUi(host, engine) {
       if (el.type === "checkbox") {
         updateSettingsSilently(fn);
         refreshPresetCardHighlight();
-        scheduleDeferredPersist(false);
+        scheduleDeferredPersist(k === "detailStatusFields");
       } else if (el.tagName === "SELECT") {
         engine.updateSettings(fn);
         await engine.persistState(null, false).catch(() => {});

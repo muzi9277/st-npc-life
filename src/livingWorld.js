@@ -6,7 +6,7 @@
  * 但要是一声不响直接拿走，他会觉得不礼貌并且掉小珍珠的 (；′⌒`)
  */
 
-import { ECHO_STAGES, KEYS, MAX_ACTIVE_WORLD_EVENTS, MAX_ARCS, MAX_INTERACTIONS, MAX_NPC_ECHOES_PER_NPC, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_ECHOES, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, WORLD_EVENT_STAGES, WORLD_EVENT_VISIBILITIES, WORLD_FLAVOR_DEFS } from "./constants.js";
+import { DETAIL_STATUS_FIELDS, ECHO_STAGES, KEYS, MAX_ACTIVE_WORLD_EVENTS, MAX_ARCS, MAX_INTERACTIONS, MAX_NPC_ECHOES_PER_NPC, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_ECHOES, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, WORLD_EVENT_STAGES, WORLD_EVENT_VISIBILITIES, WORLD_FLAVOR_DEFS } from "./constants.js";
 import { callSubApi, parseJsonRobust, recordDiagnostic } from "./api.js";
 import { normalizeEcho, normalizeNpcCircles, normalizeSubjectiveNotes, normalizeWorldTrend } from "./storage.js";
 import {
@@ -58,11 +58,14 @@ export function isRecentlyUserEdited(card, currentFloor = 0, maxFloors = 10) {
  * Strip engine-only internal tracking keys from an NPC card before feeding it to a sub-API.
  * When slim=true, also omits empty fields, minor-NPC subjective notes, and compacts note objects to short strings.
  */
-export function stripInternalCardFields(card, { slim = true, keepTier = false } = {}) {
+const DETAIL_STATUS_FIELD_SET = new Set(DETAIL_STATUS_FIELDS);
+
+export function stripInternalCardFields(card, { slim = true, keepTier = false, stripDetailFields = false } = {}) {
   const out = {};
   for (const [k, v] of Object.entries(card || {})) {
     if (INTERNAL_CARD_KEYS.has(k)) continue;
     if (!keepTier && k === "tier") continue;
+    if (stripDetailFields && DETAIL_STATUS_FIELD_SET.has(k)) continue;
     if (slim) {
       if (k === "tracked" && v === true) continue;
       if (k === "主观小记") {
@@ -5717,7 +5720,8 @@ export async function runBackstageArbiter(
   for (const name of offstageCandidates) {
     const c = stripInternalCardFields(npcs[name], {
       slim: settings?.cost?.tokenSlimMode !== false,
-      keepTier: true
+      keepTier: true,
+      stripDetailFields: settings?.livingWorld?.detailStatusFields !== true
     });
     const refRaw = String(personaRefs?.[name] || npcs[name]?.["人设参考"] || "").trim();
     if (refRaw) {
