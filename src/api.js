@@ -248,10 +248,16 @@ async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
   return { text: str, truncated: finishReason === "length", reasoningOnly: false };
 }
 
-async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs = 180000) {
+async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs = 180000, externalSignal = null) {
   const th = host.getTH?.();
   if (!th || typeof th.generateRaw !== "function") {
     throw new Error("未检测到酒馆转发接口（TavernHelper.generateRaw），请在「接口」开启直连模式");
+  }
+  if (externalSignal?.aborted) {
+    const err = new Error("已手动终止本次更新");
+    err.name = "AbortError";
+    err.isUserAbort = true;
+    throw err;
   }
   // CRITICAL: Pass non-empty ordered_prompts + max_chat_history: 0 so ST NEVER injects main chat history!
   // Strip raw EJS tags (<% ... %>) so TavernHelper/ST-Prompt-Template never compiles broken worldbook/prose scripts!
@@ -276,6 +282,7 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
 
   const genId = `nl4_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   let timer = null;
+  let onExternalAbort = null;
   let raw;
   try {
     raw = await Promise.race([
@@ -296,10 +303,25 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
           err.name = "AbortError";
           reject(err);
         }, timeoutMs);
+        if (externalSignal) {
+          onExternalAbort = () => {
+            try {
+              th.stopGenerationById?.(genId);
+            } catch {}
+            const err = new Error("已手动终止本次更新");
+            err.name = "AbortError";
+            err.isUserAbort = true;
+            reject(err);
+          };
+          externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+        }
       })
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener?.("abort", onExternalAbort);
+    }
   }
   const str = String(raw || "").trim();
   if (!str) throw new Error("副 API 转发返回为空");
@@ -346,16 +368,44 @@ export async function callSubApi(host, settings, messages, opts = {}) {
   const timeoutMs = Math.max(15, Math.min(300, Number(api.timeoutSec) || 180)) * 1000;
   let maxTokens = opts.maxTokens != null ? opts.maxTokens : Number(api.maxTokens) || 4096;
 
+  const externalSignal = opts.signal || null;
   const execOnce = async (mt, reasoningVariant = "primary") => {
+    if (externalSignal?.aborted) {
+      const err = new Error("已手动终止本次更新");
+      err.name = "AbortError";
+      err.isUserAbort = true;
+      throw err;
+    }
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let abortedByUser = false;
+    const onExtAbort = () => {
+      abortedByUser = true;
+      try {
+        controller?.abort();
+      } catch {}
+    };
+    if (externalSignal) {
+      externalSignal.addEventListener?.("abort", onExtAbort, { once: true });
+    }
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
       if (api.direct !== false) {
         return await fetchDirectOnce(api, messages, mt, controller?.signal, { kind, reasoningVariant });
       }
-      return await callViaTavernRelayOnce(host, api, messages, mt, timeoutMs);
+      return await callViaTavernRelayOnce(host, api, messages, mt, timeoutMs, externalSignal);
+    } catch (err) {
+      if (abortedByUser || externalSignal?.aborted || err?.isUserAbort) {
+        const abortErr = new Error("已手动终止本次更新");
+        abortErr.name = "AbortError";
+        abortErr.isUserAbort = true;
+        throw abortErr;
+      }
+      throw err;
     } finally {
       if (timer) clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener?.("abort", onExtAbort);
+      }
     }
   };
 
@@ -363,8 +413,15 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     try {
       return await execOnce(mt, reasoningVariant);
     } catch (err) {
+      if (err?.isUserAbort || externalSignal?.aborted) throw err;
       if (err?.status === 429 && !opts.noRetry429) {
         await new Promise((r) => setTimeout(r, 1200));
+        if (externalSignal?.aborted) {
+          const abortErr = new Error("已手动终止本次更新");
+          abortErr.name = "AbortError";
+          abortErr.isUserAbort = true;
+          throw abortErr;
+        }
         return await execOnce(mt, reasoningVariant);
       }
       throw err;
@@ -376,6 +433,7 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     try {
       result = await execWith429Retry(maxTokens, "primary");
     } catch (err) {
+      if (err?.isUserAbort || externalSignal?.aborted) throw err;
       const msg = String(err?.message || err);
       if (isMaxTokensConflict(msg)) {
         result = await execWith429Retry(null, "primary");
@@ -434,6 +492,25 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     return { ok: true, text, truncated, reasoningOnly, tokens, durationMs, route };
   } catch (err) {
     const durationMs = Date.now() - started;
+    if (err?.isUserAbort || externalSignal?.aborted) {
+      const abortDetail =
+        api.direct === false
+          ? "已手动终止（酒馆转发模式已发送停止信号并作废返回；下轮将连同本楼一并补齐）"
+          : "已手动终止本次请求（已切断网络，下轮更新会自动连同本楼一起补齐）";
+      recordDiagnostic({
+        kind,
+        status: "skipped",
+        durationMs,
+        tokens,
+        worldbookChars: opts.worldbookChars || 0,
+        cardChars: opts.cardChars || 0,
+        replyChars: opts.replyChars || 0,
+        model: api.model,
+        route,
+        detail: abortDetail
+      });
+      return { ok: false, aborted: true, skipped: true, reason: "已手动终止本次更新", tokens, durationMs, route };
+    }
     let reason = err?.name === "AbortError" ? `请求超时（>${Math.round(timeoutMs / 1000)}s）` : String(err?.message || err);
     if (reason.trim() === "<none>" && durationMs >= 100000) {
       reason += "（疑似上游/反代约 120s 网关超时断流，建议压低输入 Token 或调低思考程度）";

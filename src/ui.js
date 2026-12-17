@@ -619,6 +619,7 @@ export function mountUi(host, engine) {
 
   const renderTopbar = (_settings, chatState) => {
     const isMob = resolveLayout() === "mobile";
+    const isRunning = Boolean(busyText) || Boolean(engine.isBusy?.());
     return `
       <div class="nl4-topbar" title="按住标题栏自由拖动，双击居中复位">
         <div class="nl4-brand">
@@ -629,10 +630,12 @@ export function mountUi(host, engine) {
           </div>
         </div>
         <div class="nl4-top-actions">
-          <button type="button" class="nl4-btn nl4-btn-primary ${isMob ? "nl4-btn-sm" : ""}" data-act="run-now" ${busyText ? "disabled" : ""}>
-            ${busyText ? esc(busyText) : isMob ? "更新" : "立即更新"}
-          </button>
-          <button type="button" class="nl4-btn nl4-btn-sm" data-act="run-core" title="只更新标为 ⭐ 核心的角色" ${busyText ? "disabled" : ""}>
+          ${
+            isRunning
+              ? `<button type="button" class="nl4-btn nl4-btn-danger ${isMob ? "nl4-btn-sm" : ""}" data-act="stop-update" title="立即终止正在运行的更新（下轮更新会自动连同本楼一起补齐）">${isMob ? "⏹ 停止" : "⏹ 停止更新"}</button>`
+              : `<button type="button" class="nl4-btn nl4-btn-primary ${isMob ? "nl4-btn-sm" : ""}" data-act="run-now">${isMob ? "更新" : "立即更新"}</button>`
+          }
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="run-core" title="只更新标为 ⭐ 核心的角色" ${isRunning ? "disabled" : ""}>
             ${isMob ? "仅核心" : "⭐ 仅更核心"}
           </button>
           <button type="button" class="nl4-btn nl4-btn-sm" data-act="toggle-theme" title="切换墨砚/宣纸主题">${isMob ? (theme === "dark" ? "☀" : "🌙") : theme === "dark" ? "☀ 宣纸" : "🌙 墨砚"}</button>
@@ -1305,6 +1308,12 @@ export function mountUi(host, engine) {
                   ${NPC_BOND_KINDS.map((b) => `<option value="${esc(b)}" ${card["关系性质"] === b ? "selected" : ""}>${esc(b)}</option>`).join("")}
                 </select>
               </label>
+              <label>角色形态
+                <select class="nl4-input" data-edit="entityKind" title="普通背景宠物不建档；重要但不会说人话的动物伙伴可切为动物模式防串台">
+                  <option value="normal" ${card.entityKind !== "animal" ? "selected" : ""}>正常人物（默认）</option>
+                  <option value="animal" ${card.entityKind === "animal" ? "selected" : ""}>🐾 动物伙伴（不会说人话）</option>
+                </select>
+              </label>
               <label>位置<input class="nl4-input" data-edit="位置" value="${esc(card["位置"])}"></label>
               <label>当前状态<input class="nl4-input" data-edit="当前状态" value="${esc(card["当前状态"])}"></label>
               <label class="nl4-span-2">当前在做<input class="nl4-input" data-edit="当前在做" value="${esc(card["当前在做"])}"></label>
@@ -1361,6 +1370,7 @@ export function mountUi(host, engine) {
               <div class="nl4-row-gap">
                 <h3 class="nl4-h3">${esc(name)}</h3>
                 ${inScene.has(name) && !deadInfo ? '<span class="nl4-badge nl4-badge-scene">在场</span>' : ""}
+                ${card.entityKind === "animal" ? '<span class="nl4-badge">🐾 动物伙伴</span>' : ""}
                 ${deadInfo && !hideSpoiler ? '<span class="nl4-badge nl4-badge-dead">已故</span>' : ""}
                 ${!tracked ? '<span class="nl4-badge">已暂停</span>' : ""}
                 ${(card["圈子"] || []).map((c) => `<span class="nl4-badge nl4-circle-tag">🫧 ${esc(c)}</span>`).join("")}
@@ -2831,6 +2841,16 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "stop-update") {
+      const stopped = engine.abortCurrentUpdate?.();
+      busyText = "";
+      if (stopped) {
+        notify("info", "已终止本次更新（下轮更新会自动连同本楼一起补齐）");
+      }
+      render();
+      return;
+    }
+
     if (act === "run-now" || act === "run-core") {
       const coreOnly = act === "run-core";
       flushApiInputs();
@@ -2838,7 +2858,9 @@ export function mountUi(host, engine) {
       render();
       try {
         const res = await engine.runUpdateTurn({ force: true, bypassBudget: true, coreOnly });
-        if (res.ok) {
+        if (res.aborted) {
+          // Notice already shown by stop-update
+        } else if (res.ok) {
           const prefix = coreOnly ? "⭐ 核心更新完成" : "更新完成";
           if (res.truncated) {
             notify("warn", `${prefix}（变动 ${res.changedNpcs.length} 人），但输出被 maxTokens 截断，请在「接口」调大最大输出 Token`);

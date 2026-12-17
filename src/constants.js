@@ -1,4 +1,4 @@
-export const VERSION = "4.6.1";
+export const VERSION = "4.6.2";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -16,6 +16,8 @@ export const KEYS = {
 
 export const MAX_FLOOR_SNAPSHOTS = 10;
 export const MAX_FLOOR_ROLL_VERSIONS = 3;
+export const MAX_HEARD_RUMORS_PER_NPC = 4;
+export const HEARD_RUMOR_FADE_FLOORS = 6;
 export const DETAIL_STATUS_FIELDS = ["生活状态", "衣物/随身物", "伤势/体力"];
 export const MAX_DIAGNOSTIC_LOGS = 5;
 export const MAX_TERMINAL_LEDGER = 25;
@@ -87,6 +89,7 @@ export const WB_PRESETS = {
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
 export const NPC_BOND_KINDS = ["暧昧恋人", "挚友同袍", "师长亲人", "随从部下", "合作同路"];
 export const NPC_TIERS = ["core", "normal", "minor"];
+export const NPC_ENTITY_KINDS = ["normal", "animal"];
 export const PLAYER_ROLES = ["auto", "villain"];
 export const NPC_ACTIVITY_MODES = ["坐镇幕后", "一线奔走", "受制/边缘"];
 export const ARBITER_MODES = ["off", "auto", "slow"];

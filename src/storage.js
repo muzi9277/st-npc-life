@@ -11,6 +11,7 @@ import {
   MAX_SUBJECTIVE_NOTES,
   NPC_ACTIVITY_MODES,
   NPC_BOND_KINDS,
+  NPC_ENTITY_KINDS,
   NPC_STANCES,
   NPC_TIERS,
   REASONING_EFFORT_LEVELS,
@@ -289,6 +290,17 @@ export function sanitizeNpcCard(name, raw = {}) {
   const rawTier = String(src.tier || "").trim();
   card.tier = NPC_TIERS.includes(rawTier) ? rawTier : "normal";
   card.tierLocked = Boolean(src.tierLocked);
+  const rawEntityKind = String(src.entityKind || "").trim();
+  if (
+    rawEntityKind === "animal" ||
+    src["动物伙伴"] === true ||
+    String(src["角色类型"] || "").trim() === "动物"
+  ) {
+    card.entityKind = "animal";
+  } else {
+    card.entityKind = NPC_ENTITY_KINDS.includes(rawEntityKind) ? rawEntityKind : "normal";
+  }
+  if (src.entityKindLocked) card.entityKindLocked = true;
   if (src.lastUpdatedFloor != null && Number.isSafeInteger(Number(src.lastUpdatedFloor))) {
     card.lastUpdatedFloor = Number(src.lastUpdatedFloor);
   }

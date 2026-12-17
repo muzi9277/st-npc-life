@@ -141,18 +141,23 @@ function formatUnfinishedItems(items) {
   return parts.join("; ");
 }
 
+const OFFSTAGE_PUBLIC_FIELDS = new Set(["位置", "当前在做", "当前状态"]);
+
 /**
  * Format the worldbook entry injected to the main AI.
  * Supports:
- * - Full mode (default): all NPC core fields
+ * - Full mode (default): all NPC core fields (with optional off-stage privacy masking via opts.focusNames)
  * - Minimal mode: ONLY 位置 / 当前在做 / 当前状态 (clean header, zero promise/summary clutter!)
  * - Custom mode: user-selected columns
  */
-export function formatWorldbookEntry(chatState, settings) {
+export function formatWorldbookEntry(chatState, settings, opts = {}) {
   const activeFields = getActiveWorldbookFields(settings);
   const fieldDefs = WB_FIELD_DEFS.filter((f) => activeFields.includes(f.key));
   const npcs = chatState?.npcs || {};
   const deceased = chatState?.world?.deceased || {};
+  const mode = settings.worldbook?.injectMode || "full";
+  const useOffstageMask = mode === "full" && opts?.focusNames != null;
+  const focusSet = useOffstageMask ? new Set(opts.focusNames) : null;
 
   const entries = Object.entries(npcs).filter(([name, card]) => {
     if (!card || card.tracked === false) return false;
@@ -170,7 +175,7 @@ export function formatWorldbookEntry(chatState, settings) {
 
   if (hasPromises) {
     headerLines.push(
-      '以下为 NPC 的幕后生活状态（"—" 表示无内容），供保持世界真实感与场景一致性。**严禁全知**：未在当前正文中出场的 NPC 不知道主角刚刚发生的事；仅当剧情需要时自然带出其幕后动态与进行中的约定。'
+      '以下为 NPC 的幕后生活状态（"—" 表示无内容或离场暂隐），供保持世界真实感与场景一致性。**严禁全知**：未在当前正文中出场的 NPC 不知道主角刚刚发生的事；仅当剧情需要时自然带出其幕后动态与进行中的约定。'
     );
   } else {
     headerLines.push(
@@ -179,7 +184,9 @@ export function formatWorldbookEntry(chatState, settings) {
   }
 
   const rows = entries.map(([name, card]) => {
+    const isFocused = !focusSet || focusSet.has(name);
     const vals = fieldDefs.map((f) => {
+      if (!isFocused && !OFFSTAGE_PUBLIC_FIELDS.has(f.key)) return "";
       if (f.key === "未完成事项") return formatUnfinishedItems(card["未完成事项"]);
       return String(card[f.key] || "").trim();
     });
@@ -205,7 +212,7 @@ export function formatWorldbookEntry(chatState, settings) {
 /**
  * Sync formatted NPC status table into the configured worldbook (chat / primary / off).
  */
-export async function syncWorldbook(host, chatState, settings) {
+export async function syncWorldbook(host, chatState, settings, opts = {}) {
   if (!host.worldbook.isAvailable()) {
     return { ok: false, skipped: true, reason: "未启用酒馆助手，跳过世界书写入" };
   }
@@ -242,7 +249,7 @@ export async function syncWorldbook(host, chatState, settings) {
     }
   }
 
-  const content = formatWorldbookEntry(chatState, settings);
+  const content = formatWorldbookEntry(chatState, settings, opts);
   if (!content) {
     await host.worldbook.removeEntries(bookName, isOwnWorldbookEntry);
     return { ok: true, empty: true, bookName };

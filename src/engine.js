@@ -34,6 +34,7 @@ import {
   formatHighBondOffstageHints,
   formatRecentInteractions,
   formatWorldFlavorBlock,
+  isAnimalCompanion,
   isRecentlyUserEdited,
   planDirectorDirectives,
   pushRumor,
@@ -41,6 +42,7 @@ import {
   recordNpcActivityProgress,
   refreshEncounterQueue,
   resolveEffectiveInScene,
+  resolveMainTableFocusNames,
   resolveNpcStance,
   resolveNpcTier,
   runBackstageArbiter,
@@ -103,7 +105,7 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
    - 兼顾暗喜得意、心疼护短、心虚理亏、尴尬窘迫、焦虑疲惫、愧疚、敷衍不耐、较劲嫉妒等日常情绪（有惯性不秒消）；顾及面子时真念头放「心事」，外显嘴硬或强撑写进「当前状态」；私生活尺度顺从人设与世界书。
    - 文风严格跟随正文与世界书：所有用词与世界观严格对齐【最近正文回复】和【世界书】，现代及轻松奇幻一律用自然白话，严禁擅自滑向古风、玄幻修仙或苦大仇深权谋腔。
 5. 全员时间推进、自主立目标与反雷同：本轮喂入的每一位角色（含离场 NPC）都必须返回推进后的核心三字段「当前在做 / 当前状态 / 位置」，严禁只更在场而漏掉离场，严禁用“静观其变 / 等待时机 / 思索对策”原地空转；非重伤濒死却昏迷/熟睡多时的角色随时间推移必须自然苏醒并立刻行动；「位置」写清归属或具名地标；具体名词不可泛化；核心/常驻 NPC 的「当前目标」禁留空或写“过好日常/等待”；「坐镇幕后」者通常留守常驻地通过托人带话/发消息或信件/安排人出面或改「世界近况」施压；其余离场者随时间在住处与公共区流动；【活世界导演调度】提示结伴或联动时鼓励搭档同行并记入「幕后交集」。
-6. 主角识别与建档：正文“你/我”及【最新用户输入】主体是主角；伪装/马甲写入 "主角化名" 数组，严禁给主角及化名建卡！正文中实际互动/说话的重要 NPC 平铺建档（昵称入 "别名"，无名路人跳过）；新建必填「身份锚点」（底色+常去地+底线）与「活动模式」（"坐镇幕后"|"一线奔走"|"受制/边缘"）；每轮必返 "在场NPC" 数组（仅实际同场角色正式名，无人返 []）。
+6. 主角识别与建档：正文“你/我”及【最新用户输入】主体是主角；伪装/马甲写入 "主角化名" 数组，严禁给主角及化名建卡！正文中实际互动/说话的重要 NPC 平铺建档（昵称入 "别名"，无名路人跳过；普通背景猫狗/坐骑不建档；仅长期同行的重要不会说话动物伙伴可建档并附加 "动物伙伴": true，会说人话的魔宠/灵兽按正常人物处理）；新建必填「身份锚点」（底色+常去地+底线）与「活动模式」（"坐镇幕后"|"一线奔走"|"受制/边缘"）；每轮必返 "在场NPC" 数组（仅实际同场角色正式名，无人返 []）。
 7. 字段边界与清除规则（严禁车轱辘话）：
    - 「当前在做」只写手上的动作（勿写神态）；「当前状态」只写脸色神态与情绪（勿写动作）。
    - 「心事」只写内心感受与顾虑（勿写行动）；「藏起来的打算」只写不想让人知道的私下行动；「当前目标」只写几天内的公开中期奔头；「接下来想做」只写眼前几分钟的下一步动作——四栏严禁互抄重复，无新变化即省略！
@@ -170,7 +172,7 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
    - 严格区分边界、严禁互抄车轱辘话：「当前在做」（手上具体动作，勿写神态）vs「当前状态」（脸色神态与情绪，勿写动作）；「心事」（纯内心感受与顾虑，勿写行动）vs「藏起来的打算」（不想让人知道的私下行动/小心思）vs「当前目标」（公开的、几天内的中期奔头）vs「接下来想做」（眼前几分钟内下一步动作）。若在场角色的「藏起来的打算」本轮已试探、受阻、实施完毕、被揭穿或放弃，下轮必须推进至下一阶段或显式返回 "" 清空，严禁连续多轮原句照抄！
 5. 重要 NPC 判定、主角化名隔离、在场核对与移除：
    - 【最新用户输入】的行动主体及正文中称呼的“你/我”均为主角本人；若主角在正文使用了化名或伪装身份，写入顶层 "主角化名" 数组，严禁给主角及其化名建 NPC 卡。
-   - 仅实际出场/说话/行动且有明确姓名的角色（及固定核心称谓如姐姐/管家/老师）才建档；无名角色与纯背景路人/店员不建档。
+   - 仅实际出场/说话/行动且有明确姓名的角色（及固定核心称谓如姐姐/管家/老师）才建档；无名角色与纯背景路人/店员不建档。普通背景猫狗/坐骑不建档；仅长期同行的重要、不会说人话的动物伙伴建档并附 "动物伙伴": true（仅写动物嗅觉/听觉/蹭靠/叼物等本能，禁开口说人话）；会说人话的魔宠/灵兽按正常人物处理。
    - 揭示正式姓名或出现昵称/绰号时，统一合并在正式名下并写入「别名」数组；仅明确死亡的角色列入顶层「移除NPC」，远行/失联不移除。
    - 顶层每轮必返 "在场NPC": ["仅本轮正文中实际与主角同场互动的角色正式名"]（若无人同场则必须返回空数组 []）；切勿把仅在文末状态栏/系统面板/变量块列出、或在回忆与对话里谈及的外地/离场角色算作在场。
 6. 增量更新与「未完成事项」台账：
@@ -357,6 +359,11 @@ export function buildUpdateMessages({
       ? "【细碎状态栏已开启】如确有明确变化，角色对象可附加「生活状态 / 衣物/随身物 / 伤势/体力」（在场角色必须以正文明确描写为据，严禁脑补衣物破损/滑落或无视人设硬写体力见底；伤势痊愈返回 \"\" 清空）。"
       : "";
 
+  const animalNames = Object.keys(currentCards || {}).filter((n) => isAnimalCompanion(chatState.npcs?.[n]));
+  const animalHint = animalNames.length
+    ? `【动物伙伴本能约束（${animalNames.join("、")}）】以上为不会说人话的动物伙伴：严禁编写人类生意算计、长篇台词或说人话传八卦，只写动物式的扑蹭、巡逻、嗅探、捡小物件、炸毛或护主本能。`
+    : "";
+
   const userBody = stripEjsTemplates(
     [
       `【最近正文回复（共 ${replyCount} 条，最后一条为最新剧情）】\n${repliesText}`,
@@ -368,6 +375,7 @@ export function buildUpdateMessages({
       `【本轮疑似在场 NPC】${inSceneNames.length ? inSceneNames.join("、") : "(无)"}`,
       autoTrackHint,
       detailFieldsHint,
+      animalHint,
       directorBlock,
       editedTruthAnchor,
       directiveBlock,
@@ -902,6 +910,13 @@ export function mergeUpdateResponse(
       if (NPC_BOND_KINDS.includes(nextBondKind) && !card.bondKindLocked) {
         card["关系性质"] = nextBondKind;
       }
+      if (!card.entityKindLocked) {
+        if (val["动物伙伴"] === true || val.entityKind === "animal" || String(val["角色类型"] || "").trim() === "动物") {
+          card.entityKind = "animal";
+        } else if (val["动物伙伴"] === false || val.entityKind === "normal" || String(val["角色类型"] || "").trim() === "人物") {
+          card.entityKind = "normal";
+        }
+      }
 
       // Code-level Stance Anti-Sycophancy Hysteresis & behavioral evidence reconciliation
       const nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
@@ -978,7 +993,7 @@ export function mergeUpdateResponse(
 
     const targetName = existingName || key;
     const card = chatState.npcs[targetName];
-    if (typeof val["传闻"] === "string" && val["传闻"].trim()) {
+    if (typeof val["传闻"] === "string" && val["传闻"].trim() && !isAnimalCompanion(card)) {
       pushRumor(chatState, {
         originNpc: targetName,
         location: card?.["位置"] || "",
@@ -1016,7 +1031,8 @@ export function mergeUpdateResponse(
         npc: targetName,
         fact: line,
         source: "witness",
-        storyTime: chatState.storyTime
+        storyTime: chatState.storyTime,
+        floorId
       });
     }
   }
@@ -1077,6 +1093,7 @@ export function createNpcLifeEngine(host) {
   const listeners = new Set();
   let runningUpdate = null;
   let runningUpdateForce = false;
+  let activeAbortController = null;
   let queuedAutoUpdate = false;
   let lastGenGuardKey = "";
   let runningBeforeGen = null;
@@ -1199,7 +1216,8 @@ export function createNpcLifeEngine(host) {
     const parallelText = buildMainPromptInjection(chatState, settings, recentText, {
       includeNpcTable,
       splitStage: stageEnabled,
-      currentFloor
+      currentFloor,
+      latestUserText
     });
     const playerName = host.chat.getPlayerInfo?.().name || "";
     const stageRole = settings.livingWorld?.stageInjectRole === "user" ? "user" : "system";
@@ -1250,15 +1268,20 @@ export function createNpcLifeEngine(host) {
     } else {
       chatState = saveChatState(host, chatState);
     }
+    const recent = cleanReplyText(host.chat.getRecentAssistantMessages(1)[0]?.message || "", 0);
+    const latestUserText = host.chat.getLatestUserMessage?.() || "";
+    const curFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
     if (shouldSyncWb) {
       try {
-        await syncWorldbook(host, chatState, settings);
+        const focusNames = resolveMainTableFocusNames(chatState, settings, recent, {
+          latestUserText,
+          currentFloor: curFloor
+        });
+        await syncWorldbook(host, chatState, settings, { focusNames });
       } catch (err) {
         console.warn("[NPCLife v4] 同步世界书失败:", err);
       }
     }
-    const recent = cleanReplyText(host.chat.getRecentAssistantMessages(1)[0]?.message || "", 0);
-    const latestUserText = host.chat.getLatestUserMessage?.() || "";
     await applyPromptInjections({ recentText: recent, latestUserText });
     emitChange();
     return chatState;
@@ -1392,6 +1415,9 @@ export function createNpcLifeEngine(host) {
     }
     if (nextFields["关系性质"] !== undefined && nextFields["关系性质"] !== prev["关系性质"]) {
       nextFields.bondKindLocked = Boolean(nextFields["关系性质"]);
+    }
+    if (nextFields.entityKind !== undefined && nextFields.entityKind !== (prev.entityKind || "normal")) {
+      nextFields.entityKindLocked = true;
     }
 
     const changedKeys = [];
@@ -1671,11 +1697,13 @@ export function createNpcLifeEngine(host) {
     const stageEnabled = settings.livingWorld?.enabled !== false && settings.livingWorld?.stageInjectEnabled !== false;
     const stageDepth = settings.livingWorld?.stageInjectDepth ?? 1;
     const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
-    const worldbookText = wbActive ? formatWorldbookEntry(chatState, settings) : "";
+    const focusNames = resolveMainTableFocusNames(chatState, settings, recent, { latestUserText, currentFloor });
+    const worldbookText = wbActive ? formatWorldbookEntry(chatState, settings, { focusNames }) : "";
     const nativeInjectionText = buildMainPromptInjection(chatState, settings, recent, {
       includeNpcTable,
       splitStage: stageEnabled,
-      currentFloor
+      currentFloor,
+      latestUserText
     });
     const playerName = host.chat.getPlayerInfo?.().name || "";
     const stageInjectionText = stageEnabled
@@ -1754,6 +1782,10 @@ export function createNpcLifeEngine(host) {
           fields.tierLocked = true;
           fields.tier = card.tier;
         }
+        if (card.entityKindLocked) {
+          fields.entityKindLocked = true;
+          fields.entityKind = card.entityKind || "normal";
+        }
       }
       if (hasDirective) fields.playerDirective = card.playerDirective;
       captured[name] = {
@@ -1798,9 +1830,32 @@ export function createNpcLifeEngine(host) {
     const updateBudget = createTurnBudget(settings.cost?.maxSubApiCallsPerTurn ?? 3);
 
     runningUpdateForce = Boolean(force);
+    const turnAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    activeAbortController = turnAbortCtrl;
+    const isTurnAborted = () => Boolean(turnAbortCtrl?.signal?.aborted);
+    let preTurnBaselineSnap = null;
+    let preservedManualEditsOnFloor = null;
+    const restoreCleanStateOnAbort = () => {
+      pendingAmbientHint = null;
+      pendingTriggeredEchoIds = [];
+      pendingStageTrack = null;
+      if (preTurnBaselineSnap) {
+        chatState = saveChatState(host, restoreStateFromSnap(chatState, preTurnBaselineSnap, preTurnBaselineSnap.lastProcessedFloor ?? -1));
+        if (preservedManualEditsOnFloor) {
+          reapplyFloorManualEdits(chatState, preservedManualEditsOnFloor);
+          chatState = saveChatState(host, chatState);
+        }
+      }
+      emitChange();
+      return { ok: false, aborted: true, skipped: true, reason: "已手动终止本次更新" };
+    };
+    emitChange();
     runningUpdate = (async () => {
       await Promise.resolve();
       try {
+        if (isTurnAborted()) {
+          return { ok: false, aborted: true, skipped: true, reason: "已手动终止本次更新" };
+        }
         const interval = Math.max(1, Math.min(5, Math.round(Number(settings.autoUpdateInterval) || 1)));
         const baseRecentCount = Math.max(1, Math.min(6, Number(settings.recentReplyCount) || 2));
         const recentCount = interval > 1 ? Math.min(6, Math.max(baseRecentCount, interval)) : baseRecentCount;
@@ -1859,20 +1914,25 @@ export function createNpcLifeEngine(host) {
         const existingRollEntry = getFloorRollEntry(host, floorId);
         if (existingRollEntry?.preSnap) {
           const savedManualEdits = captureFloorManualEdits(chatState, floorId);
+          preservedManualEditsOnFloor = savedManualEdits;
           chatState = restoreStateFromSnap(chatState, existingRollEntry.preSnap, Math.max(-1, floorId - 1));
           reapplyFloorManualEdits(chatState, savedManualEdits);
           runStateRef = chatState;
+          preTurnBaselineSnap = existingRollEntry.preSnap;
         } else if (Number(chatState.lastProcessedFloor) >= floorId) {
           const savedManualEdits = captureFloorManualEdits(chatState, floorId);
+          preservedManualEditsOnFloor = savedManualEdits;
           const rb = rollbackToLatestValidFloor(host, chatState, Math.max(-1, floorId - 1));
           if (rb.rolledBack) {
             chatState = rb.state;
             reapplyFloorManualEdits(chatState, savedManualEdits);
             runStateRef = chatState;
           }
-          ensureFloorPreSnap(host, floorId, chatState);
+          const createdEntry = ensureFloorPreSnap(host, floorId, chatState);
+          preTurnBaselineSnap = createdEntry?.preSnap || null;
         } else {
-          ensureFloorPreSnap(host, floorId, chatState);
+          const createdEntry = ensureFloorPreSnap(host, floorId, chatState);
+          preTurnBaselineSnap = createdEntry?.preSnap || null;
         }
 
         const turnKey = `${host.chat.currentChatId()}|${floorId}`;
@@ -1989,10 +2049,13 @@ export function createNpcLifeEngine(host) {
         // Optional incremental worldbook fate-clock scan (default OFF)
         const prePlayerInfo = host.chat.getPlayerInfo?.() || { name: "" };
         if (settings.livingWorld?.fateClocks && settings.livingWorld?.autoScanWorldbook && wbRes.rawEntries.length) {
+          if (isTurnAborted()) return restoreCleanStateOnAbort();
           await scanWorldbookForClocks(host, chatState, settings, wbRes.rawEntries, {
             budget: updateBudget,
+            signal: turnAbortCtrl?.signal || null,
             playerName: prePlayerInfo.name || ""
           });
+          if (isTurnAborted()) return restoreCleanStateOnAbort();
         }
 
         // Prepare selected NPC cards for prompt + one-time / spotlight persona ref attachment (worldbook + charCard fallback)
@@ -2065,14 +2128,19 @@ export function createNpcLifeEngine(host) {
         let lastRes = null;
         let lastParseError = "";
         for (let attempt = 1; attempt <= 2; attempt++) {
+          if (isTurnAborted()) return restoreCleanStateOnAbort();
           lastRes = await callSubApi(host, settings, messages, {
             kind: attempt === 1 ? "update" : "update-retry",
             budget: updateBudget,
+            signal: turnAbortCtrl?.signal || null,
             bypassBudget: bypassBudget || attempt > 1,
             worldbookChars: wbRes.keptChars || wbRes.text.length,
             cardChars,
             replyChars: repliesText.length
           });
+          if (lastRes?.aborted || isTurnAborted()) {
+            return restoreCleanStateOnAbort();
+          }
           if (!lastRes.ok) break;
           const rawForParse =
             settings.prefillJson && !String(lastRes.text || "").trim().startsWith("{")
@@ -2096,6 +2164,9 @@ export function createNpcLifeEngine(host) {
           }
         }
 
+        if (lastRes?.aborted || isTurnAborted()) {
+          return restoreCleanStateOnAbort();
+        }
         if (!parsed) {
           emitChange();
           return {
@@ -2197,19 +2268,22 @@ export function createNpcLifeEngine(host) {
           latestUserText,
           settings
         });
-        diffuseRumorsLocal(chatState);
+        diffuseRumorsLocal(chatState, floorId);
         refreshEncounterQueue(chatState, effectiveInScene);
 
         // Optional pure-objective Ensemble Backstage Engine (only updates off-stage NPCs; main update already skipped them when willAutoArbiter=true)
         let arbiterHighlights = [];
         if (willAutoArbiter) {
+          if (isTurnAborted()) return restoreCleanStateOnAbort();
           const personaRefs = collectOffstagePersonaRefs(wbRes.rawEntries, charCardInfo, effectiveInScene);
           const arbRes = await runBackstageArbiter(host, chatState, settings, {
             inSceneNames: effectiveInScene,
             floorId,
             budget: updateBudget,
+            signal: turnAbortCtrl?.signal || null,
             personaRefs
           });
+          if (arbRes?.aborted || isTurnAborted()) return restoreCleanStateOnAbort();
           if (arbRes?.ok && Array.isArray(arbRes.worldEventHighlights)) {
             arbiterHighlights = arbRes.worldEventHighlights;
           }
@@ -2218,11 +2292,14 @@ export function createNpcLifeEngine(host) {
         // Optional legacy per-NPC isolated profiling (runs post-reply inside runUpdateTurn so it obeys autoUpdate, never blocks input or repeats on swipe, and saves into 10-floor snapshots)
         const isoMode = settings.livingWorld?.isolatedMode || (settings.livingWorld?.isolatedNpcCalls ? "all" : "off");
         if (!coreOnly && !willAutoArbiter && settings.livingWorld?.enabled !== false && isoMode !== "off") {
+          if (isTurnAborted()) return restoreCleanStateOnAbort();
           await runIsolatedNpcUpdates(host, chatState, settings, latestClean, {
             budget: updateBudget,
+            signal: turnAbortCtrl?.signal || null,
             currentFloor: floorId,
             mode: isoMode
           });
+          if (isTurnAborted()) return restoreCleanStateOnAbort();
         }
 
         if (host.chat.currentChatId() !== startChatId || chatState !== runStateRef) {
@@ -2262,6 +2339,7 @@ export function createNpcLifeEngine(host) {
           tokens: lastRes?.tokens || 0
         };
       } finally {
+        if (activeAbortController === turnAbortCtrl) activeAbortController = null;
         runningUpdate = null;
         runningUpdateForce = false;
         emitChange();
@@ -2328,9 +2406,6 @@ export function createNpcLifeEngine(host) {
   };
 
   const syncAfterStateRestore = async (excludeFloorFromRecent = -1) => {
-    try {
-      await syncWorldbook(host, chatState, settings);
-    } catch {}
     const candidates = host.chat.getRecentAssistantMessages(3);
     const picked =
       excludeFloorFromRecent >= 0
@@ -2338,8 +2413,26 @@ export function createNpcLifeEngine(host) {
         : candidates.slice(-1)[0];
     const recent = cleanReplyText(picked?.message || "", 0);
     const latestUserText = host.chat.getLatestUserMessage?.() || "";
+    const curFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
+    try {
+      const focusNames = resolveMainTableFocusNames(chatState, settings, recent, {
+        latestUserText,
+        currentFloor: curFloor
+      });
+      await syncWorldbook(host, chatState, settings, { focusNames });
+    } catch {}
     await applyPromptInjections({ recentText: recent, latestUserText });
     emitChange();
+  };
+
+  const abortCurrentUpdate = () => {
+    queuedAutoUpdate = false;
+    if (!runningUpdate && !activeAbortController) return false;
+    try {
+      activeAbortController?.abort();
+    } catch {}
+    emitChange();
+    return true;
   };
 
   // --- Pre-generation Reroll Guard (called BEFORE main AI starts on Regenerate or Swipe) ---
@@ -2468,6 +2561,7 @@ export function createNpcLifeEngine(host) {
     getLatestWorldPulse: () => latestWorldPulse,
     refreshPromptInjections,
     runUpdateTurn,
+    abortCurrentUpdate,
     handleBeforeGeneration,
     prepareForFloorReroll,
     handleSwipe,
