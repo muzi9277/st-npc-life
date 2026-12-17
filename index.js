@@ -172,7 +172,9 @@ async function boot() {
       orbEl?.classList.add("busy");
       try {
         const res = await engine.runUpdateTurn({ force: false });
-        if (res.ok && res.truncated) {
+        if (res.aborted) {
+          lastAutoTriggeredKey = "";
+        } else if (res.ok && res.truncated) {
           host.toast.warn("NPC 更新输出被 maxTokens 截断（可能漏掉部分角色），请在「接口」调大最大输出 Token");
         } else if (!res.ok && !res.skipped) {
           lastAutoTriggeredKey = "";
