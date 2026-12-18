@@ -91,7 +91,7 @@ import {
   stripEjsTemplates,
   textMentionsNpc
 } from "./text.js";
-import { ensureRelProfile, reconcileSubApiStance } from "./relationship.js";
+import { ensureRelProfile, normalizeInteractionSignal, reconcileSubApiStance } from "./relationship.js";
 import { findNpcPersonaRef, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
 
 export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状态引擎：让世界里的 NPC 在主角视野之外也保持真实立体生活与人际往来。
@@ -134,6 +134,7 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
     "身份锚点": "性格底色 + 常去场所 + 行为底线（新建必填）",
     "活动模式": "坐镇幕后|一线奔走|受制/边缘（建档必填）",
     "对主角立场": "亲密|友善|中立|戒备|敌对",
+    "互动信号": "亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对（仅在场且本轮与主角有实质关系互动时填1个；敌人攻击/旁观者/主角单方面发号施令/无明显变动一律省略）",
     "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路（仅关系明确时可填，初识临时合作填合作同路或省略）",
     "别名": ["昵称"],
     "动物伙伴": "仅不会说人话的动物伙伴填 true，正常人物省略",
@@ -187,7 +188,7 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
    - 每个 NPC 只知道自己亲眼看到、亲耳听到、亲身经历或正文明确写明被告知/传信的事。未出场的 NPC 不知道最新正文与【最新用户输入】里的任何内容，即使以“听说/担心”的形式也不得泄露未告知事件。
    - 旧状态卡内容是其过往亲历，默认可信，严禁清洗旧记忆；若旧卡误写入越界信息，本轮修正为它自己知道的内容。
 8. 身份锚点、客观活动模式与对主角立场：
-   - 新建必填 1~2 句「身份锚点」（性格底色 + 常去场所/日常习惯 + 行为底线）、客观「活动模式」（"坐镇幕后" / "一线奔走" / "受制/边缘"）与「对主角立场」（"亲密|友善|中立|戒备|敌对" 之一）；若定位清晰可附「关系性质」（"暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路"，初识临时合作请填合作同路或省略）。立场变动须有客观事实支撑，一次最多挪一档，禁止廉价洗白。
+   - 新建必填 1~2 句「身份锚点」（性格底色 + 常去场所/日常习惯 + 行为底线）、客观「活动模式」（"坐镇幕后" / "一线奔走" / "受制/边缘"）与「对主角立场」（"亲密|友善|中立|戒备|敌对" 之一）；若定位清晰可附「关系性质」（"暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路"，初识临时合作请填合作同路或省略）。立场变动须有客观事实支撑，一次最多挪一档，禁止廉价洗白。若在场角色本轮与主角确有实质关系互动（排除单纯战斗交手、误伤、主角单方面发号施令及冷漠旁观），可附可选短字段 "互动信号"（亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对 之一，无明显变动省略）。
 
 输出格式要求：
 - 只输出一个完整 JSON 对象，首个非空白字符必须是 {，最后一个必须是 }。禁止任何解释、Markdown 代码围栏及 <think> / <reasoning> 等思维标签；JSON 字符串内禁止裸换行。
@@ -208,6 +209,63 @@ function renderCustomSegments(segments, position, expand) {
       role: s.role === "assistant" || s.role === "user" ? s.role : "system",
       content: expand(String(s.content))
     }));
+}
+
+/**
+ * Build adaptive reply payload for the sub-API:
+ * When the immediately preceding floor was already processed cleanly (matching floor & hash),
+ * send only a stripped narrative tail (<= prevTailChars) of that floor + full latest reply;
+ * whenever a floor was missed/aborted/edited or batching is active, expand cleanly to full multi-floor replies.
+ */
+export function buildAdaptiveRepliesPayload(
+  recentMsgs,
+  { lastProcessedFloor = -1, lastProcessedHash = "", replyCap = 0, tokenSlimMode = true, prevTailChars = 350 } = {}
+) {
+  if (!Array.isArray(recentMsgs) || !recentMsgs.length) {
+    return { repliesText: "", replyCount: 0, adaptiveTrimmed: false };
+  }
+  const slim = tokenSlimMode !== false;
+  if (slim && recentMsgs.length >= 2) {
+    const latestMsg = recentMsgs[recentMsgs.length - 1];
+    const prevMsg = recentMsgs[recentMsgs.length - 2];
+    const prevFloorId = Number(prevMsg?.message_id);
+    const prevClean = cleanReplyText(prevMsg?.message || "", 0);
+    const prevNarrative = extractNarrativeForPresence(prevClean);
+    const prevHash = fastHash(prevNarrative || prevClean);
+    const prevAlreadyProcessed =
+      Number.isSafeInteger(prevFloorId) &&
+      Number.isSafeInteger(Number(lastProcessedFloor)) &&
+      Number(lastProcessedFloor) === prevFloorId &&
+      (!lastProcessedHash || lastProcessedHash === prevHash);
+
+    if (prevAlreadyProcessed) {
+      const source = String(prevNarrative || prevClean || "").trim();
+      const tail =
+        source.length > prevTailChars ? `……${source.slice(-Math.max(80, Number(prevTailChars) || 350))}` : source;
+      const latestText = cleanReplyText(latestMsg?.message || "", replyCap);
+      const parts = [];
+      if (tail) {
+        parts.push(`【上一楼衔接摘要（该楼已处理，仅留末尾衔接）】\n${tail}`);
+      }
+      parts.push(`【最新回复】\n${latestText}`);
+      return {
+        repliesText: parts.join("\n\n"),
+        replyCount: 1,
+        adaptiveTrimmed: true
+      };
+    }
+  }
+
+  const cleanedReplies = recentMsgs.map((m, idx) => {
+    const label = idx === recentMsgs.length - 1 ? "最新回复" : `较早回复 ${idx + 1}`;
+    const text = slim ? cleanReplyText(m?.message || "", replyCap) : String(m?.message || "");
+    return `【${label}】\n${text}`;
+  });
+  return {
+    repliesText: cleanedReplies.join("\n\n"),
+    replyCount: recentMsgs.length,
+    adaptiveTrimmed: false
+  };
 }
 
 /**
@@ -814,6 +872,7 @@ export function mergeUpdateResponse(
   const changedNpcs = [];
   const addedNpcs = [];
   const rawReportedInScene = [];
+  const interactionSignals = {};
   const cleanPlayer = String(playerName || "").trim();
 
   const isInvalidNpcName = (name) =>
@@ -892,6 +951,8 @@ export function mergeUpdateResponse(
       chatState.npcs[key] = newCard;
       addedNpcs.push(key);
       changedNpcs.push(key);
+      const normNewSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
+      if (normNewSig) interactionSignals[key] = normNewSig;
       if (newCard["近期关键事件"]) {
         const addedLines = String(newCard["近期关键事件"])
           .split(/\n+/)
@@ -1012,6 +1073,8 @@ export function mergeUpdateResponse(
         const nextCircles = normalizeNpcCircles(val["圈子"]);
         if (nextCircles.length) card["圈子"] = nextCircles;
       }
+      const normSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
+      if (normSig) interactionSignals[existingName] = normSig;
       changedNpcs.push(existingName);
     }
 
@@ -1099,6 +1162,7 @@ export function mergeUpdateResponse(
     addedNpcs,
     reportedInScene: Array.from(reportedSet),
     hasReportedInScene,
+    interactionSignals,
     addedInteractionIds,
     worldEventHighlights,
     echoHighlights,
@@ -1116,6 +1180,18 @@ export function createNpcLifeEngine(host) {
 
   const listeners = new Set();
   let chatEpoch = 0;
+  let activeTurnMutations = null;
+  let activeUpdateFloor = -1;
+  const bumpChatEpoch = () => {
+    chatEpoch++;
+    activeTurnMutations = null;
+    activeUpdateFloor = -1;
+  };
+  const recordInFlightMutation = (fn) => {
+    if (Array.isArray(activeTurnMutations) && typeof fn === "function") {
+      activeTurnMutations.push(fn);
+    }
+  };
   let runningUpdate = null;
   let runningUpdateForce = false;
   let activeAbortController = null;
@@ -1175,7 +1251,7 @@ export function createNpcLifeEngine(host) {
   };
 
   const reloadForCurrentChat = () => {
-    chatEpoch++;
+    bumpChatEpoch();
     abortCurrentUpdate();
     latestWorldPulse = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
@@ -1398,12 +1474,19 @@ export function createNpcLifeEngine(host) {
     if (!chatState.world.encounterMeta) {
       chatState.world.encounterMeta = { pinnedNpc: "", blockedNpcs: [], cooldowns: {}, lastInScene: [], secretRepeat: {} };
     }
-    chatState.world.encounterMeta.pinnedNpc = chatState.world.encounterMeta.pinnedNpc === clean ? "" : clean;
-    if (chatState.world.encounterMeta.pinnedNpc) {
-      chatState.world.encounterMeta.blockedNpcs = (chatState.world.encounterMeta.blockedNpcs || []).filter(
-        (n) => n !== chatState.world.encounterMeta.pinnedNpc
-      );
-    }
+    const nextPinned = chatState.world.encounterMeta.pinnedNpc === clean ? "" : clean;
+    const applyPin = (st) => {
+      if (!st?.world) return;
+      if (!st.world.encounterMeta) {
+        st.world.encounterMeta = { pinnedNpc: "", blockedNpcs: [], cooldowns: {}, lastInScene: [], secretRepeat: {} };
+      }
+      st.world.encounterMeta.pinnedNpc = nextPinned;
+      if (nextPinned) {
+        st.world.encounterMeta.blockedNpcs = (st.world.encounterMeta.blockedNpcs || []).filter((n) => n !== nextPinned);
+      }
+    };
+    applyPin(chatState);
+    recordInFlightMutation(applyPin);
     return await persistState(null, false);
   };
 
@@ -1413,14 +1496,25 @@ export function createNpcLifeEngine(host) {
     if (!chatState.world.encounterMeta) {
       chatState.world.encounterMeta = { pinnedNpc: "", blockedNpcs: [], cooldowns: {}, lastInScene: [], secretRepeat: {} };
     }
-    const em = chatState.world.encounterMeta;
-    const set = new Set(em.blockedNpcs || []);
-    if (set.has(clean)) set.delete(clean);
-    else {
-      set.add(clean);
-      if (em.pinnedNpc === clean) em.pinnedNpc = "";
-    }
-    em.blockedNpcs = Array.from(set);
+    const curBlocked = new Set(chatState.world.encounterMeta.blockedNpcs || []);
+    const willBlock = !curBlocked.has(clean);
+    const applyBlock = (st) => {
+      if (!st?.world) return;
+      if (!st.world.encounterMeta) {
+        st.world.encounterMeta = { pinnedNpc: "", blockedNpcs: [], cooldowns: {}, lastInScene: [], secretRepeat: {} };
+      }
+      const em = st.world.encounterMeta;
+      const set = new Set(em.blockedNpcs || []);
+      if (willBlock) {
+        set.add(clean);
+        if (em.pinnedNpc === clean) em.pinnedNpc = "";
+      } else {
+        set.delete(clean);
+      }
+      em.blockedNpcs = Array.from(set);
+    };
+    applyBlock(chatState);
+    recordInFlightMutation(applyBlock);
     return await persistState(null, false);
   };
 
@@ -1428,7 +1522,15 @@ export function createNpcLifeEngine(host) {
   const addNpc = async (name, fields = {}) => {
     const clean = String(name || "").trim();
     if (!clean) throw new Error("角色名不能为空");
-    chatState.npcs[clean] = sanitizeNpcCard(clean, { ...createBlankNpcCard(), ...fields });
+    const fieldsCopy = structuredClone(fields || {});
+    const applyAdd = (st) => {
+      if (!st.npcs) st.npcs = {};
+      st.npcs[clean] = st.npcs[clean]
+        ? sanitizeNpcCard(clean, { ...st.npcs[clean], ...fieldsCopy })
+        : sanitizeNpcCard(clean, { ...createBlankNpcCard(), ...fieldsCopy });
+    };
+    applyAdd(chatState);
+    recordInFlightMutation(applyAdd);
     return await persistState(null, true);
   };
 
@@ -1436,10 +1538,10 @@ export function createNpcLifeEngine(host) {
     "playerDirective", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
     "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点"
   ];
-  const updateNpc = async (name, fields = {}) => {
-    const prev = chatState.npcs[name];
-    if (!prev) throw new Error(`未找到角色「${name}」`);
-    const nextFields = { ...fields };
+  const applyUpdateNpcToState = (targetState, name, fields, editFloorOverride = null) => {
+    const prev = targetState?.npcs?.[name];
+    if (!prev) return { changedKeys: [], switchedToAnimal: false, hasEntityKind: false };
+    const nextFields = structuredClone(fields || {});
     if (nextFields["活动模式"] !== undefined && nextFields["活动模式"] !== prev["活动模式"]) {
       nextFields.activityModeLocked = true;
     }
@@ -1462,12 +1564,13 @@ export function createNpcLifeEngine(host) {
       if (isDiff) changedKeys.push(k);
     }
 
-    const currentlyInScene = Object.keys(chatState.world?.encounterMeta?.inSceneStreak || {}).filter(
-      (n) => (Number(chatState.world.encounterMeta.inSceneStreak[n]) || 0) > 0
+    const currentlyInScene = Object.keys(targetState.world?.encounterMeta?.inSceneStreak || {}).filter(
+      (n) => (Number(targetState.world.encounterMeta.inSceneStreak[n]) || 0) > 0
     );
 
     if (changedKeys.length > 0) {
-      const editFloor = Math.max(0, Number(chatState.lastProcessedFloor) || 0);
+      const editFloor =
+        editFloorOverride != null ? editFloorOverride : Math.max(0, Number(targetState.lastProcessedFloor) || 0);
       nextFields.userEditedAtFloor = editFloor;
       const prevEdited = prev.userEditedAtFloor === editFloor && Array.isArray(prev.userEditedFields)
         ? prev.userEditedFields
@@ -1475,38 +1578,54 @@ export function createNpcLifeEngine(host) {
       nextFields.userEditedFields = Array.from(new Set([...prevEdited, ...changedKeys])).slice(0, 10);
       nextFields.lastUpdatedFloor = -1;
 
-      const em = chatState.world?.encounterMeta;
+      const em = targetState.world?.encounterMeta;
       if (em) {
         if (em.secretRepeat) delete em.secretRepeat[name];
         if (em.mindRepeat) delete em.mindRepeat[name];
         if (em.inSceneStreak) delete em.inSceneStreak[name];
         if (em.cooldowns) delete em.cooldowns[name];
       }
-      if (chatState.world?.arcMeta?.npcActivityTrack) {
-        delete chatState.world.arcMeta.npcActivityTrack[name];
+      if (targetState.world?.arcMeta?.npcActivityTrack) {
+        delete targetState.world.arcMeta.npcActivityTrack[name];
       }
-      if (Array.isArray(chatState.world?.queue)) {
-        chatState.world.queue = chatState.world.queue.filter((q) => q && q.npc !== name);
+      if (Array.isArray(targetState.world?.queue)) {
+        targetState.world.queue = targetState.world.queue.filter((q) => q && q.npc !== name);
       }
     }
 
-    chatState.npcs[name] = sanitizeNpcCard(name, { ...prev, ...nextFields });
+    targetState.npcs[name] = sanitizeNpcCard(name, { ...prev, ...nextFields });
     const switchedToAnimal = nextFields.entityKind === "animal" && prev.entityKind !== "animal";
-    if (switchedToAnimal && Array.isArray(chatState.world?.ledger?.knows)) {
-      chatState.world.ledger.knows = chatState.world.ledger.knows.filter(
+    if (switchedToAnimal && Array.isArray(targetState.world?.ledger?.knows)) {
+      targetState.world.ledger.knows = targetState.world.ledger.knows.filter(
         (k) => !(k && k.source === "rumor" && knowsAppliesToNpc(k, name))
       );
     }
     if (changedKeys.length > 0) {
-      refreshEncounterQueue(chatState, currentlyInScene);
+      refreshEncounterQueue(targetState, currentlyInScene);
     }
-    if (nextFields.entityKind !== undefined) {
+    return { changedKeys, switchedToAnimal, hasEntityKind: nextFields.entityKind !== undefined };
+  };
+
+  const updateNpc = async (name, fields = {}) => {
+    const prev = chatState.npcs[name];
+    if (!prev) throw new Error(`未找到角色「${name}」`);
+    const fieldsCopy = structuredClone(fields || {});
+    const effectiveEditFloor = Math.max(
+      0,
+      Number(chatState.lastProcessedFloor) || 0,
+      activeUpdateFloor >= 0 ? activeUpdateFloor : 0
+    );
+    const res = applyUpdateNpcToState(chatState, name, fieldsCopy, effectiveEditFloor);
+    recordInFlightMutation((st) => {
+      if (st.npcs?.[name]) applyUpdateNpcToState(st, name, fieldsCopy, effectiveEditFloor);
+    });
+    if (res.hasEntityKind) {
       syncManualMutationToSnapshots(host, (snap) => {
         if (snap?.npcs?.[name]) {
           snap.npcs[name].entityKind = chatState.npcs[name].entityKind;
           if (chatState.npcs[name].entityKindLocked) snap.npcs[name].entityKindLocked = true;
         }
-        if (switchedToAnimal && Array.isArray(snap?.world?.ledger?.knows)) {
+        if (res.switchedToAnimal && Array.isArray(snap?.world?.ledger?.knows)) {
           snap.world.ledger.knows = snap.world.ledger.knows.filter(
             (k) => !(k && k.source === "rumor" && knowsAppliesToNpc(k, name))
           );
@@ -1516,21 +1635,20 @@ export function createNpcLifeEngine(host) {
     return await persistState(null, true);
   };
 
-  const renameNpc = async (oldName, newName) => {
-    const cleanNew = String(newName || "").trim();
-    if (!cleanNew || !chatState.npcs[oldName] || oldName === cleanNew) return chatState;
-    const card = chatState.npcs[oldName];
+  const applyRenameNpcToState = (targetState, oldName, cleanNew) => {
+    if (!targetState?.npcs?.[oldName] || oldName === cleanNew) return;
+    const card = targetState.npcs[oldName];
     card.aliases = normalizeAliases([...(card.aliases || []), oldName], cleanNew);
-    chatState.npcs[cleanNew] = card;
-    delete chatState.npcs[oldName];
-    for (const clk of chatState.world.clocks) {
+    targetState.npcs[cleanNew] = card;
+    delete targetState.npcs[oldName];
+    for (const clk of targetState.world?.clocks || []) {
       if (clk.npc === oldName) clk.npc = cleanNew;
     }
-    if (chatState.world.deceased[oldName]) {
-      chatState.world.deceased[cleanNew] = chatState.world.deceased[oldName];
-      delete chatState.world.deceased[oldName];
+    if (targetState.world?.deceased?.[oldName]) {
+      targetState.world.deceased[cleanNew] = targetState.world.deceased[oldName];
+      delete targetState.world.deceased[oldName];
     }
-    for (const k of chatState.world.ledger?.knows || []) {
+    for (const k of targetState.world?.ledger?.knows || []) {
       if (!k) continue;
       if (Array.isArray(k.npcs)) {
         k.npcs = k.npcs.map((n) => (n === oldName ? cleanNew : n));
@@ -1542,47 +1660,41 @@ export function createNpcLifeEngine(host) {
         k.npc = parts.join(" × ");
       }
     }
-    for (const q of chatState.world.queue || []) {
+    for (const q of targetState.world?.queue || []) {
       if (q.npc === oldName) q.npc = cleanNew;
     }
-    for (const r of chatState.world.rumors || []) {
+    for (const r of targetState.world?.rumors || []) {
       if (r.originNpc === oldName) r.originNpc = cleanNew;
       if (Array.isArray(r.heardBy)) {
         r.heardBy = r.heardBy.map((n) => (n === oldName ? cleanNew : n));
       }
     }
-    for (const ix of chatState.world.interactions || []) {
-      if (Array.isArray(ix.npcs)) {
-        ix.npcs = ix.npcs.map((n) => (n === oldName ? cleanNew : n));
-      }
-      if (Array.isArray(ix.awareNpcs)) {
-        ix.awareNpcs = ix.awareNpcs.map((n) => (n === oldName ? cleanNew : n));
-      }
-      if (Array.isArray(ix.surfacedBy)) {
-        ix.surfacedBy = ix.surfacedBy.map((n) => (n === oldName ? cleanNew : n));
-      }
+    for (const ix of targetState.world?.interactions || []) {
+      if (Array.isArray(ix.npcs)) ix.npcs = ix.npcs.map((n) => (n === oldName ? cleanNew : n));
+      if (Array.isArray(ix.awareNpcs)) ix.awareNpcs = ix.awareNpcs.map((n) => (n === oldName ? cleanNew : n));
+      if (Array.isArray(ix.surfacedBy)) ix.surfacedBy = ix.surfacedBy.map((n) => (n === oldName ? cleanNew : n));
     }
-    for (const arc of chatState.world.arcs || []) {
+    for (const arc of targetState.world?.arcs || []) {
       if (!arc) continue;
       if (arc.npc === oldName) arc.npc = cleanNew;
       if (arc.partner === oldName) arc.partner = cleanNew;
     }
-    for (const rel of chatState.world.relations || []) {
+    for (const rel of targetState.world?.relations || []) {
       if (!rel) continue;
       if (Array.isArray(rel.npcs)) rel.npcs = rel.npcs.map((n) => (n === oldName ? cleanNew : n));
       if (rel.secretTo === oldName) rel.secretTo = cleanNew;
     }
-    for (const tr of chatState.world.trends || []) {
+    for (const tr of targetState.world?.trends || []) {
       if (tr && Array.isArray(tr.involvedNpcs)) {
         tr.involvedNpcs = tr.involvedNpcs.map((n) => (n === oldName ? cleanNew : n));
       }
     }
-    for (const ec of chatState.world.echoes || []) {
+    for (const ec of targetState.world?.echoes || []) {
       if (!ec) continue;
       if (ec.owner === oldName) ec.owner = cleanNew;
       if (Array.isArray(ec.triggers)) ec.triggers = ec.triggers.map((t) => (t === oldName ? cleanNew : t));
     }
-    const am = chatState.world.arcMeta;
+    const am = targetState.world?.arcMeta;
     if (am) {
       if (am.npcActivityTrack?.[oldName]) {
         am.npcActivityTrack[cleanNew] = am.npcActivityTrack[oldName];
@@ -1597,7 +1709,7 @@ export function createNpcLifeEngine(host) {
         am.recentCoop.sig = parts.join("|");
       }
     }
-    const em = chatState.world.encounterMeta;
+    const em = targetState.world?.encounterMeta;
     if (em) {
       if (em.pinnedNpc === oldName) em.pinnedNpc = cleanNew;
       if (Array.isArray(em.blockedNpcs)) em.blockedNpcs = em.blockedNpcs.map((n) => (n === oldName ? cleanNew : n));
@@ -1615,38 +1727,47 @@ export function createNpcLifeEngine(host) {
         delete em.mindRepeat[oldName];
       }
     }
+  };
+
+  const renameNpc = async (oldName, newName) => {
+    const cleanNew = String(newName || "").trim();
+    if (!cleanNew || !chatState.npcs[oldName] || oldName === cleanNew) return chatState;
+    applyRenameNpcToState(chatState, oldName, cleanNew);
+    recordInFlightMutation((st) => applyRenameNpcToState(st, oldName, cleanNew));
     return await persistState(null, true);
   };
 
-  const deleteNpc = async (name) => {
-    delete chatState.npcs[name];
-    delete chatState.world.deceased[name];
-    chatState.world.clocks = chatState.world.clocks.filter((c) => c.npc !== name);
-    chatState.world.queue = chatState.world.queue.filter((q) => q.npc !== name);
-    chatState.world.interactions = (chatState.world.interactions || []).filter(
+  const applyDeleteNpcToState = (targetState, name) => {
+    if (!targetState) return;
+    if (targetState.npcs) delete targetState.npcs[name];
+    if (targetState.world?.deceased) delete targetState.world.deceased[name];
+    if (!targetState.world) return;
+    targetState.world.clocks = (targetState.world.clocks || []).filter((c) => c.npc !== name);
+    targetState.world.queue = (targetState.world.queue || []).filter((q) => q.npc !== name);
+    targetState.world.interactions = (targetState.world.interactions || []).filter(
       (ix) => Array.isArray(ix.npcs) && !ix.npcs.includes(name)
     );
-    if (chatState.world.ledger && Array.isArray(chatState.world.ledger.knows)) {
-      chatState.world.ledger.knows = chatState.world.ledger.knows.filter((k) => k && !knowsAppliesToNpc(k, name));
+    if (targetState.world.ledger && Array.isArray(targetState.world.ledger.knows)) {
+      targetState.world.ledger.knows = targetState.world.ledger.knows.filter((k) => k && !knowsAppliesToNpc(k, name));
     }
-    chatState.world.arcs = (chatState.world.arcs || [])
+    targetState.world.arcs = (targetState.world.arcs || [])
       .filter((a) => a && a.npc !== name)
       .map((a) => (a.partner === name ? { ...a, partner: "" } : a));
-    chatState.world.relations = (chatState.world.relations || []).filter(
+    targetState.world.relations = (targetState.world.relations || []).filter(
       (r) => r && (!Array.isArray(r.npcs) || !r.npcs.includes(name))
     );
-    for (const tr of chatState.world.trends || []) {
+    for (const tr of targetState.world.trends || []) {
       if (tr && Array.isArray(tr.involvedNpcs)) {
         tr.involvedNpcs = tr.involvedNpcs.filter((n) => n !== name);
       }
     }
-    chatState.world.echoes = (chatState.world.echoes || []).filter((ec) => !ec || ec.owner !== name);
-    for (const r of chatState.world.rumors || []) {
+    targetState.world.echoes = (targetState.world.echoes || []).filter((ec) => !ec || ec.owner !== name);
+    for (const r of targetState.world.rumors || []) {
       if (!r) continue;
       if (r.originNpc === name) r.originNpc = "";
       if (Array.isArray(r.heardBy)) r.heardBy = r.heardBy.filter((n) => n !== name);
     }
-    const am = chatState.world.arcMeta;
+    const am = targetState.world.arcMeta;
     if (am) {
       delete am.npcActivityTrack?.[name];
       delete am.npcRecentTitles?.[name];
@@ -1654,7 +1775,7 @@ export function createNpcLifeEngine(host) {
         am.recentCoop = { sig: "", streak: 0, lastFloor: -1 };
       }
     }
-    const em = chatState.world.encounterMeta;
+    const em = targetState.world.encounterMeta;
     if (em) {
       if (em.pinnedNpc === name) em.pinnedNpc = "";
       if (Array.isArray(em.blockedNpcs)) em.blockedNpcs = em.blockedNpcs.filter((n) => n !== name);
@@ -1663,6 +1784,11 @@ export function createNpcLifeEngine(host) {
       delete em.secretRepeat?.[name];
       delete em.mindRepeat?.[name];
     }
+  };
+
+  const deleteNpc = async (name) => {
+    applyDeleteNpcToState(chatState, name);
+    recordInFlightMutation((st) => applyDeleteNpcToState(st, name));
     syncManualMutationToSnapshots(host, (snap) => {
       if (snap?.npcs) delete snap.npcs[name];
       if (Array.isArray(snap?.world?.ledger?.knows)) {
@@ -1674,15 +1800,17 @@ export function createNpcLifeEngine(host) {
 
   const toggleNpcTracked = async (name) => {
     if (!chatState.npcs[name]) return chatState;
-    chatState.npcs[name].tracked = chatState.npcs[name].tracked === false;
+    const nextTracked = chatState.npcs[name].tracked === false;
+    chatState.npcs[name].tracked = nextTracked;
+    recordInFlightMutation((st) => {
+      if (st?.npcs?.[name]) st.npcs[name].tracked = nextTracked;
+    });
     return await persistState(null, true);
   };
 
-  const setNpcStance = async (name, stance) => {
-    const cleanName = String(name || "").trim();
-    const cleanStance = String(stance || "").trim();
-    const card = chatState.npcs[cleanName];
-    if (!card || !NPC_STANCES.includes(cleanStance)) return chatState;
+  const applySetNpcStanceToState = (targetState, cleanName, cleanStance, editFloorOverride = null) => {
+    const card = targetState?.npcs?.[cleanName];
+    if (!card || !NPC_STANCES.includes(cleanStance)) return;
     card["对主角立场"] = cleanStance;
     delete card.stanceSoftenStreak;
     const rp = ensureRelProfile(card);
@@ -1701,12 +1829,27 @@ export function createNpcLifeEngine(host) {
       card.hostilityScore = Math.max(24, Number(card.hostilityScore) || 0);
       rp.tension = Math.max(rp.tension, 55);
     }
-    const editFloor = Math.max(0, Number(chatState.lastProcessedFloor) || 0);
+    const editFloor =
+      editFloorOverride != null ? editFloorOverride : Math.max(0, Number(targetState.lastProcessedFloor) || 0);
     const prevEdited = card.userEditedAtFloor === editFloor && Array.isArray(card.userEditedFields)
       ? card.userEditedFields
       : [];
     card.userEditedAtFloor = editFloor;
     card.userEditedFields = Array.from(new Set([...prevEdited, "对主角立场"])).slice(0, 10);
+  };
+
+  const setNpcStance = async (name, stance) => {
+    const cleanName = String(name || "").trim();
+    const cleanStance = String(stance || "").trim();
+    const card = chatState.npcs[cleanName];
+    if (!card || !NPC_STANCES.includes(cleanStance)) return chatState;
+    const effectiveEditFloor = Math.max(
+      0,
+      Number(chatState.lastProcessedFloor) || 0,
+      activeUpdateFloor >= 0 ? activeUpdateFloor : 0
+    );
+    applySetNpcStanceToState(chatState, cleanName, cleanStance, effectiveEditFloor);
+    recordInFlightMutation((st) => applySetNpcStanceToState(st, cleanName, cleanStance, effectiveEditFloor));
     return await persistState(null, true);
   };
 
@@ -1717,11 +1860,18 @@ export function createNpcLifeEngine(host) {
     if (!card || !NPC_TIERS.includes(cleanTier)) return chatState;
     card.tier = cleanTier;
     card.tierLocked = true;
+    recordInFlightMutation((st) => {
+      if (st?.npcs?.[cleanName]) {
+        st.npcs[cleanName].tier = cleanTier;
+        st.npcs[cleanName].tierLocked = true;
+      }
+    });
     return await persistState(null, true);
   };
 
   const reviveNpc = async (name) => {
     if (!reviveDeceasedNpc(chatState, name)) return chatState;
+    recordInFlightMutation((st) => reviveDeceasedNpc(st, name));
     return await persistState(null, true);
   };
 
@@ -1729,6 +1879,7 @@ export function createNpcLifeEngine(host) {
     if (typeof mutatorFn === "function") {
       mutatorFn(chatState);
       syncManualMutationToSnapshots(host, mutatorFn);
+      recordInFlightMutation((st) => mutatorFn(st));
     }
     return await persistState(null, syncWb);
   };
@@ -1769,7 +1920,7 @@ export function createNpcLifeEngine(host) {
   };
 
   const clearCurrentChat = async () => {
-    chatEpoch++;
+    bumpChatEpoch();
     abortCurrentUpdate();
     latestWorldPulse = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
@@ -1792,7 +1943,7 @@ export function createNpcLifeEngine(host) {
     if (!rawObj || typeof rawObj !== "object" || (!rawObj.npcs && !rawObj.world)) {
       throw new Error("无效的聊天档案 JSON 格式");
     }
-    chatEpoch++;
+    bumpChatEpoch();
     abortCurrentUpdate();
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
@@ -1927,50 +2078,6 @@ export function createNpcLifeEngine(host) {
     }
   };
 
-  const reconcileLiveUiEdits = (preState, targetState, liveState, floorId) => {
-    if (!targetState || !liveState) return;
-    const liveEm = liveState.world?.encounterMeta;
-    const preEm = preState?.world?.encounterMeta;
-    if (liveEm && preEm && targetState.world?.encounterMeta) {
-      if (liveEm.pinnedNpc !== preEm.pinnedNpc) {
-        targetState.world.encounterMeta.pinnedNpc = liveEm.pinnedNpc;
-      }
-      if (JSON.stringify(liveEm.blockedNpcs || []) !== JSON.stringify(preEm.blockedNpcs || [])) {
-        targetState.world.encounterMeta.blockedNpcs = [...(liveEm.blockedNpcs || [])];
-      }
-    }
-    for (const [name, liveCard] of Object.entries(liveState.npcs || {})) {
-      const targetCard = targetState.npcs?.[name];
-      const preCard = preState?.npcs?.[name];
-      if (!liveCard || !targetCard) continue;
-      if (liveCard.tracked !== preCard?.tracked) targetCard.tracked = liveCard.tracked;
-      if (liveCard.tierLocked && (!preCard?.tierLocked || liveCard.tier !== preCard?.tier)) {
-        targetCard.tierLocked = true;
-        targetCard.tier = liveCard.tier;
-      }
-      if (liveCard.entityKindLocked && (!preCard?.entityKindLocked || liveCard.entityKind !== preCard?.entityKind)) {
-        targetCard.entityKindLocked = true;
-        targetCard.entityKind = liveCard.entityKind;
-      }
-      if (liveCard.playerDirective && liveCard.playerDirective !== preCard?.playerDirective) {
-        targetCard.playerDirective = liveCard.playerDirective;
-      }
-      const liveEdFloor = Number(liveCard.userEditedAtFloor);
-      if (
-        Number.isSafeInteger(liveEdFloor) &&
-        liveEdFloor >= floorId &&
-        liveEdFloor !== Number(preCard?.userEditedAtFloor) &&
-        Array.isArray(liveCard.userEditedFields)
-      ) {
-        for (const fk of liveCard.userEditedFields) {
-          if (liveCard[fk] !== undefined) targetCard[fk] = structuredClone(liveCard[fk]);
-        }
-        targetCard.userEditedAtFloor = liveEdFloor;
-        targetCard.userEditedFields = [...liveCard.userEditedFields];
-      }
-    }
-  };
-
   // --- Main Turn Update (called on MESSAGE_RECEIVED or manual button) ---
   const runUpdateTurn = async ({ force = false, bypassBudget = false, coreOnly = false } = {}) => {
     while (runningUpdate) {
@@ -2003,6 +2110,7 @@ export function createNpcLifeEngine(host) {
     };
     runningUpdate = (async () => {
       await Promise.resolve();
+      let turnMutations = null;
       try {
         if (isTurnAborted()) {
           return restoreCleanStateOnAbort(-1);
@@ -2044,14 +2152,6 @@ export function createNpcLifeEngine(host) {
             return { ok: false, skipped: true, reason: msg };
           }
         }
-        const replyCap = settings.cost?.tokenSlimMode !== false ? Number(settings.cost?.replyCharCap) || 0 : 0;
-        const cleanedReplies = recentMsgs.map((m, idx) => {
-          const label = idx === recentMsgs.length - 1 ? "最新回复" : `较早回复 ${idx + 1}`;
-          const text = settings.cost?.tokenSlimMode !== false ? cleanReplyText(m.message, replyCap) : m.message;
-          return `【${label}】\n${text}`;
-        });
-        const repliesText = cleanedReplies.join("\n\n");
-
         const minChars = Number(settings.minReplyChars) || 120;
         if (!force && latestClean.length < minChars) {
           const msg = `跳过自动更新：当前聊天最新正文仅 ${latestClean.length} 字（不足 ${minChars} 字，非副 API 问题）`;
@@ -2060,8 +2160,10 @@ export function createNpcLifeEngine(host) {
           return { ok: false, skipped: true, reason: msg };
         }
 
-        const preTurnSnapshotForDiff = structuredClone(chatState);
         let workingState = structuredClone(chatState);
+        turnMutations = [];
+        activeTurnMutations = turnMutations;
+        activeUpdateFloor = floorId;
 
         // Ironclad same-floor re-run guard: ALWAYS restore clean pre-floor baseline before analyzing any already-processed floor
         // (covers Regenerate, Swipe, Continue, Edit, and manual double-clicks), while preserving user manual edits made on this floor.
@@ -2087,6 +2189,16 @@ export function createNpcLifeEngine(host) {
         } else {
           ensureFloorPreSnap(host, floorId, workingState);
         }
+
+        const replyCap = settings.cost?.tokenSlimMode !== false ? Number(settings.cost?.replyCharCap) || 0 : 0;
+        const adaptivePayload = buildAdaptiveRepliesPayload(recentMsgs, {
+          lastProcessedFloor: workingState.lastProcessedFloor,
+          lastProcessedHash: workingState.lastProcessedHash,
+          replyCap,
+          tokenSlimMode: settings.cost?.tokenSlimMode !== false
+        });
+        const repliesText = adaptivePayload.repliesText;
+        const replyCount = adaptivePayload.replyCount;
 
         const turnKey = `${host.chat.currentChatId()}|${floorId}`;
         budget.reset(turnKey, settings.cost?.maxSubApiCallsPerTurn ?? 3);
@@ -2273,7 +2385,7 @@ export function createNpcLifeEngine(host) {
           settings,
           chatState: workingState,
           repliesText,
-          replyCount: recentMsgs.length,
+          replyCount,
           latestUserText,
           playerInfo,
           worldbookText: wbRes.text,
@@ -2440,6 +2552,7 @@ export function createNpcLifeEngine(host) {
           skipInteractionIds: merged.addedInteractionIds,
           narrativeText: narrativeLatest,
           latestUserText,
+          interactionSignals: merged.interactionSignals || {},
           settings
         });
         const postGap = measureExplicitStoryTimeGap(
@@ -2496,7 +2609,13 @@ export function createNpcLifeEngine(host) {
           return { ok: false, skipped: true, reason: "聊天已切换，已安全放弃旧聊天后台结果" };
         }
 
-        reconcileLiveUiEdits(preTurnSnapshotForDiff, workingState, chatState, floorId);
+        for (const replay of turnMutations) {
+          try {
+            replay(workingState);
+          } catch (err) {
+            console.warn("[NPCLife v4] 重放更新期间手动改动失败:", err);
+          }
+        }
         chatState = workingState;
 
         // Capture brief pulse for floating orb toast (transient, never serialized into save)
@@ -2533,6 +2652,10 @@ export function createNpcLifeEngine(host) {
           tokens: lastRes?.tokens || 0
         };
       } finally {
+        if (activeTurnMutations === turnMutations) {
+          activeTurnMutations = null;
+          activeUpdateFloor = -1;
+        }
         if (activeAbortController === turnAbortCtrl) activeAbortController = null;
         runningUpdate = null;
         runningUpdateForce = false;
@@ -2632,7 +2755,7 @@ export function createNpcLifeEngine(host) {
 
   // --- Pre-generation Reroll Guard (called BEFORE main AI starts on Regenerate or Swipe) ---
   const prepareForFloorReroll = async (targetFloor = null) => {
-    chatEpoch++;
+    bumpChatEpoch();
     abortCurrentUpdate();
     const fl =
       targetFloor != null && Number.isSafeInteger(Number(targetFloor))
@@ -2676,7 +2799,7 @@ export function createNpcLifeEngine(host) {
     if (targetFloor < lastId && Number(chatState.lastProcessedFloor) > targetFloor) {
       return { rolledBack: false, ignoredHistorical: true, floor: chatState.lastProcessedFloor, state: chatState };
     }
-    chatEpoch++;
+    bumpChatEpoch();
     abortCurrentUpdate();
     const rawChat = host.chat.getRawChat?.() || [];
     const rawMsg = rawChat[targetFloor] || null;
@@ -2712,7 +2835,7 @@ export function createNpcLifeEngine(host) {
 
   // --- Unified Rollback on Message Delete / Swipe ---
   const handleRollback = async (maxValidFloor = null) => {
-    chatEpoch++;
+    bumpChatEpoch();
     abortCurrentUpdate();
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];

@@ -3525,16 +3525,19 @@ export function mountUi(host, engine) {
     }
     if (act === "toggle-clock") {
       const clkId = actBtn.dataset.id;
+      const curClk = (engine.getChatState().world?.clocks || []).find((c) => c && c.id === clkId);
+      if (!curClk) return;
+      const nextStatus = curClk.status === "paused" ? "active" : "paused";
       await engine.mutateWorldAndSync((cs) => {
-        const clk = cs.world.clocks.find((c) => c.id === clkId);
-        if (clk) clk.status = clk.status === "paused" ? "active" : "paused";
+        const clk = (cs.world?.clocks || []).find((c) => c && c.id === clkId);
+        if (clk) clk.status = nextStatus;
       }, { syncWb: false });
       return;
     }
     if (act === "resolve-clock") {
       const clkId = actBtn.dataset.id;
       await engine.mutateWorldAndSync((cs) => {
-        const clk = cs.world.clocks.find((c) => c.id === clkId);
+        const clk = (cs.world?.clocks || []).find((c) => c && c.id === clkId);
         if (clk) clk.status = "resolved";
       }, { syncWb: false });
       return;

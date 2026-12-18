@@ -88,6 +88,16 @@ export const WB_PRESETS = {
 
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
 export const NPC_BOND_KINDS = ["暧昧恋人", "挚友同袍", "师长亲人", "随从部下", "合作同路"];
+export const NPC_INTERACTION_SIGNALS = [
+  "亲密升温",
+  "并肩相助",
+  "照拂关怀",
+  "暂且合作",
+  "正式归顺",
+  "缓和破冰",
+  "冷淡拒斥",
+  "冲突敌对"
+];
 export const NPC_TIERS = ["core", "normal", "minor"];
 export const NPC_ENTITY_KINDS = ["normal", "animal"];
 export const PLAYER_ROLES = ["auto", "villain"];

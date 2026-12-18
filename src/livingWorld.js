@@ -610,6 +610,7 @@ export function updatePresenceAndSnapshots(
     skipInteractionIds = [],
     narrativeText = "",
     latestUserText = "",
+    interactionSignals = {},
     settings = null
   } = {}
 ) {
@@ -649,13 +650,9 @@ export function updatePresenceAndSnapshots(
 
       updateNpcRelationshipProfile(chatState, name, card, {
         inScene: true,
-        inSceneNames,
-        sceneText,
-        narrativeText,
-        latestUserText,
         currentFloor: safeFloor,
         effectiveStance: stance,
-        effectiveBond: computeEffectiveBond(card)
+        interactionSignal: interactionSignals?.[name] || ""
       });
 
       const plan = String(card["藏起来的打算"] || "").trim();
@@ -688,11 +685,8 @@ export function updatePresenceAndSnapshots(
       if (hasCrossSignals) {
         updateNpcRelationshipProfile(chatState, name, card, {
           inScene: false,
-          inSceneNames,
-          sceneText: "",
           currentFloor: safeFloor,
-          effectiveStance: resolveNpcStance(card),
-          effectiveBond: computeEffectiveBond(card)
+          effectiveStance: resolveNpcStance(card)
         });
       }
       delete meta.inSceneStreak[name];
@@ -1524,8 +1518,17 @@ const OPPOSING_MOVE_RE =
 export function computeEffectiveBond(card) {
   if (!card || typeof card !== "object") return 0;
   const base = Number(card.bondScore) || 0;
+  const rp = card.relProfile && typeof card.relProfile === "object" ? card.relProfile : null;
+  const rpBond = rp
+    ? Math.round(
+        (Number(rp.trust) || 0) * 0.7 +
+          (Number(rp.romance) || 0) * 0.5 +
+          (Number(rp.camaraderie) || 0) * 0.4 +
+          (Number(rp.deference) || 0) * 0.3
+      )
+    : 0;
   const anchorBonus = CLOSE_BOND_ANCHOR_RE.test(String(card["身份锚点"] || "")) ? 16 : 0;
-  return Math.min(100, base + anchorBonus);
+  return Math.min(100, Math.max(base, rpBond) + anchorBonus);
 }
 
 export function isHighBondNpc(card) {
@@ -1551,7 +1554,7 @@ export function classifyBondTemperament(card) {
 export function resolveNpcStance(card) {
   if (!card || typeof card !== "object") return "中立";
   if (NPC_STANCES.includes(card["对主角立场"])) return card["对主角立场"];
-  const h = Number(card.hostilityScore) || 0;
+  const h = Math.max(Number(card.hostilityScore) || 0, Math.round((Number(card.relProfile?.tension) || 0) * 0.5));
   const b = computeEffectiveBond(card);
   const it = Number(card.intimateTurns) || 0;
   const blob = `${card["身份锚点"] || ""} ${card["心事"] || ""} ${card["藏起来的打算"] || ""} ${card["当前目标"] || ""}`;
@@ -2250,7 +2253,8 @@ export function selectBestEncounterCandidate(
     if (!isEligible(name) || isBossAntagonist(card)) continue;
     if (resolveNpcStance(card) !== "敌对") continue;
     const planBlob = `${card["藏起来的打算"] || ""} ${card["接下来想做"] || ""} ${card["当前目标"] || ""}`;
-    const isActiveHunter = ACTIVE_HUNTER_RE.test(planBlob) || (Number(card.hostilityScore) || 0) >= 24;
+    const effHostility = Math.max(Number(card.hostilityScore) || 0, Math.round((Number(card.relProfile?.tension) || 0) * 0.6));
+    const isActiveHunter = ACTIVE_HUNTER_RE.test(planBlob) || effHostility >= 24;
     if (!isActiveHunter) continue;
     if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
     if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
@@ -2260,7 +2264,7 @@ export function selectBestEncounterCandidate(
       if (!/(刺杀|暗杀|潜入|夜袭)/.test(planBlob)) continue;
     }
     const fit = scoreNpcSceneFit(chatState, name, card, { focusText: sceneCtx.focusText, inSceneNames });
-    const score = (Number(card.hostilityScore) || 0) + fit.score;
+    const score = effHostility + fit.score;
     if (score > bestHostileScore) {
       bestHostileScore = score;
       bestHostile = {
