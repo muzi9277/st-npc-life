@@ -546,11 +546,35 @@ export function mountUi(host, engine) {
 
   const syncOrbStatus = () => {
     const s = engine.getSettings();
+    const sync = engine.getUpdateSyncStatus?.() || { state: "idle", latestAssistantFloor: -1, lastProcessedFloor: -1, hasError: false, error: "" };
+    const apiOk = isSubApiConfigured(s);
     root.dataset.layout = resolveLayout();
     orb.classList.toggle("nl4-hidden", s.showFloatingButton === false);
-    orb.classList.toggle("busy", Boolean(busyText));
+    orb.classList.toggle("busy", Boolean(busyText) || Boolean(engine.isBusy?.()));
+    orb.classList.toggle("error", Boolean(sync.hasError));
+    orb.classList.toggle("outdated", !sync.hasError && sync.state === "outdated");
+
     const dot = orb.querySelector("#nl4-orb-dot");
-    if (dot) dot.classList.toggle("warn", !isSubApiConfigured(s));
+    if (dot) {
+      dot.classList.remove("warn", "error", "outdated");
+      if (sync.hasError) dot.classList.add("error");
+      else if (!apiOk) dot.classList.add("warn");
+      else if (sync.state === "outdated") dot.classList.add("outdated");
+    }
+
+    if (sync.hasError) {
+      const flLabel = sync.latestAssistantFloor >= 0 ? `第 ${sync.latestAssistantFloor} 楼` : "当前楼层";
+      orb.title = `❌ ${flLabel}更新失败（${sync.error || "点击查看详情"}）· 轻点打开 ${PLUGIN_NAME}`;
+    } else if (!apiOk) {
+      orb.title = `⚠️ 未配置副 API · 轻点打开 ${PLUGIN_NAME}`;
+    } else if (sync.state === "outdated") {
+      orb.title = `🟠 最新第 ${sync.latestAssistantFloor} 楼尚未更新（当前停在第 ${sync.lastProcessedFloor >= 0 ? sync.lastProcessedFloor : "—"} 楼）· 轻点打开 ${PLUGIN_NAME}`;
+    } else if (sync.state === "ok") {
+      orb.title = `✅ 已同步至最新第 ${sync.latestAssistantFloor} 楼 · 拖动移动 · 轻点开关 ${PLUGIN_NAME}`;
+    } else {
+      orb.title = `拖动移动 · 轻点开关 ${PLUGIN_NAME}`;
+    }
+
     if (s.orbAutoHideEdge === false) {
       dockSide = "";
       orb.classList.remove("docked-left", "docked-right");
@@ -620,13 +644,24 @@ export function mountUi(host, engine) {
   const renderTopbar = (_settings, chatState) => {
     const isMob = resolveLayout() === "mobile";
     const isRunning = Boolean(busyText) || Boolean(engine.isBusy?.());
+    const sync = engine.getUpdateSyncStatus?.();
+    let syncBadgeHtml = "";
+    if (!isRunning && sync && sync.latestAssistantFloor >= 0) {
+      if (sync.hasError) {
+        syncBadgeHtml = ` · <span class="nl4-sync-error" title="${esc(sync.error || "更新失败")}">🔴 #${esc(sync.latestAssistantFloor)}失败</span>`;
+      } else if (sync.state === "outdated") {
+        syncBadgeHtml = ` · <span class="nl4-sync-outdated" title="已记录到第 ${esc(sync.lastProcessedFloor >= 0 ? sync.lastProcessedFloor : "—")} 楼，最新为第 ${esc(sync.latestAssistantFloor)} 楼">🟠 #${esc(sync.latestAssistantFloor)}未更</span>`;
+      } else if (sync.state === "ok") {
+        syncBadgeHtml = ` · <span class="nl4-sync-ok" title="已同步至最新第 ${esc(sync.latestAssistantFloor)} 楼">✅ #${esc(sync.latestAssistantFloor)}已更</span>`;
+      }
+    }
     return `
       <div class="nl4-topbar" title="按住标题栏自由拖动，双击居中复位">
         <div class="nl4-brand">
           <div class="nl4-brand-globe">${GLOBE_SVG}</div>
           <div>
             <h2 class="nl4-title">${esc(PLUGIN_NAME)}</h2>
-            <p class="nl4-subtitle">v${esc(VERSION)}${chatState.storyTime ? ` · ${isMob ? "" : "剧情时间 "}${esc(chatState.storyTime)}` : isMob ? "" : " · 独立活世界引擎"}</p>
+            <p class="nl4-subtitle">v${esc(VERSION)}${syncBadgeHtml}${chatState.storyTime ? ` · ${isMob ? "" : "剧情时间 "}${esc(chatState.storyTime)}` : isMob ? "" : " · 独立活世界引擎"}</p>
           </div>
         </div>
         <div class="nl4-top-actions">
@@ -1134,8 +1169,29 @@ export function mountUi(host, engine) {
 
   const WORLD_DELETERS = {
     "del-trend": ["trend", (w, id) => { w.trends = (w.trends || []).filter((x) => x.id !== id); }],
-    "del-echo": ["echo", (w, id) => { w.echoes = (w.echoes || []).filter((x) => x && x.id !== id); }],
-    "del-knows": ["knows", (w, id) => { if (w.ledger?.knows) w.ledger.knows = w.ledger.knows.filter((k) => k && k.id !== id); }],
+    "del-echo": [
+      "echo",
+      (w, id, _extraIds = [], extraSig = "") => {
+        const list = w.echoes || [];
+        const victim = list.find((x) => x && x.id === id);
+        const sig = String(extraSig || victim?.originCause || "").trim();
+        if (sig) {
+          if (!Array.isArray(w.deletedEchoSigs)) w.deletedEchoSigs = [];
+          if (!w.deletedEchoSigs.includes(sig)) {
+            w.deletedEchoSigs.push(sig);
+            if (w.deletedEchoSigs.length > 16) w.deletedEchoSigs = w.deletedEchoSigs.slice(-16);
+          }
+        }
+        w.echoes = list.filter((x) => x && x.id !== id && (!sig || x.originCause !== sig));
+      }
+    ],
+    "del-knows": [
+      "knows",
+      (w, id, extraIds = []) => {
+        const dropSet = new Set([id, ...(Array.isArray(extraIds) ? extraIds : [])].filter(Boolean));
+        if (w.ledger?.knows) w.ledger.knows = w.ledger.knows.filter((k) => k && !dropSet.has(k.id));
+      }
+    ],
     "del-rumor": ["rumor", (w, id) => { w.rumors = (w.rumors || []).filter((r) => r && r.id !== id); }],
     "del-clock": ["clock", (w, id) => { w.clocks = (w.clocks || []).filter((c) => c.id !== id); }],
     "del-interaction": ["interaction", (w, id) => { w.interactions = (w.interactions || []).filter((x) => x.id !== id); }],
@@ -1416,6 +1472,11 @@ export function mountUi(host, engine) {
                 return `<button type="button" class="nl4-stance-pill ${curTier === t.key ? "active" : ""}" data-act="set-tier" data-npc="${esc(name)}" data-tier="${esc(t.key)}">${esc(t.label)}</button>`;
               }).join("")}
             </div>
+            <div class="nl4-stance-bar" title="不会说人话的动物伙伴切换为「🐾 动物伙伴」后，将自动清除并永久屏蔽人类传闻与生意交集">
+              <span class="nl4-muted">形态：</span>
+              <button type="button" class="nl4-stance-pill ${card.entityKind !== "animal" ? "active" : ""}" data-act="set-entity-kind" data-npc="${esc(name)}" data-kind="normal">🧑 正常人物</button>
+              <button type="button" class="nl4-stance-pill ${card.entityKind === "animal" ? "active" : ""}" data-act="set-entity-kind" data-npc="${esc(name)}" data-kind="animal">🐾 动物伙伴</button>
+            </div>
 
             <dl class="nl4-dl">
               <dt>身份锚点</dt><dd>${esc(card["身份锚点"] || "—")}</dd>
@@ -1491,7 +1552,30 @@ export function mountUi(host, engine) {
     const trends = allTrends.filter((t) => t && t.status === "active");
     const settledTrends = allTrends.filter((t) => t && t.status !== "active");
     const activeKnowsAll = (w.ledger?.knows || []).filter((k) => k && k.status !== "done");
-    const knows = activeKnowsAll.slice(-15).reverse();
+    const knows = [];
+    const seenPeerPairs = new Map();
+    for (const k of [...activeKnowsAll].reverse()) {
+      const kid = ensureEntryId(k, "kn", activeKnowsAll.indexOf(k));
+      if (k.source === "peer" && !Array.isArray(k.npcs)) {
+        const m = String(k.fact || "").match(/^(\[[^\]]+\])\s*对([^：]+)：([\s\S]+)$/);
+        if (m && !m[1].includes("(暗中)")) {
+          const pairKey = `${[k.npc, m[2]].sort().join("|")}|${m[1]}|${m[3]}`;
+          const prev = seenPeerPairs.get(pairKey);
+          if (prev) {
+            if (!prev.mergedIds.includes(kid)) prev.mergedIds.push(kid);
+            if (!prev.displayNpcs.includes(k.npc)) prev.displayNpcs.push(k.npc);
+            continue;
+          }
+          if (knows.length >= 15) continue;
+          const wrapped = { ...k, id: kid, _body: `${m[1]} ${m[3]}`, displayNpcs: [k.npc], mergedIds: [kid] };
+          seenPeerPairs.set(pairKey, wrapped);
+          knows.push(wrapped);
+          continue;
+        }
+      }
+      if (knows.length >= 15) continue;
+      knows.push(k);
+    }
     const queue = (w.queue || []).filter((q) => q.status === "pending");
     const allArcs = Array.isArray(w.arcs) ? w.arcs : [];
     const echoesAll = Array.isArray(w.echoes) ? w.echoes : [];
@@ -1822,11 +1906,14 @@ export function mountUi(host, engine) {
                           );
                         }
                         const srcLabel = k.source === "rumor" ? "传闻" : k.source === "peer" ? "交集" : k.source === "self" ? "自身" : "亲见";
+                        const dispNpc = Array.isArray(k.displayNpcs) && k.displayNpcs.length ? k.displayNpcs.join(" × ") : k.npc;
+                        const dispFact = k._body || k.fact;
+                        const extraIds = Array.isArray(k.mergedIds) ? k.mergedIds.filter((x) => x !== kid) : [];
                         return `<div class="nl4-mini-item">
-                          <div class="nl4-mini-body"><b>${esc(k.npc)}</b> [${srcLabel}]：${esc(k.fact)}</div>
+                          <div class="nl4-mini-body"><b>${esc(dispNpc)}</b> [${srcLabel}]：${esc(dispFact)}</div>
                           <div class="nl4-mini-actions">
                             <button type="button" class="nl4-btn nl4-btn-sm" data-act="edit-entry" data-kind="knows" data-id="${esc(kid)}">改</button>
-                            <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-knows" data-id="${esc(kid)}">删</button>
+                            <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-knows" data-id="${esc(kid)}" ${extraIds.length ? `data-extra-ids="${esc(extraIds.join(","))}"` : ""}>删</button>
                           </div>
                         </div>`;
                       })
@@ -2317,6 +2404,7 @@ export function mountUi(host, engine) {
 
         <div class="nl4-box">
           <h3 class="nl4-h3">📌 自定义附加提示词段</h3>
+          <div class="nl4-muted" style="font-size:11.5px;margin-top:4px">选「system + 最后」时系统会自动并入末尾高权重规则栏以防中转吞掉；屏蔽动物伙伴传闻请同时在角色页把形态切为「🐾 动物伙伴」。</div>
           <div class="nl4-form-grid" style="margin:10px 0">
             <label>段落名称<input class="nl4-input" id="nl4-seg-name" placeholder="如：自定义破限 / 文风"></label>
             <label>角色
@@ -3010,6 +3098,18 @@ export function mountUi(host, engine) {
       notify("info", `已将「${targetNpc}」重要度设为：${label}`);
       return;
     }
+    if (act === "set-entity-kind") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const nextKind = actBtn.dataset.kind === "animal" ? "animal" : "normal";
+      await engine.updateNpc(targetNpc, { entityKind: nextKind });
+      notify(
+        "success",
+        nextKind === "animal"
+          ? `已将「${targetNpc}」设为🐾 动物伙伴（已清理旧传闻并启用屏蔽罩）`
+          : `已将「${targetNpc}」切回🧑 正常人物`
+      );
+      return;
+    }
     if (act === "revive-npc") {
       await engine.reviveNpc(actBtn.dataset.npc);
       notify("success", `已复活「${actBtn.dataset.npc}」`);
@@ -3053,7 +3153,18 @@ export function mountUi(host, engine) {
       if (!res) return;
       if (res.warn) return notify("warn", res.warn);
       editingEntry = null;
-      if (!res.skipPersist) await engine.persistState(null, Boolean(res.syncWb));
+      if (!res.skipPersist) {
+        if (kind !== "meta" && engine.mutateWorldAndSync) {
+          await engine.mutateWorldAndSync(
+            (cs) => {
+              if (cs !== chatState && cs?.world) saver({ chatState: cs, w: cs.world, id, vals });
+            },
+            { syncWb: Boolean(res.syncWb) }
+          );
+        } else {
+          await engine.persistState(null, Boolean(res.syncWb));
+        }
+      }
       notify("success", res.msg);
       render();
       return;
@@ -3063,9 +3174,21 @@ export function mountUi(host, engine) {
     if (deleter) {
       const [entryKind, removeFn] = deleter;
       const id = actBtn.dataset.id;
-      removeFn(engine.getChatState().world, id);
+      const extraIds = String(actBtn.dataset.extraIds || "").split(",").filter(Boolean);
+      let extraSig = "";
+      if (entryKind === "echo") {
+        const targetEcho = (engine.getChatState().world?.echoes || []).find((x) => x && x.id === id);
+        extraSig = String(targetEcho?.originCause || "").trim();
+      }
       if (isEditingEntry(entryKind, id)) editingEntry = null;
-      await engine.persistState(null, false);
+      if (engine.mutateWorldAndSync) {
+        await engine.mutateWorldAndSync((cs) => {
+          if (cs?.world) removeFn(cs.world, id, extraIds, extraSig);
+        }, { syncWb: false });
+      } else {
+        removeFn(engine.getChatState().world, id, extraIds, extraSig);
+        await engine.persistState(null, false);
+      }
       return;
     }
 
@@ -3956,6 +4079,7 @@ export function mountUi(host, engine) {
     toggle,
     render,
     ensureMounted,
+    syncOrbStatus,
     destroy() {
       unsub();
       if (dockTimer) {

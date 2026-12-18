@@ -726,6 +726,9 @@ export function normalizeChatState(raw) {
       echoes: Array.isArray(w.echoes)
         ? w.echoes.map((e) => normalizeEcho(e)).filter((e) => e.originCause && e.currentForm)
         : [],
+      deletedEchoSigs: Array.isArray(w.deletedEchoSigs)
+        ? Array.from(new Set(w.deletedEchoSigs.map((x) => String(x || "").trim().slice(0, 48)).filter(Boolean))).slice(-16)
+        : [],
       deceased: w.deceased && typeof w.deceased === "object" ? w.deceased : {},
       clockScanHashes: Array.isArray(w.clockScanHashes) ? w.clockScanHashes : [],
       lastStoryDate: String(w.lastStoryDate || ""),
@@ -1027,6 +1030,55 @@ export function recordFloorHashSnap(host, floorId, contentHash, swipeId, postSta
   };
   saveRollGuard(host, { floors: kept });
   return entry;
+}
+
+/**
+ * Propagate manual deletions/edits (e.g. deleted echoes, scrubbed rumors, entityKind switches)
+ * into ROLL_GUARD preSnap/byHash and 10-floor FLOOR_SNAP payloads so rerolls/swipes never resurrect them.
+ */
+export function syncManualMutationToSnapshots(host, mutatorFn) {
+  if (!host?.storage || typeof mutatorFn !== "function") return;
+  const applySafe = (snap) => {
+    if (!snap || typeof snap !== "object" || !snap.npcs) return false;
+    try {
+      mutatorFn(snap);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const guard = loadRollGuard(host);
+  let guardChanged = false;
+  for (const entry of guard.floors || []) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.preSnap && applySafe(entry.preSnap)) guardChanged = true;
+    if (entry.byHash && typeof entry.byHash === "object") {
+      for (const v of Object.values(entry.byHash)) {
+        if (v?.snap && applySafe(v.snap)) guardChanged = true;
+      }
+    }
+  }
+  if (guardChanged) {
+    saveRollGuard(host, guard);
+  }
+
+  const savedChat = host.storage.readChatMeta?.(KEYS.CHAT_STATE);
+  const floorCandidates = new Set();
+  if (Array.isArray(savedChat?.snapshotFloors)) {
+    for (const f of savedChat.snapshotFloors) {
+      if (Number.isSafeInteger(Number(f)) && Number(f) >= 0) floorCandidates.add(Number(f));
+    }
+  }
+  if (Number.isSafeInteger(Number(savedChat?.lastProcessedFloor)) && Number(savedChat.lastProcessedFloor) >= 0) {
+    floorCandidates.add(Number(savedChat.lastProcessedFloor));
+  }
+  for (const fl of floorCandidates) {
+    const snap = host.storage.readMessageMeta?.(fl, KEYS.FLOOR_SNAP);
+    if (snap && typeof snap === "object" && snap.npcs && applySafe(snap)) {
+      host.storage.writeMessageMeta?.(fl, KEYS.FLOOR_SNAP, snap);
+    }
+  }
 }
 
 /**

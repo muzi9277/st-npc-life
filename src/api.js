@@ -2,6 +2,7 @@ import { MAX_DIAGNOSTIC_LOGS } from "./constants.js";
 import { estimateTokens, stripEjsTemplates } from "./text.js";
 
 const diagnosticLogs = [];
+let lastRelayGenId = "";
 
 export function recordDiagnostic(entry) {
   const row = {
@@ -281,6 +282,12 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
   }
 
   const genId = `nl4_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  if (lastRelayGenId && lastRelayGenId !== genId) {
+    try {
+      th.stopGenerationById?.(lastRelayGenId);
+    } catch {}
+  }
+  lastRelayGenId = genId;
   let timer = null;
   let onExternalAbort = null;
   let raw;
@@ -301,6 +308,7 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
           } catch {}
           const err = new Error(`请求超时（>${Math.round(timeoutMs / 1000)}s）`);
           err.name = "AbortError";
+          err.isTimeout = true;
           reject(err);
         }, timeoutMs);
         if (externalSignal) {
@@ -319,6 +327,7 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (lastRelayGenId === genId) lastRelayGenId = "";
     if (externalSignal && onExternalAbort) {
       externalSignal.removeEventListener?.("abort", onExternalAbort);
     }
@@ -378,6 +387,7 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     }
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     let abortedByUser = false;
+    let timedOutByTimer = false;
     const onExtAbort = () => {
       abortedByUser = true;
       try {
@@ -387,7 +397,12 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     if (externalSignal) {
       externalSignal.addEventListener?.("abort", onExtAbort, { once: true });
     }
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    const timer = controller
+      ? setTimeout(() => {
+          timedOutByTimer = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
     try {
       if (api.direct !== false) {
         return await fetchDirectOnce(api, messages, mt, controller?.signal, { kind, reasoningVariant });
@@ -399,6 +414,9 @@ export async function callSubApi(host, settings, messages, opts = {}) {
         abortErr.name = "AbortError";
         abortErr.isUserAbort = true;
         throw abortErr;
+      }
+      if (timedOutByTimer && err && typeof err === "object") {
+        err.isTimeout = true;
       }
       throw err;
     } finally {
@@ -511,7 +529,12 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       });
       return { ok: false, aborted: true, skipped: true, reason: "已手动终止本次更新", tokens, durationMs, route };
     }
-    let reason = err?.name === "AbortError" ? `请求超时（>${Math.round(timeoutMs / 1000)}s）` : String(err?.message || err);
+    let reason =
+      err?.isTimeout === true
+        ? `请求超时（>${Math.round(timeoutMs / 1000)}s）`
+        : err?.name === "AbortError"
+          ? `请求被外部中断（耗时 ${(durationMs / 1000).toFixed(1)}s，非超时；如正使用酒馆转发或并发扩展，建议切「浏览器直连」或稍后重试）`
+          : String(err?.message || err);
     if (reason.trim() === "<none>" && durationMs >= 100000) {
       reason += "（疑似上游/反代约 120s 网关超时断流，建议压低输入 Token 或调低思考程度）";
     }

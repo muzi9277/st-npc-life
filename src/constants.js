@@ -1,4 +1,4 @@
-export const VERSION = "4.6.2";
+export const VERSION = "4.6.3";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -286,6 +286,7 @@ export function createEmptyChatState() {
       },
       clocks: [],
       echoes: [], // [{ id, kind, owner, originCause, currentForm, evolutionLog, triggers, location, stage, createdFloor, readyFloor, lastTriggeredFloor, triggerCount, revealed, storyTime, createdAt }]
+      deletedEchoSigs: [],
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }
       clockScanHashes: [],
       lastStoryDate: "",

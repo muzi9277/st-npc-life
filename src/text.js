@@ -667,23 +667,43 @@ function parseClockOnlyMinutes(str) {
  * Estimate non-negative story time gap in minutes from prevTime/nextTime stamps and narrative prose cues.
  */
 export function estimateStoryTimeGapMinutes(prevTime, nextTime, prose = "") {
+  return measureExplicitStoryTimeGap(prevTime, nextTime, prose).minutes;
+}
+
+/**
+ * Measure story time gap in minutes and report whether an explicit time progression/timestamp pair was observed.
+ */
+export function measureExplicitStoryTimeGap(prevTime, nextTime, prose = "") {
   let maxMin = Math.max(0, parseElapsedDays(prevTime, nextTime, prose) * 1440);
+  let explicit = maxMin > 0;
 
   const pMin = parseStoryTimestampMinutes(prevTime);
   const nMin = parseStoryTimestampMinutes(nextTime);
-  if (pMin != null && nMin != null && nMin > pMin) {
+  if (pMin != null && nMin != null && nMin >= pMin) {
+    explicit = true;
     maxMin = Math.max(maxMin, nMin - pMin);
   } else if (pMin == null && nMin == null) {
     const pc = parseClockOnlyMinutes(prevTime);
     const nc = parseClockOnlyMinutes(nextTime);
-    if (pc != null && nc != null && nc > pc) {
+    if (pc != null && nc != null && nc >= pc) {
+      explicit = true;
       maxMin = Math.max(maxMin, nc - pc);
     }
   }
 
   const s = String(prose || "");
   if (s) {
+    const minRe = /([一二两三四五六七八九十\d]+)\s*分钟/g;
+    let mm;
+    while ((mm = minRe.exec(s)) !== null) {
+      const val = parseChineseNum(mm[1]);
+      if (Number.isFinite(val) && val > 0) {
+        explicit = true;
+        maxMin = Math.max(maxMin, Math.round(val));
+      }
+    }
     if (/(?:半小时|半个钟头|半个时辰)/.test(s)) {
+      explicit = true;
       maxMin = Math.max(maxMin, 30);
     }
     const hourRe = /([一二两三四五六七八九十\d]+)\s*(个?(?:小时|钟头|时辰))/g;
@@ -691,19 +711,26 @@ export function estimateStoryTimeGapMinutes(prevTime, nextTime, prose = "") {
     while ((hm = hourRe.exec(s)) !== null) {
       const val = parseChineseNum(hm[1]);
       if (Number.isFinite(val) && val > 0) {
+        explicit = true;
         const unit = hm[2].includes("时辰") ? 120 : 60;
         maxMin = Math.max(maxMin, Math.round(val * unit));
       }
     }
     if (/(?:几个小时|数小时|几个时辰|数个时辰)/.test(s)) {
+      explicit = true;
       maxMin = Math.max(maxMin, 120);
     }
     if (
       /(?:到了|已是|已近|转眼|渐近|临近|直到|待到)[\u4e00-\u9fff]{0,4}(?:午后|下午|傍晚|黄昏|入夜|夜里|深夜|半夜|凌晨|清晨|次日|第二天|翌日)/.test(s) ||
       /(?:^|[\n。！？…，\s])(?:午后|傍晚|黄昏|入夜|深夜|凌晨|清晨|次日|第二天|翌日)/.test(s)
     ) {
+      explicit = true;
       maxMin = Math.max(maxMin, 120);
     }
+    if (!explicit && /(?:片刻|一会儿|一会|转瞬|眨眼|几分钟后)/.test(s)) {
+      explicit = true;
+      maxMin = Math.max(maxMin, 2);
+    }
   }
-  return maxMin;
+  return { minutes: maxMin, explicit };
 }

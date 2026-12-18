@@ -26,6 +26,7 @@ import {
   extractNarrativeForPresence,
   fastHash,
   matchNpcLocationCollision,
+  measureExplicitStoryTimeGap,
   normalizeAliases,
   parseElapsedDays,
   stripEjsTemplates,
@@ -207,7 +208,7 @@ export function detectThreadConvergence(chatState, { inSceneNames = [] } = {}) {
       if (planBlob.includes(p)) pushTarget(p, "私下打算");
     }
     for (const k of allKnows.slice(-20)) {
-      if (!k || k.npc !== name || k.status === "done" || !k.fact) continue;
+      if (!k || !knowsAppliesToNpc(k, name) || k.status === "done" || !k.fact) continue;
       for (const p of peersList) {
         if (k.fact.includes(p)) pushTarget(p, "所听见闻");
       }
@@ -234,14 +235,30 @@ export function computeRumorTier(rumor) {
   return "耳语";
 }
 
+export function knowsAppliesToNpc(k, name) {
+  if (!k || !name) return false;
+  if (k.npc === name) return true;
+  return Array.isArray(k.npcs) && k.npcs.includes(name);
+}
+
 /**
- * Record a witnessed / heard fact in the info-gap ledger (knows).
+ * Record a witnessed / heard / peer fact in the info-gap ledger (knows).
  * - Blocks human rumors for structured non-speaking animal companions.
  * - Heard rumors track lastFloor (refreshed on re-mention), cap at MAX_HEARD_RUMORS_PER_NPC, and fade after HEARD_RUMOR_FADE_FLOORS.
  */
-export function recordKnows(chatState, { npc, fact, source = "witness", storyTime = "", floorId = -1, rumorId = "" } = {}) {
-  if (!npc || !fact || isDeceased(chatState, npc)) return;
-  if (source === "rumor" && isAnimalCompanion(chatState?.npcs?.[npc])) return;
+export function recordKnows(
+  chatState,
+  { npc, npcs = null, fact, source = "witness", storyTime = "", floorId = -1, rumorId = "", interactionId = "" } = {}
+) {
+  const cleanNpcs = Array.isArray(npcs)
+    ? Array.from(new Set(npcs.map((n) => String(n || "").trim()).filter((n) => n && !isDeceased(chatState, n))))
+    : [];
+  const primaryNpc = String(npc || (cleanNpcs.length ? cleanNpcs.join(" × ") : "")).trim();
+  if (!primaryNpc || !fact) return;
+  if (!cleanNpcs.length && isDeceased(chatState, primaryNpc)) return;
+  if (source === "rumor" && (isAnimalCompanion(chatState?.npcs?.[primaryNpc]) || cleanNpcs.some((n) => isAnimalCompanion(chatState?.npcs?.[n])))) {
+    return;
+  }
   const knows = chatState.world.ledger.knows;
   const cleanFact = String(fact).trim();
   const safeFloor =
@@ -252,19 +269,20 @@ export function recordKnows(chatState, { npc, fact, source = "witness", storyTim
   const existing = knows.find(
     (k) =>
       k &&
-      k.npc === npc &&
-      (k.fact === cleanFact ||
-        (rumorId && k.rumorId === rumorId) ||
-        (source === "rumor" && k.source === "rumor" && computeTextSimilarity(k.fact, cleanFact) >= 0.72))
+      ((interactionId && k.interactionId === interactionId) ||
+        (k.npc === primaryNpc &&
+          (k.fact === cleanFact ||
+            (rumorId && k.rumorId === rumorId) ||
+            (source === "rumor" && k.source === "rumor" && computeTextSimilarity(k.fact, cleanFact) >= 0.72))))
   );
   if (existing) {
     existing.lastFloor = Math.max(Number(existing.lastFloor) || 0, safeFloor);
     if (storyTime) existing.storyTime = storyTime;
     return;
   }
-  knows.push({
+  const entry = {
     id: `kn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-    npc,
+    npc: primaryNpc,
     fact: cleanFact,
     source, // "witness" | "peer" | "rumor" | "self"
     status: "active",
@@ -272,7 +290,10 @@ export function recordKnows(chatState, { npc, fact, source = "witness", storyTim
     floor: safeFloor,
     lastFloor: safeFloor,
     rumorId: String(rumorId || "")
-  });
+  };
+  if (cleanNpcs.length) entry.npcs = cleanNpcs;
+  if (interactionId) entry.interactionId = String(interactionId);
+  knows.push(entry);
   trimLedger(chatState, safeFloor);
 }
 
@@ -354,8 +375,9 @@ export function pushRumor(chatState, { originNpc, location, content, isSecret = 
 
 /**
  * Diffuse rumors locally via location-anchor overlap, social circles, and relation network (0 extra API calls).
+ * Respects physical isolation (private homes, bathing, sleeping) and explicit short time-gap throttling.
  */
-export function diffuseRumorsLocal(chatState, currentFloor = -1) {
+export function diffuseRumorsLocal(chatState, currentFloor = -1, opts = {}) {
   const npcs = chatState.npcs || {};
   const rumors = chatState.world.rumors || [];
   const relMap = buildRelationMap(chatState);
@@ -364,6 +386,13 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1) {
     Number.isSafeInteger(Number(currentFloor)) && Number(currentFloor) >= 0
       ? Number(currentFloor)
       : Math.max(0, Number(chatState?.lastProcessedFloor) || 0);
+  const explicitTimeGap = Boolean(opts?.explicitTimeGap);
+  const parsedGap = opts?.timeGapMin != null ? Number(opts.timeGapMin) : NaN;
+  const timeGapMin = Number.isFinite(parsedGap) ? parsedGap : null;
+  const isTinyGap = explicitTimeGap && timeGapMin != null && timeGapMin < 10;
+  const isShortGap = explicitTimeGap && timeGapMin != null && timeGapMin >= 10 && timeGapMin < 30;
+  const maxTotalPropagated = isTinyGap ? 1 : isShortGap ? 2 : 4;
+  const maxPerRumor = isTinyGap || isShortGap ? 1 : 2;
   const activeClockTitles = new Set(
     (chatState.world.clocks || [])
       .filter((c) => c && c.status === "active" && c.title)
@@ -385,13 +414,16 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1) {
     const isMajorNews = rumor.originType === "world_event" || rumor.originType === "clock";
     let addedThisRumor = 0;
 
-    if ((Number(rumor.hops) || 0) < 4) {
+    if ((Number(rumor.hops) || 0) < 4 && propagated < maxTotalPropagated) {
       for (const [name, card] of Object.entries(npcs)) {
-        if (addedThisRumor >= 2 || (Number(rumor.hops) || 0) >= 4) break;
+        if (propagated >= maxTotalPropagated || addedThisRumor >= maxPerRumor || (Number(rumor.hops) || 0) >= 4) break;
         if (!card || card.tracked === false || isDeceased(chatState, name) || isAnimalCompanion(card)) continue;
         if (rumor.heardBy.includes(name)) continue;
 
         const npcLoc = String(card["位置"] || "").trim();
+        const busyBlob = `${card["当前在做"] || ""} ${card["当前状态"] || ""}`;
+        if (BUSY_OR_UNREACHABLE_RE.test(busyBlob) || BUSY_OR_UNREACHABLE_RE.test(npcLoc)) continue;
+
         let directLocMatched = false;
         let anchorMatched = false;
         if (rLoc && npcLoc) {
@@ -402,6 +434,10 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1) {
             anchorMatched = rAnchors.some((a) => npcAnchors.includes(a));
           }
         }
+        // Isolated indoors (private home / bathroom / bedroom) or tiny elapsed time blocks outside hearsay
+        if (PRIVATE_HOME_RE.test(npcLoc) && !directLocMatched) continue;
+        if (isTinyGap && !directLocMatched) continue;
+
         const locMatched = directLocMatched || (anchorMatched && (isMajorNews || (Number(rumor.hops) || 0) < 2));
 
         const crossBlocked =
@@ -1180,11 +1216,9 @@ export function upsertNpcInteraction(
 
   const loc = String(location || "").trim();
   const cleanKind = inferInteractionKind(kind, cleanSummary);
-  // Animal companion shield: block human business/scheme interactions involving structured animal companions
-  if (
-    uniqueNpcs.some((n) => isAnimalCompanion(chatState.npcs?.[n])) &&
-    /^(交易|结盟|传信|暗算|求助)$/.test(cleanKind)
-  ) {
+  // Animal companion shield: block human business/scheme/coop interactions involving structured animal companions
+  const involvesAnimal = uniqueNpcs.some((n) => isAnimalCompanion(chatState.npcs?.[n]));
+  if (involvesAnimal && /^(交易|结盟|传信|暗算|求助|合作|谈判)$/.test(cleanKind)) {
     return null;
   }
   const cleanFallout = String(fallout || "").trim();
@@ -1217,13 +1251,27 @@ export function upsertNpcInteraction(
     chatState.world.interactions = chatState.world.interactions.slice(0, MAX_INTERACTIONS);
   }
 
-  for (const name of awareList) {
-    const others = uniqueNpcs.filter((x) => x !== name);
+  if (awareList.length >= 2 && !isOneWay) {
     recordKnows(chatState, {
-      npc: name,
+      npc: awareList.join(" × "),
+      npcs: [...awareList],
+      interactionId: entry.id,
+      fact: `[${loc || "私下"}·${cleanKind}] ${cleanSummary}${cleanFallout ? `（余波：${cleanFallout}）` : ""}`,
+      source: "peer",
+      storyTime: entry.storyTime,
+      floorId
+    });
+  } else if (awareList.length === 1) {
+    const actor = awareList[0];
+    const others = uniqueNpcs.filter((x) => x !== actor);
+    recordKnows(chatState, {
+      npc: actor,
+      npcs: [actor],
+      interactionId: entry.id,
       fact: `[${loc || "私下"}·${cleanKind}${isOneWay ? "(暗中)" : ""}] 对${others.join("、")}：${cleanSummary}${cleanFallout ? `（余波：${cleanFallout}）` : ""}`,
       source: "peer",
-      storyTime: entry.storyTime
+      storyTime: entry.storyTime,
+      floorId
     });
   }
 
@@ -1265,7 +1313,7 @@ export function upsertNpcInteraction(
   });
 
   const cleanRumor = String(rumor || "").trim();
-  if (cleanRumor) {
+  if (cleanRumor && !involvesAnimal) {
     pushRumor(chatState, {
       originNpc: awareList[0] || uniqueNpcs[0],
       location: loc,
@@ -1412,7 +1460,7 @@ export function computeGlobalEncounterGap(meta, cfg, seedSalt = "") {
   return minG + (Number.isFinite(num) ? Math.abs(num) % span : 0);
 }
 
-const BUSY_OR_UNREACHABLE_RE = /(睡眠|熟睡|昏迷|被囚|软禁|关押|失联|远航|闭关|出差|出国|外地|千里之外|洗澡|沐浴|卧室休息)/;
+const BUSY_OR_UNREACHABLE_RE = /(睡眠|熟睡|昏迷|被囚|软禁|关押|失联|远航|闭关|出差|出国|外地|千里之外|洗澡|沐浴|冲凉|泡澡|淋浴|独自在家|卧室休息)/;
 const TRANSIENT_KNOCKOUT_RE = /(睡眠|熟睡|昏迷|昏睡|失去意识|晕倒|晕厥)/;
 const SEVERE_IMMOBILE_RE = /(重伤|濒死|高烧|中毒|毒发|被囚|软禁|关押|绑架|重创|失血|危急|昏迷不醒)/;
 function isTransientKnockout(card) {
@@ -2889,6 +2937,14 @@ export function applyEchoUpdates(
     }
 
     if (!norm.originCause || norm.originCause.length < 4) continue;
+    const deletedSigs = Array.isArray(chatState.world.deletedEchoSigs) ? chatState.world.deletedEchoSigs : [];
+    if (
+      deletedSigs.some(
+        (sig) => sig && (sig === norm.originCause || computeTextSimilarity(sig, norm.originCause) >= 0.55)
+      )
+    ) {
+      continue;
+    }
     const h = Math.abs(parseInt(fastHash(`${safeFloor}|${norm.originCause}|${norm.owner}|echo`), 36) || 0);
     norm.createdFloor = safeFloor;
     norm.readyFloor = safeFloor + 5 + (h % 4); // Mandatory 5..8 turn dormancy
@@ -3305,7 +3361,7 @@ export function rollArcOutcomeTone(arcId, step, npcName, card, friction = "gentl
 
 const PUBLIC_OPEN_AREA_RE =
   /(街|市集|集市|夜市|茶楼|茶馆|酒馆|酒楼|客栈|咖啡|酒吧|商场|超市|广场|公园|码头|车站|学校|校园|学院|图书馆|药铺|医馆|商行|食堂|大厅|大堂|走廊|酒肆|坊市)/;
-const PRIVATE_HOME_RE = /(卧室|房间|家里|家中|私宅|公寓|宿舍|闺房|书房|屋里|客厅)/;
+const PRIVATE_HOME_RE = /(卧室|房间|家里|家中|私宅|公寓|宿舍|闺房|书房|屋里|客厅|浴室|卫生间|洗手间|澡堂单间)/;
 const COOP_REL_RE = /^(盟友|亲属\/同门|人情|上下级|熟人)$/;
 const EMPTY_OR_GENERIC_GOAL_RE =
   /^(无|没有|暂无|空白|日常|过好日常|生活|普通生活|保持现状|等待|观望|休息|顺其自然|无所事事|暂时没有)$/;
@@ -3420,7 +3476,10 @@ export function planDirectorDirectives(
   const safeFloor = Number.isSafeInteger(Number(currentFloor)) ? Number(currentFloor) : 0;
   const effectivePrevTime = prevStoryTime || chatState?.storyTime || "";
   const effectiveTime = storyTime || effectivePrevTime;
-  const timeGapMin = estimateStoryTimeGapMinutes(effectivePrevTime, effectiveTime, narrativeText);
+  const gapInfo = measureExplicitStoryTimeGap(effectivePrevTime, effectiveTime, narrativeText);
+  const timeGapMin = gapInfo.minutes;
+  const isTinyTimeGap = gapInfo.explicit && timeGapMin < 10;
+  const isShortTimeGap = gapInfo.explicit && timeGapMin >= 10 && timeGapMin < 30;
   const friction = settings?.livingWorld?.worldFriction || "gentle";
   const lwEnabled = settings?.livingWorld?.enabled !== false;
   const arcIntensity = settings?.livingWorld?.arcIntensity || "normal";
@@ -3448,6 +3507,15 @@ export function planDirectorDirectives(
   }
 
   const lines = [];
+  if (isTinyTimeGap) {
+    lines.push(
+      `- [时间标尺·极短流逝] 本轮正文仅过去约 ${Math.max(1, timeGapMin)} 分钟：所有离场角色只推进这几分钟内的手头微动作或原地延续，严禁跨区奔波、严禁编造耗时较长的「幕后交集」或凭空冒出新传闻！`
+    );
+  } else if (isShortTimeGap) {
+    lines.push(
+      `- [时间标尺] 本轮正文仅过去约 ${timeGapMin} 分钟：离场行动与「幕后交集」须严格贴合 ${timeGapMin} 分钟内能做完的短动作，勿把几分钟演成几小时大戏。`
+    );
+  }
   const spotlightPersonaNpcs = [];
   const activeArcHints = [];
   const handledArcNpcs = new Set();
@@ -3543,7 +3611,12 @@ export function planDirectorDirectives(
   // B. Launch at most 1 new arc with strict 3-tier priority (Core first -> Normal fallback only if no Core available; Minor NEVER)
   let newArcProposal = null;
   const nextArcFloor = Number.isSafeInteger(Number(am.nextArcFloor)) ? Number(am.nextArcFloor) : -1;
-  if (maxSlots > 0 && activeArcs.length < maxSlots && (nextArcFloor < 0 || safeFloor >= nextArcFloor)) {
+  if (
+    maxSlots > 0 &&
+    !(gapInfo.explicit && timeGapMin < 5) &&
+    activeArcs.length < maxSlots &&
+    (nextArcFloor < 0 || safeFloor >= nextArcFloor)
+  ) {
     const coreCandidates = [];
     const normalCandidates = [];
     for (const [name, card] of Object.entries(npcs)) {
@@ -3818,7 +3891,7 @@ export function planDirectorDirectives(
     return true;
   });
 
-  if (lwEnabled && settings?.livingWorld?.npcInteractionsEnabled !== false && coopPool.length >= 2) {
+  if (lwEnabled && !isTinyTimeGap && settings?.livingWorld?.npcInteractionsEnabled !== false && coopPool.length >= 2) {
     const streakCap = arcIntensity === "lively" ? 3 : 2;
     const rc = am.recentCoop || {};
     const poolMap = new Map(coopPool.map((x) => [x.name, x]));
@@ -4318,7 +4391,7 @@ export function buildIsolatedNpcPacket(chatState, npcName, latestReply, isInScen
   const card = chatState.npcs?.[npcName];
   if (!card) return null;
   const myKnows = (chatState.world.ledger.knows || [])
-    .filter((k) => k.npc === npcName && k.status !== "done")
+    .filter((k) => knowsAppliesToNpc(k, npcName) && k.status !== "done")
     .slice(-10)
     .map((k) => `[${k.source === "rumor" ? "听闻" : "已知"}] ${k.fact}`);
 
@@ -4554,14 +4627,14 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
       new Set((topicBlob.match(/[\u4e00-\u9fa5]{2,4}|[a-zA-Z0-9]{3,}/g) || []).filter((t) => t.length >= 2))
     );
     const onSceneKnows = [];
+    const seenKnowKeys = new Set();
     for (const npc of inScene) {
       const npcCard = chatState.npcs?.[npc];
       if (!npcCard || isDeceased(chatState, npc)) continue;
       const isAnimal = isAnimalCompanion(npcCard);
       const mine = allKnows.filter(
         (k) =>
-          k &&
-          k.npc === npc &&
+          knowsAppliesToNpc(k, npc) &&
           k.status !== "done" &&
           !(isAnimal && k.source === "rumor") &&
           !(k.source === "rumor" && Number.isSafeInteger(Number(k.lastFloor)) && safeMainFloor - Number(k.lastFloor) >= HEARD_RUMOR_FADE_FLOORS)
@@ -4581,7 +4654,13 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
         }
       }
       const perNpc = pickedRumor ? [...firsthand, pickedRumor].slice(-3) : firsthand;
-      onSceneKnows.push(...perNpc);
+      for (const item of perNpc) {
+        const dedupKey = item.interactionId || item.id || `${item.npc}|${item.fact}`;
+        if (seenKnowKeys.has(dedupKey)) continue;
+        seenKnowKeys.add(dedupKey);
+        onSceneKnows.push(item);
+        if (onSceneKnows.length >= 6) break;
+      }
       if (onSceneKnows.length >= 6) break;
     }
     if (onSceneKnows.length) {
@@ -5868,7 +5947,7 @@ export async function runBackstageArbiter(
   const offstageCandidates = Object.keys(npcs)
     .filter((name) => {
       const c = npcs[name];
-      if (!c || c.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) return false;
+      if (!c || c.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name) || isAnimalCompanion(c)) return false;
       return resolveNpcTier(c) !== "minor";
     })
     .sort((a, b) => {
@@ -5904,7 +5983,7 @@ export async function runBackstageArbiter(
     compactCards[name] = c;
 
     const myK = allKnows
-      .filter((k) => k && k.npc === name && k.status !== "done" && k.fact)
+      .filter((k) => knowsAppliesToNpc(k, name) && k.status !== "done" && k.fact)
       .slice(-5)
       .map((k) => `[${k.source === "rumor" ? "听闻" : k.source === "peer" ? "交集" : "亲见"}] ${k.fact}`);
     if (myK.length) knowsByNpc[name] = myK;
@@ -6013,12 +6092,37 @@ export async function runBackstageArbiter(
       .join("\n\n")
   );
 
+  const expand = typeof host?.prompt?.expandMacros === "function" ? host.prompt.expandMacros : (x) => x;
+  const rawSegs = Array.isArray(settings?.customSegments) ? settings.customSegments : [];
+  const renderSeg = (pos) =>
+    rawSegs
+      .filter((s) => s && s.enabled !== false && s.position === pos && String(s.content || "").trim())
+      .map((s) => ({
+        role: s.role === "assistant" || s.role === "user" ? s.role : "system",
+        content: stripEjsTemplates(expand(String(s.content)))
+      }));
+  const trailingSegs = [...renderSeg("任务之后"), ...renderSeg("最后")];
+  const trailingSysText = trailingSegs
+    .filter((s) => s.role === "system")
+    .map((s) => s.content)
+    .join("\n\n");
+  const finalUserPayload = trailingSysText
+    ? `${userPayload}\n\n【用户附加规则·必须严格遵守】\n${trailingSysText}`
+    : userPayload;
+  const trailingNonSys = trailingSegs.filter((s) => s.role !== "system");
+
   const messages = [
+    ...renderSeg("最前"),
     { role: "system", content: sysPrompt },
-    { role: "user", content: userPayload }
+    ...renderSeg("主提示词之后"),
+    ...renderSeg("任务之前"),
+    { role: "user", content: finalUserPayload },
+    ...trailingNonSys
   ];
   if (settings.prefillJson) {
     messages.push({ role: "assistant", content: "{" });
+  } else if (messages.length && messages[messages.length - 1].role === "assistant") {
+    messages.push({ role: "user", content: "现在按上述规则直接输出纯 JSON：" });
   }
 
   let data = null;
@@ -6170,8 +6274,13 @@ export async function runBackstageArbiter(
   if (Array.isArray(data["传闻"])) {
     for (const rm of data["传闻"]) {
       if (!rm || typeof rm !== "object") continue;
+      const rawOrg = String(rm["发起"] || "").trim();
+      const orgName = npcs[rawOrg]
+        ? rawOrg
+        : Object.keys(npcs).find((k) => Array.isArray(npcs[k]?.aliases) && npcs[k].aliases.includes(rawOrg)) || rawOrg;
+      if (orgName && isAnimalCompanion(npcs[orgName])) continue;
       pushRumor(chatState, {
-        originNpc: String(rm["发起"] || "").trim(),
+        originNpc: orgName,
         location: String(rm["地点"] || "").trim(),
         content: String(rm["内容"] || "").trim(),
         isSecret: false,
