@@ -130,6 +130,7 @@ async function boot() {
   };
 
   const scheduleAutoUpdate = (source) => {
+    ui.syncOrbStatus?.();
     const s = engine.getSettings();
     if (!s.enabled || !s.autoUpdate) return;
     const curChatId = host.chat.currentChatId();
