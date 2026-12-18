@@ -326,18 +326,24 @@ export async function scanWorldbookForClocks(host, chatState, settings, rawEntri
       },
       { role: "user", content: promptText }
     ],
-    { kind: "clock-scan", budget: opts.budget, bypassBudget: Boolean(opts.bypassBudget), maxTokens: 600 }
+    {
+      kind: "clock-scan",
+      budget: opts.budget,
+      bypassBudget: Boolean(opts.bypassBudget),
+      signal: opts.signal || null,
+      maxTokens: 600
+    }
   );
-
-  for (const c of batch) world.clockScanHashes.push(c.hash);
-  if (world.clockScanHashes.length > 300) {
-    world.clockScanHashes = world.clockScanHashes.slice(-300);
-  }
 
   if (!res.ok) return { added: 0, scanned: batch.length, error: res.error || res.reason };
   const parsed = parseJsonRobust(res.text);
   if (!parsed.ok || !Array.isArray(parsed.data?.clocks)) {
     return { added: 0, scanned: batch.length };
+  }
+
+  for (const c of batch) world.clockScanHashes.push(c.hash);
+  if (world.clockScanHashes.length > 300) {
+    world.clockScanHashes = world.clockScanHashes.slice(-300);
   }
 
   let added = 0;
@@ -352,24 +358,45 @@ export async function scanWorldbookForClocks(host, chatState, settings, rawEntri
  * Advance all active fate clocks using elapsed story days (supports YYYY-MM-DD & "第 X 天");
  * World clocks are strictly immune to NPC care-word resets!
  */
-export function advanceFateClocks(chatState, latestText, settings, { dateOnly = false } = {}) {
+export function advanceFateClocks(
+  chatState,
+  latestText,
+  settings,
+  { dateOnly = false, alreadyAdvancedDays = 0, floorId = -1 } = {}
+) {
   if (!settings?.livingWorld?.fateClocks) {
     return { elapsedDays: 0, newlyTriggered: [], newlyRevealed: [], resetClocks: [] };
   }
 
   const world = chatState.world;
-  const nextDate = extractStoryDate(latestText) || extractStoryDate(chatState.storyTime);
-  const nextDayNum = extractStoryDayNumber(latestText) || extractStoryDayNumber(chatState.storyTime);
-  const elapsedDays = parseElapsedDays(
-    world.lastStoryDate,
+  const rawNextDate = dateOnly
+    ? extractStoryDate(chatState.storyTime) || extractStoryDate(latestText)
+    : extractStoryDate(latestText) || extractStoryDate(chatState.storyTime);
+  const rawNextDayNum = dateOnly
+    ? extractStoryDayNumber(chatState.storyTime) || extractStoryDayNumber(latestText)
+    : extractStoryDayNumber(latestText) || extractStoryDayNumber(chatState.storyTime);
+
+  const prevDate = String(world.lastStoryDate || "").trim();
+  const prevMs = prevDate ? Date.parse(prevDate) : NaN;
+  const nextMs = rawNextDate ? Date.parse(rawNextDate) : NaN;
+  const nextDate =
+    rawNextDate && Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs >= prevMs) ? rawNextDate : "";
+
+  const prevDayNum = Number(world.lastStoryDayNum) || 0;
+  const nextDayNum = rawNextDayNum > 0 && rawNextDayNum >= prevDayNum ? rawNextDayNum : 0;
+
+  const rawElapsed = parseElapsedDays(
+    prevDate,
     nextDate,
     dateOnly ? "" : latestText,
-    Number(world.lastStoryDayNum) || 0,
+    prevDayNum,
     nextDayNum
   );
+  const elapsedDays = Math.max(0, rawElapsed - Math.max(0, Number(alreadyAdvancedDays) || 0));
   if (nextDate) world.lastStoryDate = nextDate;
-  if (nextDayNum > 0) world.lastStoryDayNum = nextDayNum;
-  const effectiveStoryTime = nextDate || (nextDayNum > 0 ? `第 ${nextDayNum} 天` : "") || chatState.storyTime || "";
+  if (nextDayNum > prevDayNum) world.lastStoryDayNum = nextDayNum;
+  const effectiveStoryTime =
+    nextDate || (nextDayNum > 0 ? `第 ${nextDayNum} 天` : "") || chatState.storyTime || "";
 
   const text = String(latestText || "");
   const narrativeText = extractNarrativeForPresence(text);
@@ -405,6 +432,9 @@ export function advanceFateClocks(chatState, latestText, settings, { dateOnly = 
 
       if (clk.elapsedDays >= clk.deadlineDays) {
         clk.status = "triggered";
+        if (Number.isSafeInteger(Number(floorId)) && Number(floorId) >= 0) {
+          clk.triggeredFloor = Number(floorId);
+        }
         const meta = CLOCK_OUTCOMES[clk.outcome] || CLOCK_OUTCOMES.dead;
         clk.triggerDetail = isWorld
           ? `世界倒计时「${clk.title}」（${clk.deadlineDays} 天期限）已到点触发！`
@@ -437,6 +467,9 @@ export function advanceFateClocks(chatState, latestText, settings, { dateOnly = 
     // Delayed reveal: triggered single-NPC clock revealed when player returns to location or mentions NPC
     if (!isWorld && clk.status === "triggered" && !clk.revealed && (mentionsNpc || mentionsLoc)) {
       clk.revealed = true;
+      if (Number.isSafeInteger(Number(floorId)) && Number(floorId) >= 0) {
+        clk.revealedFloor = Number(floorId);
+      }
       if (world.deceased[clk.npc]) {
         world.deceased[clk.npc].revealed = true;
         world.deceased[clk.npc].revealedAt = effectiveStoryTime;
@@ -537,12 +570,19 @@ export function buildUrgentWorldClockStageLines(chatState) {
 /**
  * Build anti-resurrection + delayed reveal + active world countdown + scene traces directives for the main model.
  */
-export function buildClockMainDirectives(chatState) {
+export function buildClockMainDirectives(chatState, opts = {}) {
   const world = chatState.world;
   const lines = [];
+  const excludeWorldSet = new Set(Array.isArray(opts?.excludeWorldClockIds) ? opts.excludeWorldClockIds.filter(Boolean) : []);
+  const safeFloor =
+    opts?.currentFloor != null && Number.isSafeInteger(Number(opts.currentFloor)) ? Number(opts.currentFloor) : -1;
 
   const activeWorldClocks = (world.clocks || []).filter(
-    (c) => c && (c.scope === "world" || c.outcome === "world_event") && c.status === "active"
+    (c) =>
+      c &&
+      (c.scope === "world" || c.outcome === "world_event") &&
+      c.status === "active" &&
+      !(c.id && excludeWorldSet.has(c.id))
   );
   if (activeWorldClocks.length) {
     lines.push("【进行中的世界命运钟（依剩余天数自然体现局势紧迫感）】");
@@ -554,9 +594,17 @@ export function buildClockMainDirectives(chatState) {
     }
   }
 
-  const triggeredWorldClocks = (world.clocks || []).filter(
-    (c) => c && (c.scope === "world" || c.outcome === "world_event") && c.status === "triggered"
-  );
+  const worldTrends = Array.isArray(world.trends) ? world.trends : [];
+  const triggeredWorldClocks = (world.clocks || []).filter((c) => {
+    if (!c || (c.scope !== "world" && c.outcome !== "world_event") || c.status !== "triggered") return false;
+    const hasTrendCopy =
+      c.title &&
+      worldTrends.some((t) => t && (t.title === c.title || String(t.content || "").includes(c.title)));
+    if (hasTrendCopy) return false;
+    const trFl = c.triggeredFloor != null && c.triggeredFloor !== "" ? Number(c.triggeredFloor) : NaN;
+    if (Number.isSafeInteger(trFl) && trFl >= 0 && safeFloor >= 0 && safeFloor - trFl > 5) return false;
+    return true;
+  });
   if (triggeredWorldClocks.length) {
     lines.push("【已到期的世界级大事件】");
     for (const c of triggeredWorldClocks) {
@@ -584,9 +632,17 @@ export function buildClockMainDirectives(chatState) {
     }
   }
 
-  const triggeredNonDead = (world.clocks || []).filter(
-    (c) => c && c.scope !== "world" && c.outcome !== "world_event" && c.status === "triggered" && c.outcome !== "dead"
-  );
+  const triggeredNonDead = (world.clocks || []).filter((c) => {
+    if (!c || c.scope === "world" || c.outcome === "world_event" || c.status !== "triggered" || c.outcome === "dead") {
+      return false;
+    }
+    if (!c.revealed) return true;
+    const revFl = c.revealedFloor != null && c.revealedFloor !== "" ? Number(c.revealedFloor) : NaN;
+    if (Number.isSafeInteger(revFl) && revFl >= 0 && safeFloor >= 0 && safeFloor - revFl > 3) return false;
+    const curStateStr = String(chatState.npcs?.[c.npc]?.["当前状态"] || "");
+    if (!Number.isSafeInteger(revFl) && c.title && curStateStr.includes(c.title)) return false;
+    return true;
+  });
   if (triggeredNonDead.length) {
     lines.push("【已触发的幕后变故】");
     for (const c of triggeredNonDead) {

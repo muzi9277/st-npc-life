@@ -500,12 +500,17 @@ export function attachPersonaRefSmart(card, npcName, rawRef, opts = {}) {
 export function extractStoryDate(text) {
   const s = String(text || "");
   const matches = [...s.matchAll(/(\d{3,4})[-年/.](\d{1,2})[-月/.](\d{1,2})/g)];
-  if (!matches.length) return "";
-  const last = matches[matches.length - 1];
-  const y = last[1].padStart(4, "0");
-  const m = last[2].padStart(2, "0");
-  const d = last[3].padStart(2, "0");
-  return `${y}-${m}-${d}`;
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const cur = matches[i];
+    const mm = Number(cur[2]);
+    const dd = Number(cur[3]);
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) continue;
+    const y = cur[1].padStart(4, "0");
+    const m = cur[2].padStart(2, "0");
+    const d = cur[3].padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  return "";
 }
 
 function parseChineseNum(raw) {
@@ -534,7 +539,9 @@ function parseChineseNum(raw) {
  * Extract the LATEST explicit narrative day index (e.g. "第 5 天", "第十四日", "Day 12").
  */
 export function extractStoryDayNumber(text) {
-  const s = String(text || "");
+  const s = String(text || "")
+    .replace(/[「『“"][^」』”"\n]{1,240}[」』”"]/g, " ")
+    .trim();
   if (!s) return 0;
   let lastDay = 0;
   const cnRe = /第\s*([一二两三四五六七八九十百\d]{1,4})\s*[天日]/g;
@@ -583,11 +590,11 @@ export function parseElapsedDays(prevDateStr, nextDateStr, text = "", prevDayNum
   let maxDays = 0;
   const futureLeadRe = /(?:还有|只剩|再过|距离|预计|约定|限期|将在|将于|赶在|等到|直至|离)\s*$/;
   const patterns = [
-    { re: /半年(?:后|过去|以来|之后|没|未)/g, mult: 180, fixed: 1 },
-    { re: /([一二两三四五六七八九十\d]+)\s*年(?:后|过去|以来|之后|没|未)/g, mult: 365 },
-    { re: /([一二两三四五六七八九十\d]+)\s*个?月(?:后|过去|以来|之后|没|未)/g, mult: 30 },
-    { re: /([一二两三四五六七八九十\d]+)\s*(?:周|星期|礼拜)(?:后|过去|以来|之后|没|未)/g, mult: 7 },
-    { re: /([一二两三四五六七八九十\d]+)\s*(?:天|日)(?:后|过去|以来|之后|没|未)/g, mult: 1 },
+    { re: /半年(?:后|过去|之后)/g, mult: 180, fixed: 1 },
+    { re: /([一二两三四五六七八九十\d]+)\s*年(?:后|过去|之后)/g, mult: 365 },
+    { re: /([一二两三四五六七八九十\d]+)\s*个?月(?:后|过去|之后)/g, mult: 30 },
+    { re: /([一二两三四五六七八九十\d]+)\s*(?:周|星期|礼拜)(?:后|过去|之后)/g, mult: 7 },
+    { re: /([一二两三四五六七八九十\d]+)\s*(?:天|日)(?:后|过去|之后)/g, mult: 1 },
     { re: /(?:次日|第二天|翌日|隔天|一觉醒来)/g, mult: 1, fixed: 1 }
   ];
 

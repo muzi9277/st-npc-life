@@ -37,7 +37,7 @@ import {
   upsertWorldTrend
 } from "./livingWorld.js";
 import { describeRelationshipNuance } from "./relationship.js";
-import { normalizeAliases } from "./text.js";
+import { fastHash, normalizeAliases } from "./text.js";
 import { syncWorldbook } from "./worldbook.js";
 
 const POS_ORB_KEY = "npclife_v4_orb_pos";
@@ -51,19 +51,21 @@ const ENCOUNTER_FREQ_LEVELS = [
   { key: "high", label: "高", desc: "约 4~7 回合不规则喘息 · 更活跃的重逢、寻觅与敌对试探" }
 ];
 
-const GLOBE_SVG = `<svg class="nl4-globe-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+function renderGlobeSvg(gradId = "nl4GlobeBg") {
+  return `<svg class="nl4-globe-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs>
-    <radialGradient id="nl4GlobeBg" cx="35%" cy="30%" r="70%">
+    <radialGradient id="${gradId}" cx="35%" cy="30%" r="70%">
       <stop offset="0%" stop-color="#8be0ff"/>
       <stop offset="52%" stop-color="#2c84b8"/>
       <stop offset="100%" stop-color="#173a5e"/>
     </radialGradient>
   </defs>
-  <circle cx="16" cy="16" r="13" fill="url(#nl4GlobeBg)" stroke="#f3c57a" stroke-width="1.4"/>
+  <circle cx="16" cy="16" r="13" fill="url(#${gradId})" stroke="#f3c57a" stroke-width="1.4"/>
   <path d="M16 3C19.6 6.8 21.3 11.2 21.3 16C21.3 20.8 19.6 25.2 16 29M16 3C12.4 6.8 10.7 11.2 10.7 16C10.7 20.8 12.4 25.2 16 29" stroke="#e9f7ff" stroke-opacity="0.72" stroke-width="1.15"/>
   <path d="M3.6 16H28.4M5.4 10.2C9.2 11.5 22.8 11.5 26.6 10.2M5.4 21.8C9.2 20.5 22.8 20.5 26.6 21.8" stroke="#e9f7ff" stroke-opacity="0.72" stroke-width="1.15"/>
   <path d="M10.5 8.5C12.3 9.2 13.6 10.8 12.8 12.6C12 14.3 9.4 14.2 8.7 12.5C8.1 11 9.2 9.1 10.5 8.5ZM18.4 14.3C20.5 13.8 23.2 15.2 23.4 17.6C23.5 19.6 21.4 21.6 19.5 21.2C17.8 20.8 17.1 18.8 17.4 17.1C17.6 15.8 17.4 14.6 18.4 14.3Z" fill="#7ee0a8" fill-opacity="0.72"/>
 </svg>`;
+}
 
 function esc(val) {
   return String(val ?? "")
@@ -156,6 +158,7 @@ export function mountUi(host, engine) {
   const healTimers = [];
   let isOrbDragging = false;
   let clearArmedUntil = 0;
+  let clearArmTimer = null;
   const persistedOpenDetails = new Set();
   let theme = readJsonLS(THEME_KEY, "dark") === "light" ? "light" : "dark";
 
@@ -185,7 +188,7 @@ export function mountUi(host, engine) {
   orb.type = "button";
   orb.className = "nl4-orb";
   orb.title = `拖动移动 · 轻点开关 ${PLUGIN_NAME}`;
-  orb.innerHTML = `${GLOBE_SVG}<span class="nl4-orb-dot" id="nl4-orb-dot"></span>`;
+  orb.innerHTML = `${renderGlobeSvg("nl4GlobeOrb")}<span class="nl4-orb-dot" id="nl4-orb-dot"></span>`;
   root.appendChild(orb);
 
   // 1.5 Brief 3s Floating World Pulse Toast beside the Orb
@@ -643,10 +646,11 @@ export function mountUi(host, engine) {
 
   const renderTopbar = (_settings, chatState) => {
     const isMob = resolveLayout() === "mobile";
-    const isRunning = Boolean(busyText) || Boolean(engine.isBusy?.());
+    const isEngineRunning = Boolean(engine.isBusy?.());
+    const isAnyBusy = Boolean(busyText) || isEngineRunning;
     const sync = engine.getUpdateSyncStatus?.();
     let syncBadgeHtml = "";
-    if (!isRunning && sync && sync.latestAssistantFloor >= 0) {
+    if (!isEngineRunning && sync && sync.latestAssistantFloor >= 0) {
       if (sync.hasError) {
         syncBadgeHtml = ` · <span class="nl4-sync-error" title="${esc(sync.error || "更新失败")}">🔴 #${esc(sync.latestAssistantFloor)}失败</span>`;
       } else if (sync.state === "outdated") {
@@ -658,7 +662,7 @@ export function mountUi(host, engine) {
     return `
       <div class="nl4-topbar" title="按住标题栏自由拖动，双击居中复位">
         <div class="nl4-brand">
-          <div class="nl4-brand-globe">${GLOBE_SVG}</div>
+          <div class="nl4-brand-globe">${renderGlobeSvg("nl4GlobeTop")}</div>
           <div>
             <h2 class="nl4-title">${esc(PLUGIN_NAME)}</h2>
             <p class="nl4-subtitle">v${esc(VERSION)}${syncBadgeHtml}${chatState.storyTime ? ` · ${isMob ? "" : "剧情时间 "}${esc(chatState.storyTime)}` : isMob ? "" : " · 独立活世界引擎"}</p>
@@ -666,11 +670,11 @@ export function mountUi(host, engine) {
         </div>
         <div class="nl4-top-actions">
           ${
-            isRunning
+            isEngineRunning
               ? `<button type="button" class="nl4-btn nl4-btn-danger ${isMob ? "nl4-btn-sm" : ""}" data-act="stop-update" title="立即终止正在运行的更新（下轮更新会自动连同本楼一起补齐）">${isMob ? "⏹ 停止" : "⏹ 停止更新"}</button>`
-              : `<button type="button" class="nl4-btn nl4-btn-primary ${isMob ? "nl4-btn-sm" : ""}" data-act="run-now">${isMob ? "更新" : "立即更新"}</button>`
+              : `<button type="button" class="nl4-btn nl4-btn-primary ${isMob ? "nl4-btn-sm" : ""}" data-act="run-now" ${isAnyBusy ? "disabled" : ""}>${isMob ? "更新" : "立即更新"}</button>`
           }
-          <button type="button" class="nl4-btn nl4-btn-sm" data-act="run-core" title="只更新标为 ⭐ 核心的角色" ${isRunning ? "disabled" : ""}>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="run-core" title="只更新标为 ⭐ 核心的角色" ${isAnyBusy ? "disabled" : ""}>
             ${isMob ? "仅核心" : "⭐ 仅更核心"}
           </button>
           <button type="button" class="nl4-btn nl4-btn-sm" data-act="toggle-theme" title="切换墨砚/宣纸主题">${isMob ? (theme === "dark" ? "☀" : "🌙") : theme === "dark" ? "☀ 宣纸" : "🌙 墨砚"}</button>
@@ -728,6 +732,18 @@ export function mountUi(host, engine) {
         panel.contains(ae) &&
         (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)
     );
+  };
+
+  const hasUnsavedPanelDraft = () => {
+    if (editingNpc != null || editingEntry != null) return true;
+    for (const d of panel.querySelectorAll("details[data-details-id][open]")) {
+      for (const inp of d.querySelectorAll("input, textarea")) {
+        if (inp.type === "checkbox" || inp.type === "radio" || inp.type === "hidden" || inp.type === "number") continue;
+        if (inp.id === "nl4-sys-prompt-edit" && inp.dataset.dirty !== "true") continue;
+        if (String(inp.value || "").trim()) return true;
+      }
+    }
+    return false;
   };
 
   const refreshFootAndOrb = () => {
@@ -950,7 +966,11 @@ export function mountUi(host, engine) {
 
   const ensureEntryId = (item, prefix, idx) => {
     if (item && !item.id) {
-      item.id = `${prefix}_leg_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+      let sig = String(idx);
+      try {
+        sig = fastHash(JSON.stringify(item));
+      } catch {}
+      item.id = `${prefix}_leg_${idx}_${sig}`;
     }
     return String(item?.id || "");
   };
@@ -1276,7 +1296,7 @@ export function mountUi(host, engine) {
         ? livingNames.map((n) => renderRosterItem(n, false)).join("")
         : `<div class="nl4-muted" style="padding:8px 4px">${q ? "无匹配角色" : "暂无在世角色"}</div>`) +
       (deadNames.length
-        ? `<details class="nl4-roster-group" ${deadNames.includes(selectedNpc) || q ? "open" : ""}>
+        ? `<details class="nl4-roster-group" data-details-id="roster-deceased" ${deadNames.includes(selectedNpc) || q ? "open" : ""}>
             <summary>🕊️ 已故归档（${deadNames.length}）</summary>
             <div style="display:flex;flex-direction:column;gap:6px">
               ${deadNames.map((n) => renderRosterItem(n, true)).join("")}
@@ -1867,8 +1887,8 @@ export function mountUi(host, engine) {
           <div class="nl4-card-head">
             <h3 class="nl4-h3">⏳ 命运钟 & 🎭 幕后群像推演</h3>
             <div class="nl4-row-gap">
-              <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="run-arbiter" ${busyText ? "disabled" : ""} title="物理隔离主角正文，推演一幕离场人物生活与互动">🎭 推演一幕群像</button>
-              <button type="button" class="nl4-btn nl4-btn-sm" data-act="scan-clocks" ${busyText ? "disabled" : ""}>扫描世界书危机</button>
+              <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="run-arbiter" ${busyText || engine.isBusy?.() ? "disabled" : ""} title="物理隔离主角正文，推演一幕离场人物生活与互动">🎭 推演一幕群像</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="scan-clocks" ${busyText || engine.isBusy?.() ? "disabled" : ""}>扫描世界书危机</button>
             </div>
           </div>
           <div class="nl4-muted" style="margin-top:4px;font-size:12px">动态大事钟活跃槽位：${esc(activeDynCount)} / ${esc(maxDynCap)}（主线倒计时不限数量）${arbSummary ? ` ｜ 最近群像推演：${esc(arbSummary)}` : ""}</div>
@@ -1878,11 +1898,12 @@ export function mountUi(host, engine) {
             "add-clock",
             "添加命运钟",
             `<label>命运钟类型<select class="nl4-input" id="nl4-clk-scope">${renderOpts([["npc", "⏳ 单人危机（需填角色）"], ["world_main", "🌍 主线倒计时（不限数·不受安抚重置）"], ["world_dynamic", "🌍 动态大事钟（占动态槽）"]], "npc")}</select></label>
+             <label>阵营（世界钟可选）<select class="nl4-input" id="nl4-clk-faction">${renderOpts([["", "无 / 未指定"], ...CLOCK_FACTIONS.map((f) => [f, f])], "")}</select></label>
              <label>角色 / 发起方（世界钟可留空）<input class="nl4-input" id="nl4-clk-npc" placeholder="如：林霜"></label>
              <label>地点<input class="nl4-input" id="nl4-clk-loc" placeholder="如：公会大厅 / 地下室 / 医院"></label>
              <label>期限天数<input class="nl4-input" id="nl4-clk-days" type="number" min="1" value="14"></label>
-             <label class="nl4-span-2">危机 / 大事标题 *<input class="nl4-input" id="nl4-clk-title" placeholder="如：三日后讨伐出发 / 欠款到期"></label>
-             <label class="nl4-span-2">到期后果（单人危机）<select class="nl4-input" id="nl4-clk-outcome">${renderOpts(Object.entries(CLOCK_OUTCOMES).map(([k, v]) => [k, `${v.icon} ${v.label}`]), "dead")}</select></label>`,
+             <label>到期后果（单人危机）<select class="nl4-input" id="nl4-clk-outcome">${renderOpts(Object.entries(CLOCK_OUTCOMES).map(([k, v]) => [k, `${v.icon} ${v.label}`]), "dead")}</select></label>
+             <label class="nl4-span-2">危机 / 大事标题 *<input class="nl4-input" id="nl4-clk-title" placeholder="如：三日后讨伐出发 / 欠款到期"></label>`,
             "add-clock"
           )}
         </div>
@@ -2301,7 +2322,7 @@ export function mountUi(host, engine) {
         <div class="nl4-box">
           <div class="nl4-card-head">
             <h3 class="nl4-h3">🔌 独立副 API（严格隔离，绝不偷调主模型）</h3>
-            <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="test-api" ${busyText ? "disabled" : ""}>一键测试连通</button>
+            <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="test-api" ${busyText || engine.isBusy?.() ? "disabled" : ""}>一键测试连通</button>
           </div>
           <div class="nl4-profile-bar">
             <select class="nl4-input" data-api-profile-select aria-label="已保存接口配置">
@@ -2328,7 +2349,7 @@ export function mountUi(host, engine) {
             <label>模型名称 *
               <div class="nl4-row-gap" style="flex-wrap:nowrap">
                 <input class="nl4-input" list="nl4-model-datalist" data-api="model" value="${esc(api.model)}" placeholder="如：deepseek-chat / gemini-2.5-flash">
-                <button type="button" class="nl4-btn nl4-btn-sm" style="white-space:nowrap" data-act="fetch-models" ${busyText ? "disabled" : ""}>获取模型</button>
+                <button type="button" class="nl4-btn nl4-btn-sm" style="white-space:nowrap" data-act="fetch-models" ${busyText || engine.isBusy?.() ? "disabled" : ""}>获取模型</button>
               </div>
               <datalist id="nl4-model-datalist">
                 ${fetchedModels.map((m) => `<option value="${esc(m)}"></option>`).join("")}
@@ -2363,7 +2384,7 @@ export function mountUi(host, engine) {
             ${renderControlRow({ title: "请求超时秒数", desc: "超过设定秒数自动中止，避免后台卡死（15~300 秒，默认 180 秒）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="15" max="300" data-api="timeoutSec" value="${esc(api.timeoutSec)}">` })}
             ${renderToggleRow({ title: "浏览器直连副 API（推荐）", desc: "开启后直接请求上述端点（绝不经过酒馆主接口）；若遇跨域 CORS 拦截再关闭改走酒馆转发，且需新版酒馆助手支持 custom_api（旧版可能静默走主接口）", attrs: 'data-api="direct"', checked: api.direct !== false })}
           </div>
-          <details style="margin-top:8px">
+          <details style="margin-top:8px" data-details-id="api-compat">
             <summary class="nl4-muted" style="cursor:pointer">🛠️ 进阶兼容（关深度思考 / 附加请求体参数 / 温度开关）</summary>
             <div class="nl4-setting-list" style="margin-top:8px">
               ${renderToggleRow({ title: "发送温度参数（temperature）", desc: "遇推理模型或特殊中转站一发 temperature 就报 400 时可关闭", attrs: 'data-api="sendTemperature"', checked: api.sendTemperature !== false })}
@@ -2392,7 +2413,7 @@ export function mountUi(host, engine) {
             ${renderToggleRow({ title: "精简快跑提示词", desc: "约 1100 字高信噪比核心规则，更快更省 Token；关闭可切完整经典详规", attrs: 'data-setting="compactPrompt"', checked: settings.compactPrompt !== false })}
             ${renderToggleRow({ title: "启用 JSON 预填充（Prefill）", desc: "在请求末尾预填 { 引导模型直接出纯 JSON，减少废话与拒答", attrs: 'data-setting="prefillJson"', checked: settings.prefillJson === true })}
           </div>
-          <details style="margin-top:8px">
+          <details style="margin-top:8px" data-details-id="api-sysprompt">
             <summary class="nl4-muted" style="cursor:pointer">查看 / 自定义主系统提示词（当前：${settings.customSystemPrompt ? "已自定义" : settings.compactPrompt !== false ? "内置精简版" : "内置完整经典版"}）</summary>
             <textarea class="nl4-textarea" id="nl4-sys-prompt-edit" rows="8" style="margin-top:6px">${esc(getEffectiveSystemPrompt(settings))}</textarea>
             <div class="nl4-row-gap" style="margin-top:6px">
@@ -2551,7 +2572,7 @@ export function mountUi(host, engine) {
               </select>`
             })}
           </div>
-          <details style="margin-top:10px">
+          <details style="margin-top:10px" data-details-id="settings-inj-preview">
             <summary class="nl4-muted" style="cursor:pointer">👁️ 预览当前注入给主模型的内容（总计约 ${esc(preview?.totalTokens || 0)} Token）</summary>
             <div style="margin-top:6px;display:flex;flex-direction:column;gap:6px">
               <div class="nl4-muted"><b>通道 A · 世界书条目：</b>${preview?.worldbookActive ? "已启用" : "未启用（已走通道 B1 原生兜底）"}</div>
@@ -2660,7 +2681,7 @@ export function mountUi(host, engine) {
                 ${renderToggleRow({ title: "正文危机自动挂命运钟（0 额外请求）", desc: "正文出现限时危机或全局倒计时时由主更新顺带收录", attrs: 'data-lw="autoCreateClocksFromProse"', checked: lw.autoCreateClocksFromProse !== false })}
                 ${renderControlRow({ title: "动态大事钟同时活跃上限", desc: "世界书/手动主线倒计时不限数；此项限制角色自主产出的动态大事钟上限", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw="maxDynamicWorldClocks" value="${esc(lw.maxDynamicWorldClocks ?? 1)}">` })}
                 ${renderToggleRow({ title: "自动增量扫描世界书危机", desc: "增量提取世界书里的潜伏命运钟（默认关，可去活世界页手动扫）", attrs: 'data-lw="autoScanWorldbook"', checked: lw.autoScanWorldbook })}
-                <details style="margin-top:6px">
+                <details style="margin-top:6px" data-details-id="settings-isolated-legacy">
                   <summary class="nl4-muted" style="cursor:pointer">🧪 旧版实验项：按角色隔离侧写（已由上方群像推演替代，默认关）</summary>
                   <div class="nl4-setting-list" style="margin-top:6px">
                     ${renderControlRow({
@@ -2752,7 +2773,7 @@ export function mountUi(host, engine) {
           <div class="nl4-bar">
             <button type="button" class="nl4-btn nl4-btn-sm" data-act="export-chat">导出当前聊天档案 JSON</button>
             <button type="button" class="nl4-btn nl4-btn-sm" data-act="import-chat">导入聊天档案 JSON</button>
-            <button type="button" class="nl4-btn nl4-btn-sm" data-act="check-update" ${busyText ? "disabled" : ""}>检查线上新版</button>
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="check-update" ${busyText || engine.isBusy?.() ? "disabled" : ""}>检查线上新版</button>
             <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="clear-chat">${Date.now() <= clearArmedUntil ? "再点一次确认清空（4秒内）" : "清空当前聊天 NPC 数据"}</button>
           </div>
           <input type="file" id="nl4-import-file" accept=".json,application/json" class="nl4-hidden">
@@ -3022,12 +3043,20 @@ export function mountUi(host, engine) {
         else fields[k] = el.value;
       }
       const promiseList = [];
-      let nextPId = 1;
+      let maxExistingPId = 0;
+      for (const row of box.querySelectorAll(".nl4-promise-row")) {
+        const rawPid = Number(String(row.dataset.promiseId || "").trim());
+        if (Number.isSafeInteger(rawPid) && rawPid > maxExistingPId) maxExistingPId = rawPid;
+      }
+      let nextPId = maxExistingPId + 1;
       for (const row of box.querySelectorAll(".nl4-promise-row")) {
         const content = row.querySelector('[data-p-field="内容"]')?.value?.trim() || "";
         if (!content) continue;
-        const pid = String(row.dataset.promiseId || "").trim() || String(nextPId);
-        nextPId++;
+        let pid = String(row.dataset.promiseId || "").trim();
+        if (!pid) {
+          pid = String(nextPId);
+          nextPId++;
+        }
         promiseList.push({
           编号: pid,
           状态: row.querySelector('[data-p-field="状态"]')?.value || "进行中",
@@ -3199,76 +3228,85 @@ export function mountUi(host, engine) {
       const owner = panel.querySelector("#nl4-ec-owner")?.value?.trim() || "";
       if (kind === "npc" && !owner) return notify("warn", "角色心底旧印请填写归属角色名");
       const chatState = engine.getChatState();
-      if (!Array.isArray(chatState.world.echoes)) chatState.world.echoes = [];
-      chatState.world.echoes.unshift(
-        normalizeEcho(
-          {
-            kind,
-            owner,
-            originCause,
-            currentForm: panel.querySelector("#nl4-ec-form")?.value?.trim() || originCause,
-            triggers: panel.querySelector("#nl4-ec-triggers")?.value?.trim() || "",
-            location: panel.querySelector("#nl4-ec-loc")?.value?.trim() || "",
-            stage: "dormant",
-            revealed: false
-          },
-          { storyTime: chatState.storyTime || "", floor: Math.max(0, chatState.lastProcessedFloor || 0) }
-        )
+      const newEcho = normalizeEcho(
+        {
+          kind,
+          owner,
+          originCause,
+          currentForm: panel.querySelector("#nl4-ec-form")?.value?.trim() || originCause,
+          triggers: panel.querySelector("#nl4-ec-triggers")?.value?.trim() || "",
+          location: panel.querySelector("#nl4-ec-loc")?.value?.trim() || "",
+          stage: "dormant",
+          revealed: false
+        },
+        { storyTime: chatState.storyTime || "", floor: Math.max(0, chatState.lastProcessedFloor || 0) }
       );
-      await engine.persistState(null, false);
+      await engine.mutateWorldAndSync((cs) => {
+        if (!Array.isArray(cs.world.echoes)) cs.world.echoes = [];
+        cs.world.echoes.unshift(structuredClone(newEcho));
+      }, { syncWb: false });
       notify("success", "已埋下延时因果 / 心底旧印");
       return;
     }
     if (act === "resolve-echo") {
-      const e = (engine.getChatState().world.echoes || []).find((x) => x && x.id === actBtn.dataset.id);
-      if (e) {
-        e.stage = "resolved";
-        e.revealed = true;
-        await engine.persistState(null, false);
-      }
+      const echoId = actBtn.dataset.id;
+      await engine.mutateWorldAndSync((cs) => {
+        const e = (cs.world.echoes || []).find((x) => x && x.id === echoId);
+        if (e) {
+          e.stage = "resolved";
+          e.revealed = true;
+        }
+      }, { syncWb: false });
       return;
     }
 
     if (act === "add-trend") {
       const content = panel.querySelector("#nl4-tr-content")?.value?.trim();
       if (!content) return notify("warn", "请填写活世界事件内容");
-      upsertWorldTrend(engine.getChatState(), {
+      const trendId = `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      const trendInput = {
+        id: trendId,
         title: panel.querySelector("#nl4-tr-title")?.value?.trim() || "",
         location: panel.querySelector("#nl4-tr-loc")?.value?.trim() || "全域",
         stage: panel.querySelector("#nl4-tr-stage")?.value || "发酵",
         visibility: panel.querySelector("#nl4-tr-vis")?.value || "公开",
         origin: "manual",
         content
-      });
-      await engine.persistState(null, false);
+      };
+      await engine.mutateWorldAndSync((cs) => {
+        upsertWorldTrend(cs, trendInput);
+      }, { syncWb: false });
       notify("success", "已添加活世界事件");
       return;
     }
     if (act === "advance-trend") {
-      const t = (engine.getChatState().world.trends || []).find((x) => x && x.id === actBtn.dataset.id);
-      if (t) {
-        const curIdx = WORLD_EVENT_STAGES.indexOf(t.stage || "发酵");
-        if (t.status === "settled") return;
-        if (curIdx >= WORLD_EVENT_STAGES.length - 1) {
-          t.status = "settled";
-          t.stage = "尾声";
-          if (!t.fallout) t.fallout = "此事已顺势收尾";
-        } else {
-          t.stage = WORLD_EVENT_STAGES[Math.max(0, curIdx) + 1];
+      const trendId = actBtn.dataset.id;
+      await engine.mutateWorldAndSync((cs) => {
+        const t = (cs.world.trends || []).find((x) => x && x.id === trendId);
+        if (t && t.status !== "settled") {
+          const curIdx = WORLD_EVENT_STAGES.indexOf(t.stage || "发酵");
+          if (curIdx >= WORLD_EVENT_STAGES.length - 1) {
+            t.status = "settled";
+            t.stage = "尾声";
+            if (!t.fallout) t.fallout = "此事已顺势收尾";
+          } else {
+            t.stage = WORLD_EVENT_STAGES[Math.max(0, curIdx) + 1];
+          }
+          t.stageRounds = 0;
         }
-        t.stageRounds = 0;
-        await engine.persistState(null, false);
-      }
+      }, { syncWb: false });
       return;
     }
     if (act === "settle-trend") {
-      const t = (engine.getChatState().world.trends || []).find((x) => x.id === actBtn.dataset.id);
-      if (t) {
-        t.status = t.status === "active" ? "settled" : "active";
-        if (t.status === "settled") t.stage = "尾声";
-        t.stageRounds = 0;
-        await engine.persistState(null, false);
-      }
+      const trendId = actBtn.dataset.id;
+      await engine.mutateWorldAndSync((cs) => {
+        const t = (cs.world.trends || []).find((x) => x && x.id === trendId);
+        if (t) {
+          t.status = t.status === "active" ? "settled" : "active";
+          if (t.status === "settled") t.stage = "尾声";
+          t.stageRounds = 0;
+        }
+      }, { syncWb: false });
       return;
     }
 
@@ -3277,19 +3315,20 @@ export function mountUi(host, engine) {
       const fact = panel.querySelector("#nl4-kn-fact")?.value?.trim();
       const source = panel.querySelector("#nl4-kn-source")?.value || "witness";
       if (!npc || !fact) return notify("warn", "请填写知情角色与已知事实");
-      const chatState = engine.getChatState();
-      if (!chatState.world.ledger) chatState.world.ledger = { knows: [], events: [] };
-      if (!Array.isArray(chatState.world.ledger.knows)) chatState.world.ledger.knows = [];
-      chatState.world.ledger.knows.push({
+      const knowEntry = {
         id: `kn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         npc,
         fact,
         source,
         status: "active",
-        storyTime: chatState.storyTime || ""
-      });
-      trimLedger(chatState);
-      await engine.persistState(null, false);
+        storyTime: engine.getChatState().storyTime || ""
+      };
+      await engine.mutateWorldAndSync((cs) => {
+        if (!cs.world.ledger) cs.world.ledger = { knows: [], events: [] };
+        if (!Array.isArray(cs.world.ledger.knows)) cs.world.ledger.knows = [];
+        cs.world.ledger.knows.push({ ...knowEntry });
+        trimLedger(cs);
+      }, { syncWb: false });
       notify("success", `已为「${npc}」添加知情记录`);
       return;
     }
@@ -3297,12 +3336,10 @@ export function mountUi(host, engine) {
     if (act === "add-rumor") {
       const content = panel.querySelector("#nl4-rm-content")?.value?.trim();
       if (!content) return notify("warn", "请填写传闻内容");
-      const chatState = engine.getChatState();
       const originNpc = panel.querySelector("#nl4-rm-origin")?.value?.trim() || "";
       const location = panel.querySelector("#nl4-rm-loc")?.value?.trim() || "";
       const isSecret = Boolean(panel.querySelector("#nl4-rm-secret")?.checked);
-      if (!Array.isArray(chatState.world.rumors)) chatState.world.rumors = [];
-      chatState.world.rumors.push({
+      const rumorEntry = {
         id: `rm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         originNpc,
         location,
@@ -3312,11 +3349,14 @@ export function mountUi(host, engine) {
         hops: 0,
         heardBy: originNpc ? [originNpc] : [],
         createdAt: Date.now()
-      });
-      if (chatState.world.rumors.length > MAX_RUMORS) {
-        chatState.world.rumors = chatState.world.rumors.slice(-MAX_RUMORS);
-      }
-      await engine.persistState(null, false);
+      };
+      await engine.mutateWorldAndSync((cs) => {
+        if (!Array.isArray(cs.world.rumors)) cs.world.rumors = [];
+        cs.world.rumors.push({ ...rumorEntry, heardBy: [...rumorEntry.heardBy] });
+        if (cs.world.rumors.length > MAX_RUMORS) {
+          cs.world.rumors = cs.world.rumors.slice(-MAX_RUMORS);
+        }
+      }, { syncWb: false });
       notify("success", "已添加传闻");
       return;
     }
@@ -3326,9 +3366,8 @@ export function mountUi(host, engine) {
       const title = panel.querySelector("#nl4-arc-title")?.value?.trim();
       if (!npc || !title) return notify("warn", "请填写核心角色与支线标题");
       const chatState = engine.getChatState();
-      if (!Array.isArray(chatState.world.arcs)) chatState.world.arcs = [];
       const totalSteps = Math.max(1, Math.min(8, Math.round(Number(panel.querySelector("#nl4-arc-steps")?.value) || 3)));
-      chatState.world.arcs.unshift({
+      const newArc = {
         id: `arc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         npc,
         partner: panel.querySelector("#nl4-arc-partner")?.value?.trim() || "",
@@ -3345,8 +3384,11 @@ export function mountUi(host, engine) {
         startedFloor: Math.max(0, chatState.lastProcessedFloor || 0),
         lastStepFloor: Math.max(0, chatState.lastProcessedFloor || 0),
         lastStoryTime: chatState.storyTime || ""
-      });
-      await engine.persistState(null, false);
+      };
+      await engine.mutateWorldAndSync((cs) => {
+        if (!Array.isArray(cs.world.arcs)) cs.world.arcs = [];
+        cs.world.arcs.unshift({ ...newArc });
+      }, { syncWb: false });
       notify("success", `已添加支线「${title}」`);
       return;
     }
@@ -3356,8 +3398,7 @@ export function mountUi(host, engine) {
       const npcB = panel.querySelector("#nl4-rel-b")?.value?.trim();
       if (!npcA || !npcB || npcA === npcB) return notify("warn", "请填写两位不同的角色名");
       const chatState = engine.getChatState();
-      if (!Array.isArray(chatState.world.relations)) chatState.world.relations = [];
-      chatState.world.relations.unshift({
+      const newRel = {
         id: `rel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         npcs: [npcA, npcB],
         tag: panel.querySelector("#nl4-rel-tag")?.value?.trim().slice(0, 12) || "关联",
@@ -3365,11 +3406,14 @@ export function mountUi(host, engine) {
         secretTo: panel.querySelector("#nl4-rel-secret")?.value?.trim() || "",
         updatedFloor: Math.max(0, chatState.lastProcessedFloor || 0),
         storyTime: chatState.storyTime || ""
-      });
-      if (chatState.world.relations.length > MAX_RELATIONS) {
-        chatState.world.relations = chatState.world.relations.slice(0, MAX_RELATIONS);
-      }
-      await engine.persistState(null, false);
+      };
+      await engine.mutateWorldAndSync((cs) => {
+        if (!Array.isArray(cs.world.relations)) cs.world.relations = [];
+        cs.world.relations.unshift({ ...newRel, npcs: [...newRel.npcs] });
+        if (cs.world.relations.length > MAX_RELATIONS) {
+          cs.world.relations = cs.world.relations.slice(0, MAX_RELATIONS);
+        }
+      }, { syncWb: false });
       notify("success", `已添加关系「${npcA} × ${npcB}」`);
       return;
     }
@@ -3387,9 +3431,8 @@ export function mountUi(host, engine) {
       if (npcsList.length < 2) return notify("warn", "请至少填写 2 位参与角色（用顿号或逗号分隔）");
       if (!summary) return notify("warn", "请填写事件经过");
       const chatState = engine.getChatState();
-      if (!Array.isArray(chatState.world.interactions)) chatState.world.interactions = [];
       const vis = panel.querySelector("#nl4-ix-vis")?.value === "oneway" ? "oneway" : "mutual";
-      chatState.world.interactions.unshift({
+      const newIx = {
         id: `ix_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         kind: panel.querySelector("#nl4-ix-kind")?.value || "互动",
         npcs: npcsList,
@@ -3401,11 +3444,14 @@ export function mountUi(host, engine) {
         awareNpcs: vis === "oneway" ? [npcsList[0]] : [...npcsList],
         storyTime: chatState.storyTime || "",
         createdAt: Date.now()
-      });
-      if (chatState.world.interactions.length > MAX_INTERACTIONS) {
-        chatState.world.interactions = chatState.world.interactions.slice(0, MAX_INTERACTIONS);
-      }
-      await engine.persistState(null, false);
+      };
+      await engine.mutateWorldAndSync((cs) => {
+        if (!Array.isArray(cs.world.interactions)) cs.world.interactions = [];
+        cs.world.interactions.unshift({ ...newIx, npcs: [...newIx.npcs], awareNpcs: [...newIx.awareNpcs], surfacedBy: [] });
+        if (cs.world.interactions.length > MAX_INTERACTIONS) {
+          cs.world.interactions = cs.world.interactions.slice(0, MAX_INTERACTIONS);
+        }
+      }, { syncWb: false });
       notify("success", "已添加幕后交互");
       return;
     }
@@ -3419,23 +3465,24 @@ export function mountUi(host, engine) {
       const title = panel.querySelector("#nl4-clk-title")?.value?.trim();
       if (!title) return notify("warn", "请填写危机或事件标题");
       if (!isWorld && !npc) return notify("warn", "单人危机命运钟请填写角色名");
-      const res = addClockWithRules(
-        engine.getChatState(),
-        {
-          scope: isWorld ? "world" : "npc",
-          origin,
-          faction,
-          npc,
-          location: panel.querySelector("#nl4-clk-loc")?.value?.trim() || "",
-          title,
-          deadlineDays: Number(panel.querySelector("#nl4-clk-days")?.value) || 14,
-          outcome: isWorld ? "world_event" : panel.querySelector("#nl4-clk-outcome")?.value || "dead"
-        },
-        engine.getSettings(),
-        { defaultOrigin: origin, forceAdd: true }
-      );
-      if (!res.added) return notify("warn", "未能添加命运钟（可能与现有钟重名）");
-      await engine.persistState(null, false);
+      const clkPayload = {
+        id: `clk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        scope: isWorld ? "world" : "npc",
+        origin,
+        faction,
+        npc,
+        location: panel.querySelector("#nl4-clk-loc")?.value?.trim() || "",
+        title,
+        deadlineDays: Number(panel.querySelector("#nl4-clk-days")?.value) || 14,
+        outcome: isWorld ? "world_event" : panel.querySelector("#nl4-clk-outcome")?.value || "dead"
+      };
+      const curSettings = engine.getSettings();
+      let addedOk = false;
+      await engine.mutateWorldAndSync((cs) => {
+        const res = addClockWithRules(cs, clkPayload, curSettings, { defaultOrigin: origin, forceAdd: true });
+        if (res.added) addedOk = true;
+      }, { syncWb: false });
+      if (!addedOk) return notify("warn", "未能添加命运钟（可能与现有钟重名）");
       notify("success", isWorld ? `已添加世界命运钟「${title}」` : `已为「${npc}」添加命运钟`);
       return;
     }
@@ -3469,25 +3516,27 @@ export function mountUi(host, engine) {
     }
 
     if (act === "revive-clock") {
-      reviveOrUndoClock(engine.getChatState(), actBtn.dataset.id);
-      await engine.persistState(null, true);
+      const clkId = actBtn.dataset.id;
+      await engine.mutateWorldAndSync((cs) => {
+        reviveOrUndoClock(cs, clkId);
+      }, { syncWb: true });
       notify("success", "已复活并重置该命运钟");
       return;
     }
     if (act === "toggle-clock") {
-      const clk = engine.getChatState().world.clocks.find((c) => c.id === actBtn.dataset.id);
-      if (clk) {
-        clk.status = clk.status === "paused" ? "active" : "paused";
-        await engine.persistState(null, false);
-      }
+      const clkId = actBtn.dataset.id;
+      await engine.mutateWorldAndSync((cs) => {
+        const clk = cs.world.clocks.find((c) => c.id === clkId);
+        if (clk) clk.status = clk.status === "paused" ? "active" : "paused";
+      }, { syncWb: false });
       return;
     }
     if (act === "resolve-clock") {
-      const clk = engine.getChatState().world.clocks.find((c) => c.id === actBtn.dataset.id);
-      if (clk) {
-        clk.status = "resolved";
-        await engine.persistState(null, false);
-      }
+      const clkId = actBtn.dataset.id;
+      await engine.mutateWorldAndSync((cs) => {
+        const clk = cs.world.clocks.find((c) => c.id === clkId);
+        if (clk) clk.status = "resolved";
+      }, { syncWb: false });
       return;
     }
 
@@ -3508,14 +3557,17 @@ export function mountUi(host, engine) {
     }
 
     if (act === "close-arc") {
-      const arcs = engine.getChatState().world?.arcs || [];
-      const target = arcs.find((a) => a && a.id === actBtn.dataset.id);
-      if (target) {
-        target.status = "done";
-        target.surfacedOnStage = true;
-        await engine.persistState(null, false);
-        notify("info", `已结束支线「${target.title || target.npc}」`);
-      }
+      const arcId = actBtn.dataset.id;
+      let arcLabel = "";
+      await engine.mutateWorldAndSync((cs) => {
+        const target = (cs.world?.arcs || []).find((a) => a && a.id === arcId);
+        if (target) {
+          target.status = "done";
+          target.surfacedOnStage = true;
+          arcLabel = target.title || target.npc || "";
+        }
+      }, { syncWb: false });
+      if (arcLabel) notify("info", `已结束支线「${arcLabel}」`);
       return;
     }
 
@@ -3722,8 +3774,21 @@ export function mountUi(host, engine) {
       if (Date.now() > clearArmedUntil) {
         clearArmedUntil = Date.now() + 4000;
         actBtn.textContent = "再点一次确认清空（4秒内）";
+        if (clearArmTimer) clearTimeout(clearArmTimer);
+        clearArmTimer = setTimeout(() => {
+          clearArmTimer = null;
+          if (Date.now() >= clearArmedUntil) {
+            clearArmedUntil = 0;
+            const btn = panel.querySelector('[data-act="clear-chat"]');
+            if (btn) btn.textContent = "清空当前聊天 NPC 数据";
+          }
+        }, 4050);
         notify("warn", "再点一次才会清空当前聊天的全部 NPC 档案（4 秒内有效）");
         return;
+      }
+      if (clearArmTimer) {
+        clearTimeout(clearArmTimer);
+        clearArmTimer = null;
       }
       clearArmedUntil = 0;
       await engine.clearCurrentChat();
@@ -3737,6 +3802,9 @@ export function mountUi(host, engine) {
 
   // Live roster search filter & gradient slider preview without losing focus or breaking transition
   panel.addEventListener("input", (e) => {
+    if (e.target.id === "nl4-sys-prompt-edit") {
+      e.target.dataset.dirty = "true";
+    }
     if (e.target.dataset?.lwFreqSlider != null) {
       const idx = Math.max(0, Math.min(3, Math.round(Number(e.target.value) || 0)));
       syncRangeTrackVisual(e.target, idx, 0, 3, FREQ_SLIDER_GRADS, FREQ_KNOB_COLORS);
@@ -3816,8 +3884,12 @@ export function mountUi(host, engine) {
         return s;
       };
       if (el.type === "checkbox") {
-        updateSettingsSilently(fn);
-        refreshPresetCardHighlight();
+        if (k === "compactPrompt") {
+          engine.updateSettings(fn);
+        } else {
+          updateSettingsSilently(fn);
+          refreshPresetCardHighlight();
+        }
       } else {
         engine.updateSettings(fn);
       }
@@ -3911,9 +3983,14 @@ export function mountUi(host, engine) {
         return s;
       };
       if (el.type === "checkbox") {
-        updateSettingsSilently(fn);
-        refreshPresetCardHighlight();
-        scheduleDeferredPersist(k === "detailStatusFields");
+        if (k === "godView" || k === "stageInjectEnabled") {
+          engine.updateSettings(fn);
+          scheduleDeferredPersist(false);
+        } else {
+          updateSettingsSilently(fn);
+          refreshPresetCardHighlight();
+          scheduleDeferredPersist(k === "detailStatusFields");
+        }
       } else if (el.tagName === "SELECT") {
         engine.updateSettings(fn);
         await engine.persistState(null, false).catch(() => {});
@@ -4039,7 +4116,7 @@ export function mountUi(host, engine) {
 
   const unsub = engine.subscribe(() => {
     if (suppressSubRender) return;
-    if (isOpen && isPanelTextInputFocused()) {
+    if (isOpen && (isPanelTextInputFocused() || hasUnsavedPanelDraft())) {
       pendingDeferredRender = true;
       refreshFootAndOrb();
       return;
@@ -4052,7 +4129,7 @@ export function mountUi(host, engine) {
     if (focusOutTimer) clearTimeout(focusOutTimer);
     focusOutTimer = setTimeout(() => {
       focusOutTimer = null;
-      if (pendingDeferredRender && !isPanelTextInputFocused()) {
+      if (pendingDeferredRender && !isPanelTextInputFocused() && !hasUnsavedPanelDraft()) {
         pendingDeferredRender = false;
         render();
       }
@@ -4105,6 +4182,10 @@ export function mountUi(host, engine) {
       if (deferredPersistTimer) {
         clearTimeout(deferredPersistTimer);
         deferredPersistTimer = null;
+      }
+      if (clearArmTimer) {
+        clearTimeout(clearArmTimer);
+        clearArmTimer = null;
       }
       while (healTimers.length) {
         clearTimeout(healTimers.pop());

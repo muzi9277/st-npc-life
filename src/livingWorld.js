@@ -2621,7 +2621,7 @@ export function applyWorldEventUpdates(
   chatState,
   rawEvents = [],
   rawLegacyTrends = [],
-  { floorId = 0, storyTime = "", settings = null, createdHintSeed = "" } = {}
+  { floorId = 0, storyTime = "", settings = null, createdHintSeed = "", skipIdleAdvance = false } = {}
 ) {
   if (!chatState?.world) return { created: 0, updated: 0, settled: 0 };
   if (!Array.isArray(chatState.world.trends)) chatState.world.trends = [];
@@ -2728,22 +2728,24 @@ export function applyWorldEventUpdates(
   }
 
   // Advance stall counters on untouched active events & auto-settle stale epilogues
-  for (const ev of chatState.world.trends) {
-    if (!ev || ev.status !== "active" || touchedIds.has(ev.id)) continue;
-    ev.stageRounds = (Number(ev.stageRounds) || 0) + 1;
-    if ((ev.stage === "尾声" && ev.stageRounds >= 2) || ev.stageRounds >= 7) {
-      ev.status = "settled";
-      ev.stage = "尾声";
-      ev.settledFloor = safeFloor;
-      if (!ev.fallout) ev.fallout = "风头渐过，此事暂告一段落";
-      settledEvents.push(ev);
+  if (!skipIdleAdvance) {
+    for (const ev of chatState.world.trends) {
+      if (!ev || ev.status !== "active" || touchedIds.has(ev.id)) continue;
+      ev.stageRounds = (Number(ev.stageRounds) || 0) + 1;
+      if ((ev.stage === "尾声" && ev.stageRounds >= 2) || ev.stageRounds >= 7) {
+        ev.status = "settled";
+        ev.stage = "尾声";
+        ev.settledFloor = safeFloor;
+        if (!ev.fallout) ev.fallout = "风头渐过，此事暂告一段落";
+        settledEvents.push(ev);
+      }
     }
-  }
 
-  if (touchedIds.size === 0) {
-    meta.quietTurns = (Number(meta.quietTurns) || 0) + 1;
-  } else {
-    meta.quietTurns = 0;
+    if (touchedIds.size === 0) {
+      meta.quietTurns = (Number(meta.quietTurns) || 0) + 1;
+    } else {
+      meta.quietTurns = 0;
+    }
   }
 
   // Cascade effects while strictly guarding hidden ("暗流") events
@@ -4387,9 +4389,15 @@ export function applyArcUpdatesAndEffects(
  * Build a strictly isolated packet for a single NPC (only their own card + their own known facts!).
  * Off-stage NPCs NEVER receive latest story text involving the player.
  */
-export function buildIsolatedNpcPacket(chatState, npcName, latestReply, isInScene) {
+export function buildIsolatedNpcPacket(chatState, npcName, latestReply, isInScene, settings = null) {
   const card = chatState.npcs?.[npcName];
   if (!card) return null;
+  const safeCard = stripInternalCardFields(card, {
+    slim: settings?.cost?.tokenSlimMode !== false,
+    keepTier: false,
+    stripDetailFields: settings?.livingWorld?.detailStatusFields !== true
+  });
+  const safeReply = latestReply ? stripEjsTemplates(extractNarrativeForPresence(latestReply)) : "";
   const myKnows = (chatState.world.ledger.knows || [])
     .filter((k) => knowsAppliesToNpc(k, npcName) && k.status !== "done")
     .slice(-10)
@@ -4397,19 +4405,19 @@ export function buildIsolatedNpcPacket(chatState, npcName, latestReply, isInScen
 
   const lines = [
     `你现在只负责推演角色「${npcName}」的幕后生活。严格遵守防全知：你只能依据下方该角色自己的档案与已知信息推演，严禁知晓其他角色或主角未告知的事。`,
-    `【角色档案】${JSON.stringify(card)}`,
+    `【角色档案】${JSON.stringify(safeCard)}`,
     myKnows.length ? `【该角色已知信息】\n${myKnows.join("\n")}` : "【该角色已知信息】（暂无额外传闻）"
   ];
   if (chatState.storyTime) lines.push(`【当前剧情时间】${chatState.storyTime}`);
-  if (isInScene && latestReply) {
-    lines.push(`【该角色在场的最新正文】\n${latestReply}`);
+  if (isInScene && safeReply) {
+    lines.push(`【该角色在场的最新正文】\n${safeReply}`);
   } else {
     lines.push("【状态说明】该角色本轮未与主角同场景，请仅根据其自身日程、心事与目标自然推进幕后生活。");
   }
   lines.push(
     '只输出严格 JSON（不含 Markdown 围栏外的文字）：{"位置":"...","当前在做":"...","当前状态":"...","心事":"...","接下来想做":"...","近期关键事件":"..."}'
   );
-  return lines.join("\n\n");
+  return stripEjsTemplates(lines.join("\n\n"));
 }
 
 /**
@@ -4464,7 +4472,7 @@ export async function runIsolatedNpcUpdates(host, chatState, settings, latestRep
       if (budgetExhausted) break;
 
       const isIn = inSceneSet.has(name);
-      const packet = buildIsolatedNpcPacket(chatState, name, latestReply, isIn);
+      const packet = buildIsolatedNpcPacket(chatState, name, narrativeReply, isIn, settings);
       if (!packet) continue;
 
       if (opts.signal?.aborted) break;
@@ -4497,10 +4505,16 @@ export async function runIsolatedNpcUpdates(host, chatState, settings, latestRep
       const card = chatState.npcs[name];
       if (!card) continue;
 
-      for (const k of ["位置", "当前在做", "当前状态", "生活状态", "心事", "当前目标", "接下来想做", "近期关键事件"]) {
+      for (const k of ["位置", "当前在做", "当前状态", "生活状态", "心事", "当前目标", "接下来想做"]) {
         if (typeof patch[k] === "string" && patch[k].trim()) {
           card[k] = patch[k].trim();
         }
+      }
+      if (typeof patch["近期关键事件"] === "string" && patch["近期关键事件"].trim()) {
+        card["近期关键事件"] = mergeArbiterKeyEvents(card["近期关键事件"], patch["近期关键事件"]);
+      }
+      if (Number.isSafeInteger(Number(opts.currentFloor))) {
+        card.lastUpdatedFloor = Number(opts.currentFloor);
       }
       updated.push(name);
     }
@@ -4515,13 +4529,12 @@ export async function runIsolatedNpcUpdates(host, chatState, settings, latestRep
  * in-scene NPCs + pinned encounter + pending queue + this turn's encounter candidate (anti-blank guard!).
  */
 export function resolveMainTableFocusNames(chatState, settings, recentText = "", opts = {}) {
-  const focus = new Set(
-    resolveEffectiveInScene(chatState, recentText, {
-      latestUserText: opts.latestUserText || "",
-      currentFloor: opts.currentFloor ?? null,
-      includeUserMention: Boolean(opts.latestUserText)
-    })
-  );
+  const inSceneList = resolveEffectiveInScene(chatState, recentText, {
+    latestUserText: opts.latestUserText || "",
+    currentFloor: opts.currentFloor ?? null,
+    includeUserMention: Boolean(opts.latestUserText)
+  });
+  const focus = new Set(inSceneList);
   const pinned = String(chatState?.world?.encounterMeta?.pinnedNpc || "").trim();
   if (pinned && chatState?.npcs?.[pinned] && chatState.npcs[pinned].tracked !== false && !isDeceased(chatState, pinned)) {
     focus.add(pinned);
@@ -4535,7 +4548,7 @@ export function resolveMainTableFocusNames(chatState, settings, recentText = "",
     const cand = selectBestEncounterCandidate(chatState, settings, {
       recentReply: recentText,
       latestUserText: opts.latestUserText || "",
-      inSceneNames: Array.from(focus),
+      inSceneNames: inSceneList,
       currentFloor: opts.currentFloor ?? 0,
       playerLocation: chatState?.playerLocation || ""
     });
@@ -4566,20 +4579,33 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
   }
 
   if (settings.livingWorld?.enabled) {
-    const clockBlock = buildClockMainDirectives(chatState);
+    const stageDedup = opts.stageDedup && typeof opts.stageDedup === "object" ? opts.stageDedup : null;
+    const dedupEventIds = new Set(Array.isArray(stageDedup?.eventIds) ? stageDedup.eventIds.filter(Boolean) : []);
+    const dedupWorldClockIds = Array.isArray(stageDedup?.worldClockIds) ? stageDedup.worldClockIds.filter(Boolean) : [];
+    const dedupInteractionIds = new Set(Array.isArray(stageDedup?.interactionIds) ? stageDedup.interactionIds.filter(Boolean) : []);
+    const dedupRumorIds = new Set(Array.isArray(stageDedup?.rumorIds) ? stageDedup.rumorIds.filter(Boolean) : []);
+    const dedupRumorContents = Array.isArray(stageDedup?.rumorContents)
+      ? stageDedup.rumorContents.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+
+    const clockBlock = buildClockMainDirectives(chatState, {
+      excludeWorldClockIds: dedupWorldClockIds,
+      currentFloor: opts.currentFloor ?? -1
+    });
     if (clockBlock) sections.push(clockBlock);
 
     if (settings.livingWorld?.worldTrendsEnabled !== false) {
       const curFloor = Number.isFinite(Number(opts.currentFloor)) ? Number(opts.currentFloor) : 0;
       const allTrends = Array.isArray(chatState.world?.trends) ? chatState.world.trends : [];
       const publicActive = allTrends
-        .filter((t) => t && t.status === "active" && t.visibility !== "暗流" && t.scope !== "暗流")
+        .filter((t) => t && t.status === "active" && t.visibility !== "暗流" && t.scope !== "暗流" && !(t.id && dedupEventIds.has(t.id)))
         .slice(0, 2);
       const recentSettled = allTrends.filter(
         (t) =>
           t &&
           t.status === "settled" &&
           t.visibility !== "暗流" &&
+          !(t.id && dedupEventIds.has(t.id)) &&
           Number.isSafeInteger(Number(t.settledFloor)) &&
           t.settledFloor >= 0 &&
           curFloor - t.settledFloor <= 3
@@ -4636,6 +4662,12 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
         (k) =>
           knowsAppliesToNpc(k, npc) &&
           k.status !== "done" &&
+          !(k.interactionId && dedupInteractionIds.has(k.interactionId)) &&
+          !(
+            k.source === "rumor" &&
+            ((k.rumorId && dedupRumorIds.has(k.rumorId)) ||
+              dedupRumorContents.some((rc) => rc && String(k.fact || "").includes(rc.slice(0, 18))))
+          ) &&
           !(isAnimal && k.source === "rumor") &&
           !(k.source === "rumor" && Number.isSafeInteger(Number(k.lastFloor)) && safeMainFloor - Number(k.lastFloor) >= HEARD_RUMOR_FADE_FLOORS)
       );
@@ -4691,11 +4723,15 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
     const friction = settings.livingWorld?.worldFriction || "gentle";
     if (friction === "realistic") {
       sections.push(
-        "【世界真实度准则（写实）】在场 NPC 严格按自身利益、急事、防备与私人算计行事：冲突时自然推迟、婉拒、提条件、隐瞒半截信息或暗中试探，严禁无条件迁就或洗白。"
+        stageDedup?.hasStageRules
+          ? "【世界真实度准则（写实）】冲突时允许自然推迟、婉拒、提条件、隐瞒半截信息或暗中试探。"
+          : "【世界真实度准则（写实）】在场 NPC 严格按自身利益、急事、防备与私人算计行事：冲突时自然推迟、婉拒、提条件、隐瞒半截信息或暗中试探，严禁无条件迁就或洗白。"
       );
     } else if (friction === "hardcore") {
       sections.push(
-        "【世界真实度准则（硬核）】严禁无条件顺从主角：NPC 按自身利害、算计、戒备、伤病与成本果断拒绝、欺瞒、反制或设局；机会窗口与约定过期不候，主角的选择与疏忽必有对等代价。"
+        stageDedup?.hasStageRules
+          ? "【世界真实度准则（硬核）】NPC 严格计较资源、伤病与成本果断拒绝、欺瞒或设局；机会窗口与约定过期不候，选择与疏忽必有对等代价。"
+          : "【世界真实度准则（硬核）】严禁无条件顺从主角：NPC 按自身利害、算计、戒备、伤病与成本果断拒绝、欺瞒、反制或设局；机会窗口与约定过期不候，主角的选择与疏忽必有对等代价。"
       );
     }
   }
@@ -4898,6 +4934,7 @@ export function selectAmbientProseHint(
           kind: "peer_mention",
           id: `pm_rm_${heardRumor.id}_${actor}`,
           rumorId: heardRumor.id,
+          rumorContent: heardRumor.content || "",
           actor,
           subject: heardRumor.originNpc || "",
           text: `在场的「${actor}」最近听说了外头一件事：${heardRumor.content}。本轮请借其口吻顺着话头自然带出这一句，不必抢主戏但也勿吞掉。`
@@ -5324,6 +5361,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       spotlightCandidates.push({
         priority: 60,
         npc: name,
+        interactionId: ix.id,
         text: `- [场外互动余波] ${name}（近期与${others.join("、")}[${ix.kind || "互动"}${stealthTag}]${ix.location ? `@${ix.location}` : ""}）：${ix.summary}${ix.fallout ? `；余波：${ix.fallout}` : ""}（本轮请通过神色、随身小变化或措辞隐约透出 1 丝痕迹，严禁主动背日志复述）`
       });
     }
@@ -5447,6 +5485,20 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
 
   const urgentClockLines =
     !isContinue && settings.livingWorld?.fateClocks ? buildUrgentWorldClockStageLines(chatState) : [];
+  const urgentWorldClockIds =
+    urgentClockLines.length > 0
+      ? (chatState?.world?.clocks || [])
+          .filter(
+            (c) =>
+              c &&
+              (c.scope === "world" || c.outcome === "world_event") &&
+              c.status === "active" &&
+              (Number(c.deadlineDays) || 14) - (Number(c.elapsedDays) || 0) <= 3 &&
+              c.id
+          )
+          .slice(0, 2)
+          .map((c) => c.id)
+      : [];
   const hasCriticalWorldClock =
     urgentClockLines.length > 0 &&
     (chatState?.world?.clocks || []).some(
@@ -5456,7 +5508,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
         c.status === "active" &&
         (Number(c.deadlineDays) || 14) - (Number(c.elapsedDays) || 0) <= 2
     );
-  const routineEncounterKinds = new Set(["boss_dispatch", "hostile_stalk", "long_away"]);
+  const routineEncounterKinds = new Set(["boss_dispatch", "hostile_stalk", "reunion"]);
   const encounterTakesPriority = Boolean(
     rawEncounter && (hasCriticalWorldClock ? rawEncounter.kind === "pinned" : !routineEncounterKinds.has(rawEncounter.kind))
   );
@@ -5487,7 +5539,12 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     !useUrgentClockSlot &&
     !ambientHint
   ) {
-    return { text: "", ambientHint: null, triggeredEchoIds: [] };
+    return {
+      text: "",
+      ambientHint: null,
+      triggeredEchoIds: [],
+      dedup: { eventIds: [], worldClockIds: [], rumorIds: [], rumorContents: [], interactionIds: [], hasStageRules: false }
+    };
   }
 
   // Slot 1: Minimal Baseline + Stance Lock
@@ -5629,10 +5686,26 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   }
 
   const emittedEchoIds = pickedSpotlight.map((x) => x.echoId).filter(Boolean);
+  const stageDedup = {
+    eventIds: emittedAmbient?.kind === "world_event" && emittedAmbient.id ? [emittedAmbient.id] : [],
+    worldClockIds: useUrgentClockSlot ? urgentWorldClockIds : [],
+    rumorIds: emittedAmbient?.rumorId
+      ? [emittedAmbient.rumorId]
+      : emittedAmbient?.kind === "ambient_rumor" && emittedAmbient.id
+        ? [emittedAmbient.id]
+        : [],
+    rumorContents:
+      emittedAmbient?.kind === "peer_mention" || emittedAmbient?.kind === "ambient_rumor"
+        ? [String(emittedAmbient.rumorContent || emittedAmbient.rumor?.content || "").trim()].filter(Boolean)
+        : [],
+    interactionIds: pickedSpotlight.map((x) => x.interactionId).filter(Boolean),
+    hasStageRules: true
+  };
   return {
     text: stripEjsTemplates(`<npc_life_stage>\n${blocks.join("\n\n")}\n</npc_life_stage>`),
     ambientHint: emittedAmbient,
-    triggeredEchoIds: emittedEchoIds
+    triggeredEchoIds: emittedEchoIds,
+    dedup: stageDedup
   };
 }
 
@@ -5929,22 +6002,10 @@ function mergeArbiterKeyEvents(existingText, incomingText) {
   return prevLines.slice(-3).join("\n");
 }
 
-/**
- * Purely objective Ensemble Backstage Engine (0 protagonist prose -> physical anti-omniscience).
- * Drives genre-neutral multi-NPC off-stage life, cooperation, friction, proactive moves, and dynamic world clocks.
- */
-export async function runBackstageArbiter(
-  host,
-  chatState,
-  settings,
-  { inSceneNames = [], floorId = 0, budget = null, bypassBudget = false, personaRefs = {}, signal = null } = {}
-) {
+export function selectArbiterOffstageCandidates(chatState, inSceneNames = []) {
   const npcs = chatState?.npcs || {};
-  const world = chatState?.world || {};
   const inSceneSet = new Set(inSceneNames || []);
-  const safeFloor = Number.isFinite(Number(floorId)) ? Number(floorId) : 0;
-
-  const offstageCandidates = Object.keys(npcs)
+  return Object.keys(npcs)
     .filter((name) => {
       const c = npcs[name];
       if (!c || c.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name) || isAnimalCompanion(c)) return false;
@@ -5956,6 +6017,40 @@ export async function runBackstageArbiter(
       return ta - tb;
     })
     .slice(0, 8);
+}
+
+/**
+ * Purely objective Ensemble Backstage Engine (0 protagonist prose -> physical anti-omniscience).
+ * Drives genre-neutral multi-NPC off-stage life, cooperation, friction, proactive moves, and dynamic world clocks.
+ */
+export async function runBackstageArbiter(
+  host,
+  chatState,
+  settings,
+  {
+    inSceneNames = [],
+    floorId = 0,
+    budget = null,
+    bypassBudget = false,
+    personaRefs = {},
+    signal = null,
+    allowedNames = null,
+    skipEventAdvance = false,
+    skipRumorDiffusion = false,
+    timeGapMin = null,
+    explicitTimeGap = false,
+    playerName = ""
+  } = {}
+) {
+  const npcs = chatState?.npcs || {};
+  const world = chatState?.world || {};
+  const safeFloor = Number.isFinite(Number(floorId)) ? Number(floorId) : 0;
+
+  let offstageCandidates = selectArbiterOffstageCandidates(chatState, inSceneNames);
+  if (Array.isArray(allowedNames)) {
+    const allowedSet = new Set(allowedNames);
+    offstageCandidates = offstageCandidates.filter((n) => allowedSet.has(n));
+  }
 
   if (offstageCandidates.length < 2) {
     return {
@@ -6128,6 +6223,7 @@ export async function runBackstageArbiter(
   let data = null;
   let lastRes = null;
   let lastParseErr = "";
+  let totalTokens = 0;
   for (let attempt = 1; attempt <= 2; attempt++) {
     if (signal?.aborted) {
       return { ok: false, aborted: true, skipped: true, reason: "已手动终止本次更新" };
@@ -6136,9 +6232,10 @@ export async function runBackstageArbiter(
       kind: attempt === 1 ? "arbiter" : "arbiter-retry",
       budget,
       signal,
-      bypassBudget: Boolean(bypassBudget) || attempt > 1,
+      bypassBudget: Boolean(bypassBudget),
       cardChars: JSON.stringify(compactCards).length
     });
+    totalTokens += lastRes.tokens || 0;
     if (!lastRes.ok) {
       return { ok: false, aborted: Boolean(lastRes.aborted), skipped: Boolean(lastRes.skipped), error: lastRes.error || lastRes.reason || "群像推演请求失败" };
     }
@@ -6155,14 +6252,13 @@ export async function runBackstageArbiter(
       recordDiagnostic({
         kind: "arbiter",
         status: "error",
-        tokens: lastRes.tokens || 0,
+        tokens: totalTokens,
         model: settings.api?.model || "",
         detail
       });
       return { ok: false, error: detail };
     }
   }
-  const res = lastRes;
 
   // Merge character patches safely
   const changedNpcs = [];
@@ -6256,7 +6352,8 @@ export async function runBackstageArbiter(
       floorId: safeFloor,
       storyTime: chatState.storyTime || "",
       settings,
-      createdHintSeed: arbiterWorldPlan.seed || ""
+      createdHintSeed: arbiterWorldPlan.seed || "",
+      skipIdleAdvance: Boolean(skipEventAdvance)
     });
     worldEventHighlights = Array.isArray(evRes?.highlights) ? evRes.highlights : [];
   }
@@ -6265,7 +6362,7 @@ export async function runBackstageArbiter(
       floorId: safeFloor,
       storyTime: chatState.storyTime || "",
       settings,
-      playerName: ""
+      playerName: String(playerName || "")
     });
     if (echoRes.highlights?.length) {
       worldEventHighlights = [...worldEventHighlights, ...echoRes.highlights];
@@ -6293,7 +6390,10 @@ export async function runBackstageArbiter(
   let addedClocks = 0;
   if (settings.livingWorld?.fateClocks && Array.isArray(data["新命运钟"])) {
     for (const rawC of data["新命运钟"]) {
-      const addRes = addClockWithRules(chatState, rawC, settings, { defaultOrigin: "dynamic" });
+      const addRes = addClockWithRules(chatState, rawC, settings, {
+        defaultOrigin: "dynamic",
+        playerName: String(playerName || "")
+      });
       if (addRes.added) addedClocks++;
     }
   }
@@ -6318,8 +6418,14 @@ export async function runBackstageArbiter(
     });
   }
 
-  diffuseRumorsLocal(chatState, safeFloor);
-  refreshEncounterQueue(chatState, inSceneNames);
+  if (!skipRumorDiffusion) {
+    diffuseRumorsLocal(
+      chatState,
+      safeFloor,
+      timeGapMin != null ? { timeGapMin, explicitTimeGap: Boolean(explicitTimeGap) } : {}
+    );
+    refreshEncounterQueue(chatState, inSceneNames);
+  }
 
   return {
     ok: true,
@@ -6327,6 +6433,6 @@ export async function runBackstageArbiter(
     changedNpcs,
     addedClocks,
     worldEventHighlights,
-    tokens: res.tokens || 0
+    tokens: totalTokens
   };
 }

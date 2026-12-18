@@ -258,6 +258,7 @@ export function createHostAdapter(overrides = {}) {
         try {
           st.saveMetadata?.();
         } catch {}
+        return true;
       }
       const th = getTH();
       if (th?.updateVariablesWith) {
@@ -266,6 +267,7 @@ export function createHostAdapter(overrides = {}) {
             vars[key] = value;
             return vars;
           }, { type: "chat" });
+          return true;
         } catch {}
       }
       const cid = chat.currentChatId();
@@ -291,15 +293,17 @@ export function createHostAdapter(overrides = {}) {
       return null;
     },
 
-    writeMessageMeta(floorId, key, value) {
+    writeMessageMeta(floorId, key, value, opts = {}) {
       const list = chat.getRawChat();
       const msg = list[floorId];
       if (msg) {
         if (!msg.extra || typeof msg.extra !== "object") msg.extra = {};
         msg.extra[key] = value;
-        try {
-          getST()?.saveChat?.();
-        } catch {}
+        if (!opts?.deferSave) {
+          try {
+            getST()?.saveChat?.();
+          } catch {}
+        }
         return true;
       }
       const th = getTH();
@@ -315,14 +319,16 @@ export function createHostAdapter(overrides = {}) {
       return false;
     },
 
-    deleteMessageMeta(floorId, key) {
+    deleteMessageMeta(floorId, key, opts = {}) {
       const list = chat.getRawChat();
       const msg = list[floorId];
       if (msg?.extra && key in msg.extra) {
         delete msg.extra[key];
-        try {
-          getST()?.saveChat?.();
-        } catch {}
+        if (!opts?.deferSave) {
+          try {
+            getST()?.saveChat?.();
+          } catch {}
+        }
       }
       const th = getTH();
       if (th?.deleteVariable) {
@@ -330,6 +336,12 @@ export function createHostAdapter(overrides = {}) {
           th.deleteVariable(key, { type: "message", message_id: floorId });
         } catch {}
       }
+    },
+
+    flushChatSave() {
+      try {
+        getST()?.saveChat?.();
+      } catch {}
     },
 
     // Read-only helpers for one-way legacy 3.6 Bifa migration
