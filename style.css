@@ -11,6 +11,7 @@
   --nl4-line: rgba(235, 224, 205, 0.11);
   --nl4-line-strong: rgba(235, 224, 205, 0.22);
   --nl4-ink: #eee8dc;
+  --nl4-ink-soft: #cdc4b5;
   --nl4-muted: #9e9587;
   --nl4-accent: #e5a857;
   --nl4-accent-soft: rgba(229, 168, 87, 0.15);
@@ -47,6 +48,7 @@
   --nl4-line: rgba(88, 69, 44, 0.14);
   --nl4-line-strong: rgba(88, 69, 44, 0.26);
   --nl4-ink: #2c261f;
+  --nl4-ink-soft: #4d4337;
   --nl4-muted: #766a59;
   --nl4-accent: #b87928;
   --nl4-accent-soft: rgba(184, 121, 40, 0.13);
@@ -212,7 +214,7 @@
   text-overflow: ellipsis;
   pointer-events: auto;
   background: var(--nl4-surface, #1e232c);
-  color: var(--nl4-text, #f3efe6);
+  color: var(--nl4-ink, #f3efe6);
   border: 1px solid var(--nl4-accent, rgba(229, 168, 87, 0.45));
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   transition: opacity 0.28s ease, transform 0.28s ease;
@@ -1569,6 +1571,13 @@
 .nl4-stance-pill:hover {
   color: var(--nl4-ink);
   border-color: var(--nl4-accent);
+}
+
+.nl4-stance-pill.active {
+  border-color: var(--nl4-accent);
+  background: var(--nl4-accent-soft);
+  color: var(--nl4-accent-text);
+  font-weight: 600;
 }
 
 .nl4-stance-pill.active.nl4-st-intimate {
