@@ -160,6 +160,7 @@ function mergeSettings(raw) {
       excludeKeywords: Array.isArray(raw.worldbook?.excludeKeywords)
         ? raw.worldbook.excludeKeywords
         : base.worldbook.excludeKeywords,
+      syncLivingWorldPublic: raw.worldbook?.syncLivingWorldPublic === true,
       customFields: Array.isArray(raw.worldbook?.customFields) && raw.worldbook.customFields.length
         ? raw.worldbook.customFields
         : [...WB_PRESETS.full]

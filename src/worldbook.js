@@ -1,4 +1,4 @@
-import { DETAIL_STATUS_FIELDS, KEYS, WB_FIELD_DEFS, WB_PRESETS } from "./constants.js";
+import { DETAIL_STATUS_FIELDS, KEYS, WB_FIELD_DEFS, WB_PRESETS, getEnabledDetailFields } from "./constants.js";
 import { slimWorldbookEntries, stripEjsTemplates, textMentionsNpc } from "./text.js";
 
 export function isOwnWorldbookEntry(entry) {
@@ -118,12 +118,79 @@ export function getActiveWorldbookFields(settings) {
     const list = Array.isArray(settings.worldbook?.customFields) ? settings.worldbook.customFields : [];
     return list.length ? list : [...WB_PRESETS.minimal];
   }
-  const detailEnabled = settings.livingWorld?.detailStatusFields === true;
-  if (!detailEnabled) {
-    const detailSet = new Set(DETAIL_STATUS_FIELDS);
-    return WB_PRESETS.full.filter((f) => !detailSet.has(f));
+  const enabledDetails = getEnabledDetailFields(settings);
+  return enabledDetails.length ? [...WB_PRESETS.full, ...enabledDetails] : [...WB_PRESETS.full];
+}
+
+/**
+ * Format a strictly privacy-filtered public digest of living-world activity
+ * (0 藏起来的打算, 0 暗流 events, 0 oneway stealth interactions, 0 unrevealed echoes/deaths)
+ * for external database / phone plugins that read worldbook entries.
+ */
+export function formatPublicLivingWorldDigest(chatState, settings, { currentFloor = -1 } = {}) {
+  if (!chatState || typeof chatState !== "object") return "";
+  const w = chatState.world || {};
+  const lines = [];
+  const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : Number(chatState.lastProcessedFloor ?? -1);
+
+  if (settings?.livingWorld?.worldTrendsEnabled !== false) {
+    const allTrends = Array.isArray(w.trends) ? w.trends : [];
+    const pubActive = allTrends
+      .filter((t) => t && t.status === "active" && t.visibility !== "暗流" && t.scope !== "暗流")
+      .slice(0, 3);
+    const recentSettled = allTrends
+      .filter(
+        (t) =>
+          t &&
+          t.status === "settled" &&
+          t.visibility !== "暗流" &&
+          t.scope !== "暗流" &&
+          Number.isSafeInteger(Number(t.settledFloor)) &&
+          t.settledFloor >= 0 &&
+          safeFloor >= 0 &&
+          safeFloor - Number(t.settledFloor) <= 3
+      )
+      .slice(0, 1);
+    for (const t of [...pubActive, ...recentSettled]) {
+      const stage = t.status === "settled" ? "已平息" : (t.stage || "发酵");
+      const loc = t.location ? `·${t.location}` : "";
+      const title = t.title ? `「${t.title}」` : "";
+      const body = String(t.status === "settled" ? (t.fallout || t.content || "") : (t.content || "")).trim();
+      if (title || body) lines.push(`- [世界事件·${stage}${loc}] ${title}${body}`);
+    }
   }
-  return [...WB_PRESETS.full];
+
+  const pubIx = (Array.isArray(w.interactions) ? w.interactions : [])
+    .filter((ix) => ix && ix.visibility !== "oneway" && Array.isArray(ix.npcs) && ix.npcs.length >= 2 && ix.summary)
+    .slice(0, 4);
+  for (const ix of pubIx) {
+    const loc = ix.location ? `${ix.location} · ` : "";
+    const fo = ix.fallout ? `（${String(ix.fallout).trim()}）` : "";
+    lines.push(`- [幕后交集] ${loc}${ix.npcs.join("×")}：${String(ix.summary).trim()}${fo}`);
+  }
+
+  const pubArcs = (Array.isArray(w.arcs) ? w.arcs : [])
+    .filter((a) => a && (a.status === "active" || a.status === "done") && (a.lastBeatSummary || a.fallout))
+    .slice(0, 3);
+  for (const a of pubArcs) {
+    const stLabel = a.status === "done" ? "已完成" : "进行中";
+    const note = String(a.status === "done" ? (a.fallout || a.lastBeatSummary || "") : (a.lastBeatSummary || "")).trim();
+    lines.push(`- [人物支线·${stLabel}] ${a.npc || ""}${a.title ? `「${a.title}」` : ""}：${note}`);
+  }
+
+  const pubRumors = (Array.isArray(w.rumors) ? w.rumors : [])
+    .filter((r) => r && !r.isSecret && !r.faded && r.content)
+    .slice(-4);
+  for (const r of pubRumors) {
+    const loc = r.location ? `@${r.location} ` : "";
+    lines.push(`- [街巷传闻] ${loc}${String(r.content).trim()}`);
+  }
+
+  if (!lines.length) return "";
+  return [
+    "【活世界公开实况（仅含已公开动向，未公开暗流与隐藏打算已隔离；供外部数据库与剧情参考，未在正文发生之事勿当主角亲历）】",
+    ...lines
+  ].join("\n");
 }
 
 function formatUnfinishedItems(items) {
@@ -165,7 +232,14 @@ export function formatWorldbookEntry(chatState, settings, opts = {}) {
     return true;
   });
 
-  if (!entries.length) return "";
+  const includeDigest = settings.worldbook?.syncLivingWorldPublic === true;
+  const digestText = includeDigest
+    ? formatPublicLivingWorldDigest(chatState, settings, {
+        currentFloor: opts?.currentFloor ?? chatState?.lastProcessedFloor ?? -1
+      })
+    : "";
+
+  if (!entries.length && !digestText) return "";
 
   const hasPromises = activeFields.includes("未完成事项");
   const headerLines = [KEYS.WORLDBOOK_MARKER];
@@ -173,37 +247,44 @@ export function formatWorldbookEntry(chatState, settings, opts = {}) {
     headerLines.push(`【当前剧情时间】${chatState.storyTime}`);
   }
 
-  if (hasPromises) {
-    headerLines.push(
-      '以下为 NPC 的幕后生活状态（"—" 表示无内容或离场暂隐），供保持世界真实感与场景一致性。**严禁全知**：未在当前正文中出场的 NPC 不知道主角刚刚发生的事；仅当剧情需要时自然带出其幕后动态与进行中的约定。'
-    );
-  } else {
-    headerLines.push(
-      '以下为 NPC 当前所在位置与正在做的事，供保持世界真实感。**严禁全知**：未在当前正文中出场的 NPC 不知道正文正在发生的事，提及他们时只体现其自然日常状态。'
-    );
+  if (entries.length) {
+    if (hasPromises) {
+      headerLines.push(
+        '以下为 NPC 的幕后生活状态（"—" 表示无内容或离场暂隐），供保持世界真实感与场景一致性。**严禁全知**：未在当前正文中出场的 NPC 不知道主角刚刚发生的事；仅当剧情需要时自然带出其幕后动态与进行中的约定。'
+      );
+    } else {
+      headerLines.push(
+        '以下为 NPC 当前所在位置与正在做的事，供保持世界真实感。**严禁全知**：未在当前正文中出场的 NPC 不知道正文正在发生的事，提及他们时只体现其自然日常状态。'
+      );
+    }
+
+    const rows = entries.map(([name, card]) => {
+      const isFocused = !focusSet || focusSet.has(name);
+      const vals = fieldDefs.map((f) => {
+        if (!isFocused && !OFFSTAGE_PUBLIC_FIELDS.has(f.key)) return "";
+        if (f.key === "未完成事项") return formatUnfinishedItems(card["未完成事项"]);
+        return String(card[f.key] || "").trim();
+      });
+      return { name, vals };
+    });
+
+    const nonEmptyCols = fieldDefs
+      .map((f, idx) => ({ f, idx }))
+      .filter(({ idx }) => rows.some((r) => Boolean(r.vals[idx])));
+
+    if (!nonEmptyCols.length) {
+      headerLines.push(...rows.map((r) => `- ${r.name} | 暂无状态`));
+    } else {
+      headerLines.push(["名字", ...nonEmptyCols.map((c) => c.f.label)].join(" | "));
+      for (const r of rows) {
+        headerLines.push([r.name, ...nonEmptyCols.map((c) => r.vals[c.idx] || "—")].join(" | "));
+      }
+    }
   }
 
-  const rows = entries.map(([name, card]) => {
-    const isFocused = !focusSet || focusSet.has(name);
-    const vals = fieldDefs.map((f) => {
-      if (!isFocused && !OFFSTAGE_PUBLIC_FIELDS.has(f.key)) return "";
-      if (f.key === "未完成事项") return formatUnfinishedItems(card["未完成事项"]);
-      return String(card[f.key] || "").trim();
-    });
-    return { name, vals };
-  });
-
-  const nonEmptyCols = fieldDefs
-    .map((f, idx) => ({ f, idx }))
-    .filter(({ idx }) => rows.some((r) => Boolean(r.vals[idx])));
-
-  if (!nonEmptyCols.length) {
-    headerLines.push(...rows.map((r) => `- ${r.name} | 暂无状态`));
-  } else {
-    headerLines.push(["名字", ...nonEmptyCols.map((c) => c.f.label)].join(" | "));
-    for (const r of rows) {
-      headerLines.push([r.name, ...nonEmptyCols.map((c) => r.vals[c.idx] || "—")].join(" | "));
-    }
+  if (digestText) {
+    if (entries.length) headerLines.push("");
+    headerLines.push(digestText);
   }
 
   return stripEjsTemplates(headerLines.join("\n"));

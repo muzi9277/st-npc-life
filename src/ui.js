@@ -1,6 +1,7 @@
 import {
   CLOCK_FACTIONS,
   CLOCK_OUTCOMES,
+  DETAIL_STATUS_FIELDS,
   MAX_INTERACTIONS,
   MAX_RELATIONS,
   MAX_RUMORS,
@@ -15,7 +16,8 @@ import {
   WB_PRESETS,
   WORLD_EVENT_STAGES,
   WORLD_EVENT_VISIBILITIES,
-  WORLD_FLAVOR_DEFS
+  WORLD_FLAVOR_DEFS,
+  getEnabledDetailFields
 } from "./constants.js";
 import { normalizeEcho, normalizeNpcCircles, normalizeSubjectiveNotes, normalizeWorldTrend } from "./storage.js";
 import {
@@ -38,7 +40,7 @@ import {
 } from "./livingWorld.js";
 import { describeRelationshipNuance } from "./relationship.js";
 import { fastHash, normalizeAliases } from "./text.js";
-import { syncWorldbook } from "./worldbook.js";
+import { getActiveWorldbookFields, syncWorldbook } from "./worldbook.js";
 import { applyPluginUpdate, checkPluginUpdate } from "./host.js";
 
 const POS_ORB_KEY = "npclife_v4_orb_pos";
@@ -1507,6 +1509,7 @@ export function mountUi(host, engine) {
               <label class="nl4-span-2">近期关键事件<textarea class="nl4-textarea" rows="2" data-edit="近期关键事件">${esc(card["近期关键事件"])}</textarea></label>
               <label class="nl4-span-2">日常小圈子（最多2个，顿号/逗号分隔）<input class="nl4-input" data-edit="圈子" value="${esc((card["圈子"] || []).join("、"))}" placeholder="如：酒馆常客、码头班组"></label>
               <label class="nl4-span-2">TA 心里怎么记的（每行1条，★开头=极难忘核心记忆，最多4条）<textarea class="nl4-textarea" rows="3" data-edit="主观小记">${esc((card["主观小记"] || []).map((n) => (n.core ? `★${n.text}` : n.text)).join("\n"))}</textarea></label>
+              ${getEnabledDetailFields(settings).length === 0 ? `<div class="nl4-span-2 nl4-muted" style="font-size:11.5px">💡 细碎状态栏（作息 / 衣着 / 伤势）当前未开后台自动采写；如需随正文自动更新，请在「设置 → 送入正文的档案详略 → 自定义勾选列」勾上对应项。</div>` : ""}
               <label>衣着/随身物<input class="nl4-input" data-edit="衣物/随身物" value="${esc(card["衣物/随身物"])}"></label>
               <label>伤势/体力<input class="nl4-input" data-edit="伤势/体力" value="${esc(card["伤势/体力"])}"></label>
               <div class="nl4-span-2 nl4-promise-editor">
@@ -1607,7 +1610,10 @@ export function mountUi(host, engine) {
             <dl class="nl4-dl">
               <dt>身份锚点</dt><dd>${esc(card["身份锚点"] || "—")}</dd>
               <dt>活动模式</dt><dd>${esc(card["活动模式"] || "自动识别")}</dd>
-              ${settings.livingWorld?.detailStatusFields === true || card["生活状态"] ? `<dt>生活状态</dt><dd>${esc(card["生活状态"] || "—")}</dd>` : ""}
+              ${(() => {
+                const det = new Set(getEnabledDetailFields(settings));
+                return det.has("生活状态") ? `<dt>生活状态</dt><dd>${esc(card["生活状态"] || "—")}</dd>` : "";
+              })()}
               <dt>心事</dt><dd>${esc(card["心事"] || "—")}</dd>
               <dt>藏起来的打算</dt><dd>${(() => {
                 const secretPlan = String(card["藏起来的打算"] || "").trim();
@@ -1620,8 +1626,10 @@ export function mountUi(host, engine) {
               <dt>当前目标</dt><dd>${esc(card["当前目标"] || "—")}</dd>
               <dt>接下来想做</dt><dd>${esc(card["接下来想做"] || "—")}</dd>
               <dt>近期关键事件</dt><dd>${esc(card["近期关键事件"] || "—")}</dd>
-              ${settings.livingWorld?.detailStatusFields === true || card["衣物/随身物"] ? `<dt>衣着 / 随身物</dt><dd>${esc(card["衣物/随身物"] || "—")}</dd>` : ""}
-              ${settings.livingWorld?.detailStatusFields === true || card["伤势/体力"] ? `<dt>伤势 / 体力</dt><dd>${esc(card["伤势/体力"] || "—")}</dd>` : ""}
+              ${(() => {
+                const det = new Set(getEnabledDetailFields(settings));
+                return `${det.has("衣物/随身物") ? `<dt>衣着 / 随身物</dt><dd>${esc(card["衣物/随身物"] || "—")}</dd>` : ""}${det.has("伤势/体力") ? `<dt>伤势 / 体力</dt><dd>${esc(card["伤势/体力"] || "—")}</dd>` : ""}`;
+              })()}
               <dt>未完成事项</dt>
               <dd>${
                 promises.length
@@ -2567,8 +2575,19 @@ export function mountUi(host, engine) {
     const lw = settings.livingWorld;
     const logs = getDiagnosticLogs();
     const preview = engine.getMainInjectionPreview();
-    const activeFields =
-      wb.injectMode === "minimal" ? WB_PRESETS.minimal : wb.injectMode === "custom" ? wb.customFields : WB_PRESETS.full;
+    const activeFields = getActiveWorldbookFields(settings);
+    const detailFieldSet = new Set(DETAIL_STATUS_FIELDS);
+    const renderFieldChipsHtml = () =>
+      WB_FIELD_DEFS.map(
+        (f) => `<label class="nl4-chip"><input type="checkbox" data-wb-field="${esc(f.key)}" ${activeFields.includes(f.key) ? "checked" : ""}> ${esc(f.label)}${detailFieldSet.has(f.key) ? '<span class="nl4-chip-tag">按需采写</span>' : ""}</label>`
+      ).join("");
+    const hasExternalDb = Boolean(
+      globalThis.AutoCardUpdaterAPI ||
+        globalThis.window?.AutoCardUpdaterAPI ||
+        document.getElementById("yuzi-phone-root") ||
+        document.querySelector?.("[data-yuzi-phone]")
+    );
+    const dbBridgeReady = Boolean(wb.syncLivingWorldPublic === true && wb.writeTarget === "primary");
     const activePreset = detectActiveSettingsPreset(settings);
     const stagePace = lw.stageInjectPace || (lw.stageInjectEnabled === false ? "off" : "normal");
 
@@ -2668,15 +2687,31 @@ export function mountUi(host, engine) {
                 <option value="off" ${stagePace === "off" ? "selected" : ""}>关闭（仅靠角色表，不插嘴正文）</option>
               </select>`
             })}
+            ${
+              hasExternalDb && !dbBridgeReady
+                ? `<div class="nl4-db-banner">
+                    <div class="nl4-db-banner-text">🔗 检测到数据库 / 手机插件：开启联动可把「公开、不剧透的活世界实况」同步进角色卡主世界书，避免两套故事打架。</div>
+                    <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="setup-db-bridge">⚡ 一键配好联动</button>
+                  </div>`
+                : ""
+            }
             ${renderControlRow({
               title: "送入正文的档案详略",
-              desc: "装了记忆表格/总结插件时选「极简动态」防信息重复，插件内部依然保留完整档案",
+              desc: "衣着 / 伤势体力 / 作息默认关闭防与角色卡撞车；选「自定义勾选列」勾哪项，后台才只采哪项",
               controlHtml: `<select class="nl4-input nl4-select-sm" data-wb="injectMode">
                 <option value="full" ${wb.injectMode === "full" ? "selected" : ""}>全量档案（默认）</option>
                 <option value="minimal" ${wb.injectMode === "minimal" ? "selected" : ""}>极简动态（仅位置/在做/状态 · 多插件推荐）</option>
                 <option value="custom" ${wb.injectMode === "custom" ? "selected" : ""}>自定义勾选列</option>
               </select>`
             })}
+            ${
+              wb.injectMode === "custom"
+                ? `<div class="nl4-inline-fields">
+                    <div class="nl4-field-chips">${renderFieldChipsHtml()}</div>
+                    <div class="nl4-muted" style="font-size:11.5px;margin-top:6px">✅ 标有「按需采写」的细碎项：勾上=后台自动记录并送入正文，取消=彻底不采也不漏旧档。</div>
+                  </div>`
+                : ""
+            }
           </div>
           <details style="margin-top:10px" data-details-id="settings-inj-preview">
             <summary class="nl4-muted" style="cursor:pointer">👁️ 预览当前注入给主模型的内容（总计约 ${esc(preview?.totalTokens || 0)} Token）</summary>
@@ -2829,17 +2864,19 @@ export function mountUi(host, engine) {
                     attrs: 'data-wb="nativeInjectFallback"',
                     checked: wb.nativeInjectFallback !== false
                   })}
+                  ${renderToggleRow({
+                    title: "对外同步活世界公开简报（适配数据库 / 玉子手机）",
+                    desc: "把公开世界事件、已落地的公开幕后交集/支线与传闻一并写入世界书（自动过滤暗流与隐藏打算，主模型不吃双份；建议写入目标选「角色卡主世界书」）",
+                    attrs: 'data-wb="syncLivingWorldPublic"',
+                    checked: wb.syncLivingWorldPublic === true
+                  })}
                   ${renderControlRow({
                     title: "原生提示词注入深度 (Depth)",
                     desc: "活世界边界 / 死亡铁律 / 原生直注状态表在聊天历史中的插入深度（0~10，默认 3）",
                     controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="10" data-wb-num="injectDepth" value="${esc(wb.injectDepth ?? 3)}">`
                   })}
                 </div>
-                <div class="nl4-field-chips" style="margin-top:10px">
-                  ${WB_FIELD_DEFS.map(
-                    (f) => `<label class="nl4-chip"><input type="checkbox" data-wb-field="${esc(f.key)}" ${activeFields.includes(f.key) ? "checked" : ""}> ${esc(f.label)}</label>`
-                  ).join("")}
-                </div>
+                <div class="nl4-field-chips" style="margin-top:10px">${renderFieldChipsHtml()}</div>
               </div>
             </details>
 
@@ -3893,6 +3930,21 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "setup-db-bridge") {
+      engine.updateSettings((s) => {
+        s.worldbook.syncLivingWorldPublic = true;
+        s.worldbook.writeTarget = "primary";
+        if (s.livingWorld.stageInjectPace === "normal") {
+          s.livingWorld.stageInjectPace = "restrained";
+        }
+        return s;
+      });
+      await engine.persistState(null, true).catch(() => {});
+      notify("success", "已开启活世界公开简报同步并切到「角色卡主世界书」，数据库与手机插件下次读取即可对齐！");
+      render();
+      return;
+    }
+
     if (act === "check-update") {
       busyText = "检查中…";
       render();
@@ -4112,6 +4164,13 @@ export function mountUi(host, engine) {
           s.livingWorld[k] = el.checked;
           if (k === "stageInjectEnabled") {
             s.livingWorld.stageInjectPace = el.checked ? (s.livingWorld.stageInjectPace === "off" ? "normal" : s.livingWorld.stageInjectPace || "normal") : "off";
+          } else if (k === "detailStatusFields" && s.worldbook.injectMode === "custom") {
+            const cur = new Set(Array.isArray(s.worldbook.customFields) ? s.worldbook.customFields : []);
+            for (const df of DETAIL_STATUS_FIELDS) {
+              if (el.checked) cur.add(df);
+              else cur.delete(df);
+            }
+            s.worldbook.customFields = Array.from(cur);
           }
         } else if (k === "isolatedMode") {
           s.livingWorld.isolatedMode = el.value;
@@ -4164,7 +4223,12 @@ export function mountUi(host, engine) {
       const fn = (s) => {
         s.worldbook[k] = el.type === "checkbox" ? el.checked : el.value;
         if (k === "injectMode" && el.value === "minimal") s.worldbook.customFields = [...WB_PRESETS.minimal];
-        else if (k === "injectMode" && el.value === "full") s.worldbook.customFields = [...WB_PRESETS.full];
+        else if (k === "injectMode" && el.value === "full") {
+          s.worldbook.customFields = getActiveWorldbookFields({
+            ...s,
+            worldbook: { ...s.worldbook, injectMode: "full" }
+          });
+        }
         return s;
       };
       if (el.type === "checkbox") {
@@ -4188,23 +4252,15 @@ export function mountUi(host, engine) {
     }
     if (el.dataset.wbField) {
       const fieldKey = el.dataset.wbField;
-      updateSettingsSilently((s) => {
-        const cur = new Set(
-          s.worldbook.injectMode === "minimal"
-            ? WB_PRESETS.minimal
-            : s.worldbook.injectMode === "full"
-              ? WB_PRESETS.full
-              : s.worldbook.customFields
-        );
+      engine.updateSettings((s) => {
+        const cur = new Set(getActiveWorldbookFields(s));
         if (el.checked) cur.add(fieldKey);
         else cur.delete(fieldKey);
         s.worldbook.injectMode = "custom";
         s.worldbook.customFields = Array.from(cur);
+        s.livingWorld.detailStatusFields = DETAIL_STATUS_FIELDS.some((df) => cur.has(df));
         return s;
       });
-      const modeSel = panel.querySelector('select[data-wb="injectMode"]');
-      if (modeSel) modeSel.value = "custom";
-      refreshPresetCardHighlight();
       scheduleDeferredPersist(true);
       return;
     }

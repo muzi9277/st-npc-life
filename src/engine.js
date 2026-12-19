@@ -6,7 +6,7 @@
  * 但要是一声不响直接拿走，他会觉得不礼貌并且掉小珍珠的 (；′⌒`)
  */
 
-import { DETAIL_STATUS_FIELDS, GENERIC_TITLES, KEYS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, createBlankNpcCard } from "./constants.js";
+import { DETAIL_STATUS_FIELDS, GENERIC_TITLES, KEYS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, VERSION, createBlankNpcCard, getEnabledDetailFields } from "./constants.js";
 import { callSubApi, createTurnBudget, parseJsonRobust, recordDiagnostic } from "./api.js";
 import {
   addClockWithRules,
@@ -92,7 +92,7 @@ import {
   textMentionsNpc
 } from "./text.js";
 import { ensureRelProfile, normalizeInteractionSignal, reconcileSubApiStance } from "./relationship.js";
-import { findNpcPersonaRef, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
+import { findNpcPersonaRef, formatPublicLivingWorldDigest, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
 
 export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状态引擎：让世界里的 NPC 在主角视野之外也保持真实立体生活与人际往来。
 只输出严格 JSON（首字符 {，末字符 }；禁止 <think> / <reasoning> / 代码围栏及任何 JSON 外文本）。
@@ -422,10 +422,10 @@ export function buildUpdateMessages({
     ? `【玩家隐性嘱咐 · 最高优先联动填卡（本轮必消化）】\n以下角色收到了玩家直接写的发展/性格/行动要求，请本轮优先按其要求自然偏移，并顺手把下方卡片的「心事 / 当前状态 / 藏起来的打算 / 接下来想做 / 当前目标」一整套联动改顺；如要求涉及性格或态度偏移，允许在保留原背景的前提下微调「身份锚点」与「对主角立场」（严禁删光原背景）：\n${directiveLines.join("\n")}`
     : "";
 
-  const detailFieldsHint =
-    settings.livingWorld?.detailStatusFields === true
-      ? "【细碎状态栏已开启】如确有明确变化，角色对象可附加「生活状态 / 衣物/随身物 / 伤势/体力」（在场角色必须以正文明确描写为据，严禁脑补衣物破损/滑落或无视人设硬写体力见底；伤势痊愈返回 \"\" 清空）。"
-      : "";
+  const enabledDetailFields = getEnabledDetailFields(settings);
+  const detailFieldsHint = enabledDetailFields.length
+    ? `【细碎状态栏已按需开启】如确有明确变化，角色对象可附加「${enabledDetailFields.join(" / ")}」（在场角色必须以正文明确描写为据，严禁脑补衣物破损/滑落或无视人设硬写体力见底；伤势痊愈返回 "" 清空）。`
+    : "";
 
   const animalNames = Object.keys(currentCards || {}).filter((n) => isAnimalCompanion(chatState.npcs?.[n]));
   const animalHint = animalNames.length
@@ -740,7 +740,8 @@ export function mergeUpdateResponse(
 ) {
   if (!parsedData || typeof parsedData !== "object") return { changedNpcs: [], addedNpcs: [] };
 
-  const allowDetailFields = settings?.livingWorld?.detailStatusFields === true;
+  const enabledDetailSet = new Set(getEnabledDetailFields(settings));
+  const allowDetailFields = enabledDetailSet.size > 0;
   const narrativeForEvidence = String(latestNarrativeText || "").trim();
   const earlyInSceneSet = new Set(Array.isArray(inSceneNames) ? inSceneNames : []);
   if (Array.isArray(parsedData["在场NPC"])) {
@@ -926,15 +927,15 @@ export function mergeUpdateResponse(
 
     if (!existingName) {
       if (!settings.autoTrack) continue;
-      const sanitizedIncoming = allowDetailFields
-        ? val
-        : Object.fromEntries(Object.entries(val).filter(([k]) => !DETAIL_STATUS_SET.has(k)));
+      const sanitizedIncoming = Object.fromEntries(
+        Object.entries(val).filter(([k]) => !DETAIL_STATUS_SET.has(k) || enabledDetailSet.has(k))
+      );
       const newCard = sanitizeNpcCard(key, sanitizedIncoming);
       if (allowDetailFields && narrativeForEvidence && earlyInSceneSet.has(key)) {
-        if (newCard["衣物/随身物"] && !OUTFIT_EVIDENCE_RE.test(narrativeForEvidence)) {
+        if (enabledDetailSet.has("衣物/随身物") && newCard["衣物/随身物"] && !OUTFIT_EVIDENCE_RE.test(narrativeForEvidence)) {
           newCard["衣物/随身物"] = "";
         }
-        if (newCard["伤势/体力"] && !INJURY_EVIDENCE_RE.test(narrativeForEvidence)) {
+        if (enabledDetailSet.has("伤势/体力") && newCard["伤势/体力"] && !INJURY_EVIDENCE_RE.test(narrativeForEvidence)) {
           newCard["伤势/体力"] = "";
         }
       }
@@ -1009,7 +1010,7 @@ export function mergeUpdateResponse(
       const incomingMindFields = new Set();
       for (const f of strFields) {
         if (typeof val[f] === "string") {
-          if (DETAIL_STATUS_SET.has(f) && !allowDetailFields) continue;
+          if (DETAIL_STATUS_SET.has(f) && !enabledDetailSet.has(f)) continue;
           const trimmed = val[f].trim();
           if (clearableFields.has(f) && (!trimmed || clearSentinelRe.test(trimmed))) {
             card[f] = "";
@@ -1304,7 +1305,7 @@ export function createNpcLifeEngine(host) {
     isContinue = false,
     trackPendingAmbient = false
   } = {}) => {
-    const { includeNpcTable, depth } = computeNativeInjOpts();
+    const { includeNpcTable, depth, wbActive } = computeNativeInjOpts();
     const stageEnabled = settings.livingWorld?.enabled !== false && settings.livingWorld?.stageInjectEnabled !== false;
     const stageDepth = settings.livingWorld?.stageInjectDepth ?? 1;
     if (!settings.enabled) {
@@ -1335,7 +1336,8 @@ export function createNpcLifeEngine(host) {
       splitStage: stageEnabled,
       currentFloor,
       latestUserText,
-      stageDedup: stageRes.dedup || null
+      stageDedup: stageRes.dedup || null,
+      worldbookHasPublicDigest: wbActive && settings.worldbook?.syncLivingWorldPublic === true
     });
     if (trackPendingAmbient) {
       pendingAmbientHint = stageRes.ambientHint ? { ...stageRes.ambientHint, floor: currentFloor } : null;
@@ -1383,7 +1385,7 @@ export function createNpcLifeEngine(host) {
           latestUserText,
           currentFloor: curFloor
         });
-        await syncWorldbook(host, chatState, settings, { focusNames });
+        await syncWorldbook(host, chatState, settings, { focusNames, currentFloor: curFloor });
       } catch (err) {
         console.warn("[NPCLife v4] 同步世界书失败:", err);
       }
@@ -1962,7 +1964,7 @@ export function createNpcLifeEngine(host) {
     const stageDepth = settings.livingWorld?.stageInjectDepth ?? 1;
     const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
     const focusNames = resolveMainTableFocusNames(chatState, settings, recent, { latestUserText, currentFloor });
-    const worldbookText = wbActive ? formatWorldbookEntry(chatState, settings, { focusNames }) : "";
+    const worldbookText = wbActive ? formatWorldbookEntry(chatState, settings, { focusNames, currentFloor }) : "";
     const playerName = host.chat.getPlayerInfo?.().name || "";
     const stageRes = stageEnabled
       ? buildStagePromptInjectionDetailed(chatState, settings, {
@@ -1978,7 +1980,8 @@ export function createNpcLifeEngine(host) {
       splitStage: stageEnabled,
       currentFloor,
       latestUserText,
-      stageDedup: stageRes.dedup || null
+      stageDedup: stageRes.dedup || null,
+      worldbookHasPublicDigest: wbActive && settings.worldbook?.syncLivingWorldPublic === true
     });
     const stageDiagnostics = buildStageDiagnostics(chatState, settings, {
       recentReply: recent,
@@ -2352,7 +2355,7 @@ export function createNpcLifeEngine(host) {
           const cardCopy = stripInternalCardFields(workingState.npcs[name], {
             slim: settings.cost?.tokenSlimMode !== false,
             keepTier: false,
-            stripDetailFields: settings.livingWorld?.detailStatusFields !== true
+            allowedDetailFields: getEnabledDetailFields(settings)
           });
 
           const isSpotlight = director.spotlightPersonaNpcs.includes(name);
@@ -2865,10 +2868,79 @@ export function createNpcLifeEngine(host) {
     return res;
   };
 
+  const getPublicSnapshot = () => {
+    const enabledDetails = getEnabledDetailFields(settings);
+    const deceased = chatState.world?.deceased || {};
+    const npcsPublic = {};
+    for (const [name, card] of Object.entries(chatState.npcs || {})) {
+      if (!card || card.tracked === false || deceased[name]) continue;
+      const item = {
+        位置: String(card["位置"] || ""),
+        当前在做: String(card["当前在做"] || ""),
+        当前状态: String(card["当前状态"] || ""),
+        对主角立场: String(card["对主角立场"] || ""),
+        关系性质: String(card["关系性质"] || ""),
+        身份锚点: String(card["身份锚点"] || ""),
+        近期关键事件: String(card["近期关键事件"] || ""),
+        未完成事项: Array.isArray(card["未完成事项"]) ? structuredClone(card["未完成事项"]) : []
+      };
+      for (const df of enabledDetails) {
+        if (card[df]) item[df] = String(card[df]);
+      }
+      npcsPublic[name] = item;
+    }
+    const worldEvents = (chatState.world?.trends || [])
+      .filter((t) => t && t.visibility !== "暗流" && t.scope !== "暗流")
+      .map((t) => ({
+        id: t.id,
+        title: t.title || "",
+        location: t.location || "",
+        stage: t.stage || "",
+        status: t.status || "active",
+        content: t.content || "",
+        fallout: t.fallout || "",
+        involvedNpcs: Array.isArray(t.involvedNpcs) ? [...t.involvedNpcs] : []
+      }));
+    const interactions = (chatState.world?.interactions || [])
+      .filter((ix) => ix && ix.visibility !== "oneway")
+      .slice(0, 10)
+      .map((ix) => ({
+        id: ix.id,
+        kind: ix.kind || "",
+        npcs: Array.isArray(ix.npcs) ? [...ix.npcs] : [],
+        location: ix.location || "",
+        summary: ix.summary || "",
+        fallout: ix.fallout || "",
+        storyTime: ix.storyTime || ""
+      }));
+    const rumors = (chatState.world?.rumors || [])
+      .filter((r) => r && !r.isSecret && !r.faded)
+      .slice(-10)
+      .map((r) => ({
+        id: r.id,
+        location: r.location || "",
+        content: r.content || ""
+      }));
+    return {
+      version: VERSION,
+      storyTime: chatState.storyTime || "",
+      playerLocation: chatState.playerLocation || "",
+      lastProcessedFloor: chatState.lastProcessedFloor ?? -1,
+      npcs: npcsPublic,
+      worldEvents,
+      interactions,
+      rumors,
+      digestText: formatPublicLivingWorldDigest(chatState, settings, {
+        currentFloor: chatState.lastProcessedFloor ?? -1
+      })
+    };
+  };
+
   return {
     getSettings: () => settings,
     getChatState: () => chatState,
     getBudget: () => budget,
+    getPublicSnapshot,
     isBusy: () => Boolean(runningUpdate),
     subscribe(fn) {
       listeners.add(fn);

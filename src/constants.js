@@ -80,11 +80,25 @@ export const WB_FIELD_DEFS = [
   { key: "伤势/体力", label: "伤势 / 体力", group: "detail" }
 ];
 
+const DETAIL_STATUS_SET_CONST = new Set(DETAIL_STATUS_FIELDS);
 export const WB_PRESETS = {
-  // Default full excludes 藏起来的打算 so main AI won't spoil hidden NPC schemes (still opt-in via custom)
-  full: WB_FIELD_DEFS.filter((f) => f.key !== "藏起来的打算").map((f) => f.key),
+  // Default full excludes 藏起来的打算 (anti-spoiler) and optional detail status fields (opt-in via custom checkboxes or detailStatusFields)
+  full: WB_FIELD_DEFS.filter((f) => f.key !== "藏起来的打算" && !DETAIL_STATUS_SET_CONST.has(f.key)).map((f) => f.key),
   minimal: ["位置", "当前在做", "当前状态"]
 };
+
+export function getEnabledDetailFields(settings) {
+  const wb = settings?.worldbook || {};
+  const mode = wb.injectMode || "full";
+  if (mode === "custom") {
+    const list = Array.isArray(wb.customFields) ? wb.customFields : [];
+    return DETAIL_STATUS_FIELDS.filter((f) => list.includes(f));
+  }
+  if (settings?.livingWorld?.detailStatusFields === true) {
+    return [...DETAIL_STATUS_FIELDS];
+  }
+  return [];
+}
 
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
 export const NPC_BOND_KINDS = ["暧昧恋人", "挚友同袍", "师长亲人", "随从部下", "合作同路"];
@@ -210,6 +224,7 @@ export function createDefaultSettings() {
       nativeInjectFallback: true, // If worldbook write is off or TavernHelper unavailable, inject NPC table via ST native setExtensionPrompt
       injectDepth: 3, // IN_CHAT depth for ST native setExtensionPrompt (0..10)
       excludeKeywords: [],
+      syncLivingWorldPublic: false,
       injectMode: "full", // "full" | "minimal" | "custom"
       customFields: [...WB_PRESETS.full]
     },

@@ -6,7 +6,7 @@
  * 但要是一声不响直接拿走，他会觉得不礼貌并且掉小珍珠的 (；′⌒`)
  */
 
-import { DETAIL_STATUS_FIELDS, ECHO_STAGES, HEARD_RUMOR_FADE_FLOORS, KEYS, MAX_ACTIVE_WORLD_EVENTS, MAX_ARCS, MAX_HEARD_RUMORS_PER_NPC, MAX_INTERACTIONS, MAX_NPC_ECHOES_PER_NPC, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_ECHOES, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, WORLD_EVENT_STAGES, WORLD_EVENT_VISIBILITIES, WORLD_FLAVOR_DEFS } from "./constants.js";
+import { DETAIL_STATUS_FIELDS, ECHO_STAGES, HEARD_RUMOR_FADE_FLOORS, KEYS, MAX_ACTIVE_WORLD_EVENTS, MAX_ARCS, MAX_HEARD_RUMORS_PER_NPC, MAX_INTERACTIONS, MAX_NPC_ECHOES_PER_NPC, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_ECHOES, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, WORLD_EVENT_STAGES, WORLD_EVENT_VISIBILITIES, WORLD_FLAVOR_DEFS, getEnabledDetailFields } from "./constants.js";
 import { callSubApi, parseJsonRobust, recordDiagnostic } from "./api.js";
 import { normalizeEcho, normalizeNpcCircles, normalizeSubjectiveNotes, normalizeWorldTrend } from "./storage.js";
 import {
@@ -66,12 +66,17 @@ export function isRecentlyUserEdited(card, currentFloor = 0, maxFloors = 10) {
  */
 const DETAIL_STATUS_FIELD_SET = new Set(DETAIL_STATUS_FIELDS);
 
-export function stripInternalCardFields(card, { slim = true, keepTier = false, stripDetailFields = false } = {}) {
+export function stripInternalCardFields(card, { slim = true, keepTier = false, stripDetailFields = false, allowedDetailFields = null } = {}) {
+  const allowedDetailSet = Array.isArray(allowedDetailFields) ? new Set(allowedDetailFields) : null;
   const out = {};
   for (const [k, v] of Object.entries(card || {})) {
     if (INTERNAL_CARD_KEYS.has(k)) continue;
     if (!keepTier && k === "tier") continue;
-    if (stripDetailFields && DETAIL_STATUS_FIELD_SET.has(k)) continue;
+    if (allowedDetailSet) {
+      if (DETAIL_STATUS_FIELD_SET.has(k) && !allowedDetailSet.has(k)) continue;
+    } else if (stripDetailFields && DETAIL_STATUS_FIELD_SET.has(k)) {
+      continue;
+    }
     if (slim) {
       if (k === "tracked" && v === true) continue;
       if (k === "主观小记") {
@@ -919,9 +924,10 @@ export function resolveEffectiveInScene(
 /**
  * Build a spoiler-free reunion delta summary comparing current card against leaveSnapshot.
  */
-export function buildReunionDeltaSummary(chatState, name, currentFloor = 0) {
+export function buildReunionDeltaSummary(chatState, name, currentFloor = 0, settings = null) {
   const card = chatState?.npcs?.[name];
   if (!card) return null;
+  const detailSet = settings ? new Set(getEnabledDetailFields(settings)) : null;
   const snap = card.leaveSnapshot || {};
   const lastFloor = Number.isFinite(Number(card.lastSeenFloor))
     ? Number(card.lastSeenFloor)
@@ -939,18 +945,22 @@ export function buildReunionDeltaSummary(chatState, name, currentFloor = 0) {
   const gapLabel = gapParts.join(" / ");
 
   const lines = [];
-  const curInjury = String(card["伤势/体力"] || "").trim();
-  const prevInjury = String(snap["伤势/体力"] || "").trim();
-  if (curInjury && curInjury !== prevInjury) {
-    lines.push(`伤势/体力变化：${curInjury}`);
-  } else if (!curInjury && prevInjury) {
-    lines.push(`伤势变化：原有「${prevInjury}」已见好转`);
+  if (!detailSet || detailSet.has("伤势/体力")) {
+    const curInjury = String(card["伤势/体力"] || "").trim();
+    const prevInjury = String(snap["伤势/体力"] || "").trim();
+    if (curInjury && curInjury !== prevInjury) {
+      lines.push(`伤势/体力变化：${curInjury}`);
+    } else if (!curInjury && prevInjury) {
+      lines.push(`伤势变化：原有「${prevInjury}」已见好转`);
+    }
   }
 
-  const curCloth = String(card["衣物/随身物"] || "").trim();
-  const prevCloth = String(snap["衣物/随身物"] || "").trim();
-  if (curCloth && curCloth !== prevCloth) {
-    lines.push(`衣着/随身物变化：${curCloth}`);
+  if (!detailSet || detailSet.has("衣物/随身物")) {
+    const curCloth = String(card["衣物/随身物"] || "").trim();
+    const prevCloth = String(snap["衣物/随身物"] || "").trim();
+    if (curCloth && curCloth !== prevCloth) {
+      lines.push(`衣着/随身物变化：${curCloth}`);
+    }
   }
 
   const curState = String(card["当前状态"] || "").trim();
@@ -1945,7 +1955,7 @@ export function selectBestEncounterCandidate(
       stance: resolveNpcStance(card),
       reason: "已设为下轮优先偶遇",
       location: String(card["位置"] || "").trim(),
-      reunion: buildReunionDeltaSummary(chatState, meta.pinnedNpc, safeFloor)
+      reunion: buildReunionDeltaSummary(chatState, meta.pinnedNpc, safeFloor, settings)
     };
   }
 
@@ -1990,7 +2000,7 @@ export function selectBestEncounterCandidate(
         location: col.location,
         sceneMode: sceneCtx.mode,
         doorLocked: sceneCtx.doorLocked,
-        reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+        reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
       };
     }
     if (col.kind === "same_place") {
@@ -2011,7 +2021,7 @@ export function selectBestEncounterCandidate(
           location: col.location,
           sceneMode: sceneCtx.mode,
           doorLocked: sceneCtx.doorLocked,
-          reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+          reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
         };
       }
     } else if (col.kind === "same_area") {
@@ -2027,7 +2037,7 @@ export function selectBestEncounterCandidate(
           location: col.location,
           sceneMode: sceneCtx.mode,
           doorLocked: sceneCtx.doorLocked,
-          reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+          reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
         };
       }
     }
@@ -2068,7 +2078,7 @@ export function selectBestEncounterCandidate(
           sceneMode: sceneCtx.mode,
           doorLocked: sceneCtx.doorLocked,
           dramaticTag: "dramatic",
-          reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+          reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
         };
       }
     }
@@ -2101,7 +2111,7 @@ export function selectBestEncounterCandidate(
         sceneMode: sceneCtx.mode,
         doorLocked: sceneCtx.doorLocked,
         dramaticTag: "",
-        reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+        reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
       };
     }
   }
@@ -2132,7 +2142,7 @@ export function selectBestEncounterCandidate(
         sceneMode: sceneCtx.mode,
         doorLocked: sceneCtx.doorLocked,
         dramaticTag: elig.tag,
-        reunion: buildReunionDeltaSummary(chatState, q.npc, safeFloor)
+        reunion: buildReunionDeltaSummary(chatState, q.npc, safeFloor, settings)
       };
     }
   }
@@ -2186,7 +2196,7 @@ export function selectBestEncounterCandidate(
         sceneMode: sceneCtx.mode,
         doorLocked: sceneCtx.doorLocked,
         dramaticTag: elig.tag,
-        reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+        reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
       };
     }
   }
@@ -2276,7 +2286,7 @@ export function selectBestEncounterCandidate(
         sceneMode: sceneCtx.mode,
         doorLocked: sceneCtx.doorLocked,
         dramaticTag: sceneCtx.mode === "intimate_or_sleep" ? "dramatic" : sceneCtx.mode === "high_tension" ? "crisis" : "",
-        reunion: buildReunionDeltaSummary(chatState, name, safeFloor)
+        reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
       };
     }
   }
@@ -2288,7 +2298,7 @@ export function selectBestEncounterCandidate(
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
     if (!isEligible(name) || !passesCooldown(name) || isBossAntagonist(card)) continue;
     if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
-    const reunion = buildReunionDeltaSummary(chatState, name, safeFloor);
+    const reunion = buildReunionDeltaSummary(chatState, name, safeFloor, settings);
     if (!reunion || !reunion.lines.length) continue;
     if (reunion.floorsGap < cfg.longAwayFloors && reunion.daysGap < (cfg.longAwayDays || 2)) continue;
     const elig = checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSceneNames, playerName });
@@ -4399,7 +4409,7 @@ export function buildIsolatedNpcPacket(chatState, npcName, latestReply, isInScen
   const safeCard = stripInternalCardFields(card, {
     slim: settings?.cost?.tokenSlimMode !== false,
     keepTier: false,
-    stripDetailFields: settings?.livingWorld?.detailStatusFields !== true
+    allowedDetailFields: getEnabledDetailFields(settings)
   });
   const safeReply = latestReply ? stripEjsTemplates(extractNarrativeForPresence(latestReply)) : "";
   const myKnows = (chatState.world.ledger.knows || [])
@@ -4598,7 +4608,7 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
     });
     if (clockBlock) sections.push(clockBlock);
 
-    if (settings.livingWorld?.worldTrendsEnabled !== false) {
+    if (settings.livingWorld?.worldTrendsEnabled !== false && opts.worldbookHasPublicDigest !== true) {
       const curFloor = Number.isFinite(Number(opts.currentFloor)) ? Number(opts.currentFloor) : 0;
       const allTrends = Array.isArray(chatState.world?.trends) ? chatState.world.trends : [];
       const publicActive = allTrends
@@ -5140,7 +5150,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       (n) => !isDeceased(chatState, n)
     );
     for (const name of userMentioned.slice(0, 2)) {
-      const reunion = buildReunionDeltaSummary(chatState, name, currentFloor);
+      const reunion = buildReunionDeltaSummary(chatState, name, currentFloor, settings);
       if (reunion && reunion.hasGap && (reunion.daysGap >= 1 || reunion.floorsGap >= 3) && reunion.compactText) {
         spotlightCandidates.push({
           priority: 90,
@@ -6064,6 +6074,8 @@ export async function runBackstageArbiter(
     };
   }
 
+  const enabledDetailFields = getEnabledDetailFields(settings);
+  const enabledDetailSet = new Set(enabledDetailFields);
   const compactCards = {};
   const knowsByNpc = {};
   const allKnows = Array.isArray(world.ledger?.knows) ? world.ledger.knows : [];
@@ -6071,7 +6083,7 @@ export async function runBackstageArbiter(
     const c = stripInternalCardFields(npcs[name], {
       slim: settings?.cost?.tokenSlimMode !== false,
       keepTier: true,
-      stripDetailFields: settings?.livingWorld?.detailStatusFields !== true
+      allowedDetailFields: enabledDetailFields
     });
     const refRaw = String(personaRefs?.[name] || npcs[name]?.["人设参考"] || "").trim();
     if (refRaw) {
@@ -6137,9 +6149,7 @@ export async function runBackstageArbiter(
       "藏起来的打算": "下一步私下准备做的事（完毕或暴露填 \"\"）",
       "当前目标": "调整后的目标（如有变化）",
       "接下来想做": "紧接此刻的实质动作",
-      "近期关键事件": "YYYY-MM-DD 一句话记住的新实事",
-      "衣物/随身物": "如有易手或变动时填",
-      "伤势/体力": "如有受伤或恢复时填",
+      "近期关键事件": "YYYY-MM-DD 一句话记住的新实事",${enabledDetailSet.has("生活状态") ? `\n      "生活状态": "作息变化时填",` : ""}${enabledDetailSet.has("衣物/随身物") ? `\n      "衣物/随身物": "如有易手或变动时填",` : ""}${enabledDetailSet.has("伤势/体力") ? `\n      "伤势/体力": "如有受伤或恢复时填",` : ""}
       "活动模式": "坐镇幕后|一线奔走|受制/边缘（仅空缺时填）",
       "主观小记": ["仅核心/常驻有触动时写1条第一人称短印象，无则省略"],
       "圈子": ["日常来往小圈名（无变动省略）"]
@@ -6282,7 +6292,8 @@ export async function runBackstageArbiter(
       const minLen = Math.min(8, Math.floor((card["身份锚点"] || "").length * 0.5));
       if (nextAnc.length >= minLen) card["身份锚点"] = nextAnc;
     }
-    for (const f of ["位置", "当前在做", "当前状态", "心事", "藏起来的打算", "当前目标", "接下来想做", "衣物/随身物", "伤势/体力"]) {
+    for (const f of ["位置", "当前在做", "当前状态", "生活状态", "心事", "藏起来的打算", "当前目标", "接下来想做", "衣物/随身物", "伤势/体力"]) {
+      if (DETAIL_STATUS_FIELD_SET.has(f) && !enabledDetailSet.has(f)) continue;
       if (typeof val[f] === "string") {
         const trimmed = val[f].trim();
         if (clearable.has(f) && (!trimmed || clearSentRe.test(trimmed))) card[f] = "";
