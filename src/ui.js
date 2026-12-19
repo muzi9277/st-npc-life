@@ -39,10 +39,15 @@ import {
 import { describeRelationshipNuance } from "./relationship.js";
 import { fastHash, normalizeAliases } from "./text.js";
 import { syncWorldbook } from "./worldbook.js";
+import { applyPluginUpdate, checkPluginUpdate } from "./host.js";
 
 const POS_ORB_KEY = "npclife_v4_orb_pos";
 const POS_WIN_KEY = "npclife_v4_win_rect";
 const THEME_KEY = "npclife_v4_theme";
+const UPDATE_CHECK_KEY = "npclife_v4_update_check";
+const AUTO_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const DISMISS_MUTE_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_PLUGIN_REPO_URL = "https://github.com/muzi9277/st-npc-life";
 
 const ENCOUNTER_FREQ_LEVELS = [
   { key: "off", label: "关", desc: "仅手动指定优先偶遇，不自动插队" },
@@ -159,6 +164,9 @@ export function mountUi(host, engine) {
   let isOrbDragging = false;
   let clearArmedUntil = 0;
   let clearArmTimer = null;
+  let updatePrompt = null;
+  let updateCheckInFlight = false;
+  let sessionDismissedUpdate = false;
   const persistedOpenDetails = new Set();
   let theme = readJsonLS(THEME_KEY, "dark") === "light" ? "light" : "dark";
 
@@ -591,11 +599,40 @@ export function mountUi(host, engine) {
     showOrbPulseIfFresh();
   };
 
+  const maybeAutoCheckUpdate = () => {
+    if (engine.getSettings().autoCheckUpdate === false) return;
+    if (updateCheckInFlight || sessionDismissedUpdate || updatePrompt) return;
+    if (typeof host?.getST !== "function" || !host.getST()) return;
+    const rec = readJsonLS(UPDATE_CHECK_KEY, {}) || {};
+    const now = Date.now();
+    if (now - (Number(rec.lastCheckedAt) || 0) < AUTO_CHECK_COOLDOWN_MS) return;
+    if (now < (Number(rec.dismissedUntil) || 0)) return;
+    updateCheckInFlight = true;
+    Promise.resolve(checkPluginUpdate(host, { currentVersion: VERSION }))
+      .then((res) => {
+        const latestRec = readJsonLS(UPDATE_CHECK_KEY, {}) || {};
+        writeJsonLS(UPDATE_CHECK_KEY, { ...latestRec, lastCheckedAt: Date.now() });
+        if (!res?.ok || !res.hasUpdate) return;
+        if (res.mode === "manual" && res.remoteVersion && latestRec.dismissedVersion === res.remoteVersion) return;
+        if (sessionDismissedUpdate || updatePrompt) return;
+        updatePrompt = { stage: "available", info: res, error: "", shortCommitHash: "" };
+        if (isOpen) render();
+      })
+      .catch(() => {
+        const latestRec = readJsonLS(UPDATE_CHECK_KEY, {}) || {};
+        writeJsonLS(UPDATE_CHECK_KEY, { ...latestRec, lastCheckedAt: Date.now() });
+      })
+      .finally(() => {
+        updateCheckInFlight = false;
+      });
+  };
+
   const open = () => {
     isOpen = true;
     hideOrbPulse();
     panel.classList.remove("nl4-hidden");
     render();
+    maybeAutoCheckUpdate();
   };
 
   const close = () => {
@@ -604,6 +641,9 @@ export function mountUi(host, engine) {
     editingEntry = null;
     peekedSecretNpc = null;
     panelNotice = null;
+    if (updatePrompt && updatePrompt.stage !== "updating") {
+      updatePrompt = null;
+    }
     if (noticeTimer) {
       clearTimeout(noticeTimer);
       noticeTimer = null;
@@ -636,7 +676,7 @@ export function mountUi(host, engine) {
           </div>
           <div class="inline-drawer-content">
             <p style="margin:6px 0;opacity:.8;font-size:12px">轻点屏幕上的「小地球」悬浮球或下方按钮打开可拖动浮窗。</p>
-            <button type="button" class="menu_button" id="nl4-open-from-drawer">打开「活世界」浮窗</button>
+            <button type="button" class="menu_button menu_button_icon" id="nl4-open-from-drawer" style="display:inline-flex;align-items:center;justify-content:center;width:auto;min-width:fit-content;max-width:100%;height:auto;aspect-ratio:auto;padding:6px 14px;white-space:nowrap;writing-mode:horizontal-tb;">打开「活世界」浮窗</button>
           </div>
         </div>`;
       box.querySelector("#nl4-open-from-drawer")?.addEventListener("click", open);
@@ -936,6 +976,72 @@ export function mountUi(host, engine) {
     panelNotice
       ? `<div id="nl4-panel-notice" class="nl4-notice nl4-notice-${esc(panelNotice.type)}" data-act="dismiss-notice" title="点击关闭提示">${esc(panelNotice.text)}</div>`
       : "";
+
+  const renderUpdateModalHtml = () => {
+    if (!updatePrompt) return "";
+    const info = updatePrompt.info || {};
+    const repoUrl = info.remoteUrl || DEFAULT_PLUGIN_REPO_URL;
+    if (updatePrompt.stage === "updating") {
+      return `
+        <div class="nl4-modal-backdrop" role="dialog" aria-modal="true" aria-label="插件更新提示">
+          <div class="nl4-update-modal">
+            <div class="nl4-update-modal-head"><span>⏳ 正在拉取更新…</span></div>
+            <div class="nl4-update-modal-body">正在通过酒馆拉取最新插件文件，请稍候几秒，暂时不要关闭页面。</div>
+          </div>
+        </div>`;
+    }
+    if (updatePrompt.stage === "done") {
+      const hashNote = updatePrompt.shortCommitHash ? `（${esc(updatePrompt.shortCommitHash)}）` : "";
+      return `
+        <div class="nl4-modal-backdrop" role="dialog" aria-modal="true" aria-label="插件更新完成">
+          <div class="nl4-update-modal">
+            <div class="nl4-update-modal-head">
+              <span>✅ 更新完成</span>
+              <button type="button" class="nl4-modal-close" data-act="update-modal-close" aria-label="关闭">✕</button>
+            </div>
+            <div class="nl4-update-modal-body">已成功拉取最新版本${hashNote}，刷新酒馆页面后即可生效！</div>
+            <div class="nl4-update-modal-actions">
+              <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="update-modal-reload">🔄 立即刷新页面</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="update-modal-close">稍后自己刷新</button>
+            </div>
+          </div>
+        </div>`;
+    }
+    if (updatePrompt.stage === "error") {
+      return `
+        <div class="nl4-modal-backdrop" role="dialog" aria-modal="true" aria-label="插件更新失败">
+          <div class="nl4-update-modal">
+            <div class="nl4-update-modal-head">
+              <span>⚠️ 更新未能完成</span>
+              <button type="button" class="nl4-modal-close" data-act="update-modal-close" aria-label="关闭">✕</button>
+            </div>
+            <div class="nl4-update-modal-body">${esc(updatePrompt.error || "更新失败，请稍后重试")}</div>
+            <div class="nl4-update-modal-actions">
+              <a class="nl4-btn nl4-btn-sm" href="${esc(repoUrl)}" target="_blank" rel="noopener noreferrer">前往仓库</a>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="update-modal-close">知道了</button>
+            </div>
+          </div>
+        </div>`;
+    }
+    const bodyText = info.canAutoUpdate
+      ? `作者已在 Git 仓库推送了新版本（当前 v${esc(VERSION)}${info.branch ? ` · ${esc(info.branch)}` : ""}），是否现在一键拉取更新？`
+      : `检测到新版本 v${esc(info.remoteVersion || "")}（当前 v${esc(VERSION)}）。当前为手动解压安装，请前往仓库下载覆盖。`;
+    return `
+      <div class="nl4-modal-backdrop" role="dialog" aria-modal="true" aria-label="发现插件新版本">
+        <div class="nl4-update-modal">
+          <div class="nl4-update-modal-head">
+            <span>✨ 发现插件新版本</span>
+            <button type="button" class="nl4-modal-close" data-act="update-modal-dismiss" aria-label="关闭">✕</button>
+          </div>
+          <div class="nl4-update-modal-body">${bodyText}</div>
+          <div class="nl4-update-modal-actions">
+            ${info.canAutoUpdate ? `<button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="update-modal-confirm">⬇️ 立即更新</button>` : ""}
+            <a class="nl4-btn nl4-btn-sm" href="${esc(repoUrl)}" target="_blank" rel="noopener noreferrer">查看仓库</a>
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="update-modal-dismiss">暂不更新</button>
+          </div>
+        </div>
+      </div>`;
+  };
 
   const notify = (type, msg) => {
     const text = String(msg || "");
@@ -2750,6 +2856,7 @@ export function mountUi(host, engine) {
                 ${renderToggleRow({ title: "显示屏幕悬浮「小地球」图标", desc: "关闭后仍可从酒馆魔法棒菜单或扩展设置里打开浮窗", attrs: 'data-setting="showFloatingButton"', checked: settings.showFloatingButton !== false })}
                 ${renderToggleRow({ title: "悬浮「小地球」贴边半隐藏", desc: "闲置时自动半隐藏在屏幕左右边缘只露出一点不挡正文", attrs: 'data-setting="orbAutoHideEdge"', checked: settings.orbAutoHideEdge !== false })}
                 ${renderToggleRow({ title: "悬浮球旁飘过极轻世界快报", desc: "后台刚生出世界事件或场外交集时，在悬浮球旁闪过 1 行 3 秒小提示", attrs: 'data-setting="showOrbPulse"', checked: settings.showOrbPulse !== false })}
+                ${renderToggleRow({ title: "打开浮窗时自动检查插件更新", desc: "检测到 Git 仓库有新提交时弹出小确认框提醒一键更新（每 6 小时最多静默查一次）", attrs: 'data-setting="autoCheckUpdate"', checked: settings.autoCheckUpdate !== false })}
                 ${renderControlRow({
                   title: "面板布局模式",
                   desc: "自动模式在手机窄屏下启用「左人右信息」紧凑双栏，电脑端保持完整手账布局",
@@ -2813,7 +2920,8 @@ export function mountUi(host, engine) {
       renderFoot(settings, budgetSnap) +
       renderRightBookTabs(chatState) +
       `<div class="nl4-resize" title="拖拽缩放窗口"></div>` +
-      renderNoticeHtml();
+      renderNoticeHtml() +
+      renderUpdateModalHtml();
 
     for (const d of panel.querySelectorAll("details[data-details-id]")) {
       const did = d.dataset?.detailsId;
@@ -3736,35 +3844,68 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "update-modal-confirm") {
+      if (!updatePrompt || updatePrompt.stage !== "available" || !updatePrompt.info?.canAutoUpdate) return;
+      const targetInfo = updatePrompt.info;
+      updatePrompt = { ...updatePrompt, stage: "updating", error: "" };
+      render();
+      const res = await applyPluginUpdate(host, targetInfo);
+      if (res?.ok) {
+        const rec = readJsonLS(UPDATE_CHECK_KEY, {}) || {};
+        delete rec.dismissedUntil;
+        delete rec.dismissedVersion;
+        writeJsonLS(UPDATE_CHECK_KEY, { ...rec, lastCheckedAt: Date.now() });
+        updatePrompt = { ...updatePrompt, stage: "done", shortCommitHash: res.shortCommitHash || "" };
+      } else {
+        updatePrompt = { ...updatePrompt, stage: "error", error: res?.error || "更新失败，请稍后重试" };
+      }
+      render();
+      return;
+    }
+
+    if (act === "update-modal-dismiss") {
+      sessionDismissedUpdate = true;
+      const prevRec = readJsonLS(UPDATE_CHECK_KEY, {}) || {};
+      const nextRec = {
+        ...prevRec,
+        lastCheckedAt: Date.now(),
+        dismissedUntil: Date.now() + DISMISS_MUTE_MS
+      };
+      if (updatePrompt?.info?.mode === "manual" && updatePrompt.info.remoteVersion) {
+        nextRec.dismissedVersion = updatePrompt.info.remoteVersion;
+      }
+      writeJsonLS(UPDATE_CHECK_KEY, nextRec);
+      updatePrompt = null;
+      render();
+      return;
+    }
+
+    if (act === "update-modal-close") {
+      updatePrompt = null;
+      render();
+      return;
+    }
+
+    if (act === "update-modal-reload") {
+      try {
+        window.location?.reload?.();
+      } catch {}
+      return;
+    }
+
     if (act === "check-update") {
       busyText = "检查中…";
       render();
       try {
-        const urls = [
-          `https://cdn.jsdelivr.net/gh/muzi9277/st-npc-life@main/manifest.json?t=${Date.now()}`,
-          `https://raw.githubusercontent.com/muzi9277/st-npc-life/main/manifest.json?t=${Date.now()}`
-        ];
-        let remoteVer = "";
-        for (const u of urls) {
-          try {
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 8000);
-            const r = await fetch(u, { cache: "no-store", signal: ctrl.signal }).finally(() => clearTimeout(timer));
-            if (r.ok) {
-              const j = await r.json();
-              if (j?.version) {
-                remoteVer = String(j.version).trim();
-                break;
-              }
-            }
-          } catch {}
-        }
-        if (!remoteVer) {
-          notify("warn", "未能连接 GitHub 检查版本（请检查网络/代理）");
-        } else if (remoteVer === VERSION) {
-          notify("success", `当前已是最新版本 v${VERSION}`);
+        const res = await checkPluginUpdate(host, { currentVersion: VERSION });
+        const prevRec = readJsonLS(UPDATE_CHECK_KEY, {}) || {};
+        writeJsonLS(UPDATE_CHECK_KEY, { ...prevRec, lastCheckedAt: Date.now() });
+        if (!res?.ok) {
+          notify("warn", res?.error || "未能连接仓库检查更新（请检查网络/代理）");
+        } else if (res.hasUpdate) {
+          updatePrompt = { stage: "available", info: res, error: "", shortCommitHash: "" };
         } else {
-          notify("info", `发现仓库版本 v${remoteVer}（当前 v${VERSION}），请到酒馆「扩展→管理扩展」点更新后强刷页面`);
+          notify("success", `当前已是最新版本 v${VERSION}`);
         }
       } finally {
         busyText = "";

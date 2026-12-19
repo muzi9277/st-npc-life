@@ -2,7 +2,6 @@ import { MAX_DIAGNOSTIC_LOGS } from "./constants.js";
 import { estimateTokens, stripEjsTemplates } from "./text.js";
 
 const diagnosticLogs = [];
-let lastRelayGenId = "";
 
 export function recordDiagnostic(entry) {
   const row = {
@@ -183,36 +182,7 @@ function parseExtraBodyJson(raw) {
   return parsed;
 }
 
-async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
-  const url = normalizeEndpoint(api.apiurl);
-  const headers = { "Content-Type": "application/json" };
-  if (api.key && String(api.key).trim()) {
-    headers.Authorization = `Bearer ${String(api.key).trim()}`;
-  }
-  const body = {
-    model: String(api.model).trim(),
-    messages,
-    stream: false
-  };
-  if (api.sendTemperature !== false) {
-    body.temperature = Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5;
-  }
-  if (maxTokens != null && Number(maxTokens) > 0) {
-    body.max_tokens = Math.round(Number(maxTokens));
-  }
-  Object.assign(body, buildReasoningPayload(api, opts.reasoningVariant || "primary"));
-  const extra = parseExtraBodyJson(api.extraBody);
-  if (extra) {
-    Object.assign(body, extra);
-  }
-
-  const res = await fetch(url, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-    signal
-  });
-  const rawText = await res.text();
+function parseChatCompletionResponse(rawText, res, opts = {}) {
   let data = null;
   try {
     data = JSON.parse(rawText);
@@ -249,6 +219,81 @@ async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
   return { text: str, truncated: finishReason === "length", reasoningOnly: false };
 }
 
+async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
+  const url = normalizeEndpoint(api.apiurl);
+  const headers = { "Content-Type": "application/json" };
+  if (api.key && String(api.key).trim()) {
+    headers.Authorization = `Bearer ${String(api.key).trim()}`;
+  }
+  const body = {
+    model: String(api.model).trim(),
+    messages,
+    stream: false
+  };
+  if (api.sendTemperature !== false) {
+    body.temperature = Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5;
+  }
+  if (maxTokens != null && Number(maxTokens) > 0) {
+    body.max_tokens = Math.round(Number(maxTokens));
+  }
+  Object.assign(body, buildReasoningPayload(api, opts.reasoningVariant || "primary"));
+  const extra = parseExtraBodyJson(api.extraBody);
+  if (extra) {
+    Object.assign(body, extra);
+  }
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal
+  });
+  const rawText = await res.text();
+  return parseChatCompletionResponse(rawText, res, opts);
+}
+
+async function fetchViaStBackendOnce(host, api, messages, maxTokens, signal, opts = {}) {
+  const st = host?.getST?.();
+  const reqHeaders = typeof st?.getRequestHeaders === "function" ? st.getRequestHeaders() : null;
+  const reverseProxy = normalizeRelayBaseUrl(api.apiurl);
+  const proxyKey = String(api.key || "").trim();
+  const model = String(api.model || "").trim();
+  if (!reverseProxy || !model) {
+    throw new Error("酒馆转发模式缺少副 API 地址或模型名称，已中止请求以防误走主接口");
+  }
+  const cleanMessages = messages.map((m) => ({
+    role: m.role || "user",
+    content: stripEjsTemplates(String(m.content || ""))
+  }));
+  const body = {
+    chat_completion_source: "openai",
+    reverse_proxy: reverseProxy,
+    proxy_password: proxyKey,
+    model,
+    messages: cleanMessages,
+    stream: false
+  };
+  if (api.sendTemperature !== false) {
+    body.temperature = Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5;
+  }
+  if (maxTokens != null && Number(maxTokens) > 0) {
+    body.max_tokens = Math.round(Number(maxTokens));
+  }
+  const reasoningExtra = buildReasoningPayload(api, opts.reasoningVariant || "primary");
+  if (reasoningExtra.reasoning_effort) {
+    body.reasoning_effort = reasoningExtra.reasoning_effort;
+  }
+
+  const res = await fetch("/api/backends/chat-completions/generate", {
+    method: "POST",
+    headers: { ...(reqHeaders || {}), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal
+  });
+  const rawText = await res.text();
+  return parseChatCompletionResponse(rawText, res, opts);
+}
+
 async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs = 180000, externalSignal = null) {
   const th = host.getTH?.();
   if (!th || typeof th.generateRaw !== "function") {
@@ -282,12 +327,6 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
   }
 
   const genId = `nl4_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  if (lastRelayGenId && lastRelayGenId !== genId) {
-    try {
-      th.stopGenerationById?.(lastRelayGenId);
-    } catch {}
-  }
-  lastRelayGenId = genId;
   let timer = null;
   let onExternalAbort = null;
   let raw;
@@ -303,9 +342,6 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
       }),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
-          try {
-            th.stopGenerationById?.(genId);
-          } catch {}
           const err = new Error(`请求超时（>${Math.round(timeoutMs / 1000)}s）`);
           err.name = "AbortError";
           err.isTimeout = true;
@@ -313,9 +349,7 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
         }, timeoutMs);
         if (externalSignal) {
           onExternalAbort = () => {
-            try {
-              th.stopGenerationById?.(genId);
-            } catch {}
+            // Do NOT call th.stopGenerationById here: TavernHelper emits global GENERATION_STOPPED, which kills other plugins' ST requests.
             const err = new Error("已手动终止本次更新");
             err.name = "AbortError";
             err.isUserAbort = true;
@@ -327,7 +361,6 @@ async function callViaTavernRelayOnce(host, api, messages, maxTokens, timeoutMs 
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-    if (lastRelayGenId === genId) lastRelayGenId = "";
     if (externalSignal && onExternalAbort) {
       externalSignal.removeEventListener?.("abort", onExternalAbort);
     }
@@ -406,6 +439,10 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     try {
       if (api.direct !== false) {
         return await fetchDirectOnce(api, messages, mt, controller?.signal, { kind, reasoningVariant });
+      }
+      const st = host?.getST?.();
+      if (typeof st?.getRequestHeaders === "function" && typeof fetch === "function") {
+        return await fetchViaStBackendOnce(host, api, messages, mt, controller?.signal, { kind, reasoningVariant });
       }
       return await callViaTavernRelayOnce(host, api, messages, mt, timeoutMs, externalSignal);
     } catch (err) {

@@ -553,3 +553,186 @@ export function createHostAdapter(overrides = {}) {
     events
   };
 }
+
+const DEFAULT_REPO_URL = "https://github.com/muzi9277/st-npc-life";
+
+/**
+ * Compare dotted numeric version strings ("4.6.4" vs "4.6.3"). Returns 1, -1, or 0.
+ */
+export function compareSemver(a, b) {
+  const pa = String(a || "").trim().replace(/^v/i, "").split(".").map((x) => Math.max(0, parseInt(x, 10) || 0));
+  const pb = String(b || "").trim().replace(/^v/i, "").split(".").map((x) => Math.max(0, parseInt(x, 10) || 0));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
+
+/**
+ * Detect installed extension folder name from module URL (handles renamed clones cleanly).
+ */
+export function detectExtensionFolderName(moduleUrl = import.meta.url) {
+  try {
+    const m = String(moduleUrl || "").match(/\/third-party\/([^/?#]+)\//);
+    if (m && m[1]) return decodeURIComponent(m[1]);
+  } catch {}
+  return "st-npc-life";
+}
+
+async function fetchWithTimeout(url, init = {}, timeoutMs = 8000) {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, { ...init, signal: ctrl?.signal });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Check whether a newer plugin version exists:
+ * 1) SillyTavern native Git check (/api/extensions/discover + /api/extensions/version) — catches ANY new commit!
+ * 2) Fallback online manifest.json semver check (for manual ZIP installs or when ST Git check is unavailable).
+ */
+export async function checkPluginUpdate(
+  host,
+  { currentVersion = "", timeoutMs = 8000, repoUrl = DEFAULT_REPO_URL } = {}
+) {
+  const st = host?.getST?.();
+  const reqHeaders = typeof st?.getRequestHeaders === "function" ? st.getRequestHeaders() : null;
+  if (reqHeaders && typeof fetch === "function") {
+    const folderName = detectExtensionFolderName();
+    let knownGlobal = null;
+    try {
+      const discRes = await fetchWithTimeout(
+        "/api/extensions/discover",
+        { method: "GET", headers: reqHeaders, cache: "no-store" },
+        Math.min(timeoutMs, 5000)
+      );
+      if (discRes && discRes.ok) {
+        const list = await discRes.json();
+        if (Array.isArray(list)) {
+          const hit = list.find(
+            (e) =>
+              e &&
+              (e.name === `third-party/${folderName}` ||
+                String(e.name || "").endsWith(`/${folderName}`))
+          );
+          if (hit) knownGlobal = hit.type === "global";
+        }
+      }
+    } catch {}
+
+    const candidates = knownGlobal !== null ? [knownGlobal] : [false, true];
+    let fellOutNonGit = false;
+    for (const isGlobal of candidates) {
+      try {
+        const vRes = await fetchWithTimeout(
+          "/api/extensions/version",
+          {
+            method: "POST",
+            headers: { ...reqHeaders, "Content-Type": "application/json" },
+            body: JSON.stringify({ extensionName: folderName, global: isGlobal })
+          },
+          timeoutMs
+        );
+        if (!vRes) continue;
+        if (vRes.status === 404) continue;
+        if (!vRes.ok) break;
+        const data = await vRes.json();
+        const commitHash = String(data?.currentCommitHash || "").trim();
+        if (commitHash) {
+          return {
+            ok: true,
+            hasUpdate: data?.isUpToDate === false,
+            mode: "git",
+            canAutoUpdate: true,
+            extensionName: folderName,
+            global: Boolean(isGlobal),
+            branch: String(data?.currentBranchName || "main"),
+            currentCommit: commitHash.slice(0, 7),
+            remoteUrl: String(data?.remoteUrl || repoUrl).replace(/\.git$/i, ""),
+            currentVersion
+          };
+        }
+        fellOutNonGit = true;
+        break;
+      } catch {}
+    }
+    if (fellOutNonGit) {
+      // Directory exists without Git metadata -> fall through to manifest semver check
+    }
+  }
+
+  const urls = [
+    `https://cdn.jsdelivr.net/gh/muzi9277/st-npc-life@main/manifest.json?t=${Date.now()}`,
+    `https://raw.githubusercontent.com/muzi9277/st-npc-life/main/manifest.json?t=${Date.now()}`
+  ];
+  for (const u of urls) {
+    try {
+      const r = await fetchWithTimeout(u, { cache: "no-store" }, Math.min(timeoutMs, 6000));
+      if (r && r.ok) {
+        const j = await r.json();
+        if (j?.version) {
+          const remoteVersion = String(j.version).trim();
+          const hasUpdate = currentVersion ? compareSemver(remoteVersion, currentVersion) > 0 : false;
+          return {
+            ok: true,
+            hasUpdate,
+            mode: "manual",
+            canAutoUpdate: false,
+            remoteVersion,
+            currentVersion,
+            remoteUrl: repoUrl
+          };
+        }
+      }
+    } catch {}
+  }
+
+  return { ok: false, hasUpdate: false, error: "未能连接仓库检查更新（请检查网络或代理）" };
+}
+
+/**
+ * Pull the latest Git commit using SillyTavern's native /api/extensions/update endpoint.
+ */
+export async function applyPluginUpdate(
+  host,
+  { extensionName = "st-npc-life", global = false, timeoutMs = 30000, repoUrl = DEFAULT_REPO_URL } = {}
+) {
+  const st = host?.getST?.();
+  const reqHeaders = typeof st?.getRequestHeaders === "function" ? st.getRequestHeaders() : null;
+  if (!reqHeaders || typeof fetch !== "function") {
+    return { ok: false, error: "当前环境不支持一键拉取更新，请前往酒馆「扩展 → 管理扩展」手动更新" };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      "/api/extensions/update",
+      {
+        method: "POST",
+        headers: { ...reqHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ extensionName, global: Boolean(global) })
+      },
+      timeoutMs
+    );
+    if (res.status === 403) {
+      return { ok: false, error: "当前账号无权更新全局扩展，请使用管理员账号或在酒馆「管理扩展」中更新" };
+    }
+    if (!res.ok) {
+      return { ok: false, error: "拉取更新失败（可能是本地修改过插件文件产生冲突或网络中断），请到酒馆「扩展 → 管理扩展」查看" };
+    }
+    const data = await res.json();
+    return {
+      ok: true,
+      shortCommitHash: String(data?.shortCommitHash || ""),
+      isUpToDate: Boolean(data?.isUpToDate),
+      remoteUrl: String(data?.remoteUrl || repoUrl).replace(/\.git$/i, "")
+    };
+  } catch {
+    return { ok: false, error: "拉取更新超时或网络中断，请稍后重试" };
+  }
+}

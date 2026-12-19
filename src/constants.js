@@ -178,6 +178,7 @@ export function createDefaultSettings() {
     showFloatingButton: true,
     orbAutoHideEdge: true,
     showOrbPulse: true,
+    autoCheckUpdate: true,
     uiLayout: "auto", // "auto" | "desktop" | "mobile"
 
     // Sub-API config (STRICTLY secondary API only, 0 main-model fallback)

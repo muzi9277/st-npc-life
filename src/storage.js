@@ -140,6 +140,7 @@ function mergeSettings(raw) {
     ...base,
     ...raw,
     showOrbPulse: raw.showOrbPulse !== false,
+    autoCheckUpdate: raw.autoCheckUpdate !== false,
     autoUpdateInterval,
     apiProfiles: profiles,
     activeApiProfileId,
