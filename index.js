@@ -95,6 +95,22 @@ async function boot() {
 
     const host = createHostAdapter();
     const engine = createNpcLifeEngine(host);
+    // Expose safe read-only public snapshot API for external plugins (database / phone extensions)
+    const publicApi = Object.freeze({
+      version: VERSION,
+      getVersion: () => VERSION,
+      getPublicSnapshot: () => engine.getPublicSnapshot(),
+      subscribe: (fn) =>
+        typeof fn === "function"
+          ? engine.subscribe(() => {
+              try {
+                fn(engine.getPublicSnapshot());
+              } catch {}
+            })
+          : () => {}
+    });
+    globalThis.NpcLifeAPI = publicApi;
+    if (typeof window !== "undefined") window.NpcLifeAPI = publicApi;
     // Mount floating orb & entry points IMMEDIATELY so mobile users never wait on TavernHelper
     const ui = mountUi(host, engine);
     const ev = host.events.types();
