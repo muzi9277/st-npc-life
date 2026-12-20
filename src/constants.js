@@ -1,4 +1,4 @@
-export const VERSION = "4.6.4";
+export const VERSION = "4.6.5";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -157,6 +157,12 @@ export const SETTINGS_PRESET_DEFS = [
 export const MAX_WORLD_ECHOES = 4;
 export const MAX_NPC_ECHOES_PER_NPC = 2;
 export const ECHO_STAGES = ["dormant", "ripe", "surfaced", "healed", "resolved"];
+export const MAX_WORLD_DIRECTIONS = 3;
+export const DIRECTION_HORIZONS = {
+  near: { key: "near", label: "近期", icon: "🔥", rangeLabel: "约3~6轮", minTurns: 3, maxTurns: 6 },
+  mid: { key: "mid", label: "中期", icon: "🌊", rangeLabel: "约7~14轮", minTurns: 7, maxTurns: 14 },
+  long: { key: "long", label: "长线", icon: "🕯️", rangeLabel: "约15~30轮", minTurns: 15, maxTurns: 30 }
+};
 
 export const CLOCK_OUTCOMES = {
   dead: { label: "死亡", icon: "💀", fatal: true },
@@ -311,6 +317,7 @@ export function createEmptyChatState() {
         recentCoop: { sig: "", streak: 0, lastFloor: -1 }
       },
       clocks: [],
+      directions: [], // [{ id, text, horizon, status, progress, targetTurns, elapsedTurns, createdFloor, lastTickFloor, lastTwist, lastNote, targetNpcs, doneFloor, createdAt }]
       echoes: [], // [{ id, kind, owner, originCause, currentForm, evolutionLog, triggers, location, stage, createdFloor, readyFloor, lastTriggeredFloor, triggerCount, revealed, storyTime, createdAt }]
       deletedEchoSigs: [],
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }

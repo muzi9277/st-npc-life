@@ -6,7 +6,20 @@
  * 但要是一声不响直接拿走，他会觉得不礼貌并且掉小珍珠的 (；′⌒`)
  */
 
-import { DETAIL_STATUS_FIELDS, GENERIC_TITLES, KEYS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, VERSION, createBlankNpcCard, getEnabledDetailFields } from "./constants.js";
+import {
+  DETAIL_STATUS_FIELDS,
+  GENERIC_TITLES,
+  KEYS,
+  MAX_WORLD_DIRECTIONS,
+  NPC_ACTIVITY_MODES,
+  NPC_BOND_KINDS,
+  NPC_STANCES,
+  NPC_TIERS,
+  PLACEHOLDER_NPC_NAMES,
+  VERSION,
+  createBlankNpcCard,
+  getEnabledDetailFields
+} from "./constants.js";
 import { callSubApi, createTurnBudget, parseJsonRobust, recordDiagnostic } from "./api.js";
 import {
   addClockWithRules,
@@ -93,6 +106,19 @@ import {
 } from "./text.js";
 import { ensureRelProfile, normalizeInteractionSignal, reconcileSubApiStance } from "./relationship.js";
 import { findNpcPersonaRef, formatPublicLivingWorldDigest, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
+import {
+  buildNpcLifeBridgeSnapshot,
+  evaluateGmYield,
+  formatGmSubApiContextBlock,
+  readGmBridgeSnapshot
+} from "./gmBridge.js";
+import {
+  applyDirectionUpdatesFromSubApi,
+  buildDirectionSubApiBlock,
+  createWorldDirection,
+  isDirectionStanceLocked,
+  tickWorldDirections
+} from "./directions.js";
 
 export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状态引擎：让世界里的 NPC 在主角视野之外也保持真实立体生活与人际往来。
 只输出严格 JSON（首字符 {，末字符 }；禁止 <think> / <reasoning> / 代码围栏及任何 JSON 外文本）。
@@ -287,6 +313,8 @@ export function buildUpdateMessages({
   coreOnly = false,
   currentFloor = 0,
   directorBlock = "",
+  directionBlock = "",
+  gmContextBlock = "",
   skipHighBondNpcs = [],
   arbiterHandlesOffstage = false,
   expandMacro
@@ -326,6 +354,9 @@ export function buildUpdateMessages({
   }
 
   const dynamicWorldParts = [];
+  if (gmContextBlock) {
+    dynamicWorldParts.push(gmContextBlock);
+  }
   if ((chatState.playerAliases || []).length) {
     dynamicWorldParts.push(`【已识别主角化名/马甲（严禁建卡）】${chatState.playerAliases.join("、")}`);
   }
@@ -456,6 +487,7 @@ export function buildUpdateMessages({
       detailFieldsHint,
       animalHint,
       directorBlock,
+      directionBlock,
       editedTruthAnchor,
       directiveBlock,
       offstageMustReturnHint,
@@ -751,8 +783,8 @@ export function mergeUpdateResponse(
   }
 
   const metaKeys = new Set([
-    "剧情时间", "主角位置", "主角化名", "当前场景", "移除NPC", "势力警觉", "世界事件", "世界近况", "因果余响", "幕后交集", "幕后支线", "新命运钟", "解除命运钟",
-    "storyTime", "playerLocation", "playerAliases", "sceneState", "removeNpcs", "arcs", "worldEvents", "echoes"
+    "剧情时间", "主角位置", "主角化名", "当前场景", "移除NPC", "势力警觉", "世界事件", "世界近况", "因果余响", "大方向进展", "幕后交集", "幕后支线", "新命运钟", "解除命运钟",
+    "storyTime", "playerLocation", "playerAliases", "sceneState", "removeNpcs", "arcs", "worldEvents", "echoes", "directions"
   ]);
   if (typeof parsedData["剧情时间"] === "string" && parsedData["剧情时间"].trim()) {
     chatState.storyTime = parsedData["剧情时间"].trim();
@@ -992,9 +1024,13 @@ export function mergeUpdateResponse(
       if (NPC_ACTIVITY_MODES.includes(nextActivityMode) && !card.activityModeLocked && !card["活动模式"]) {
         card["活动模式"] = nextActivityMode;
       }
+      const dirStanceLocked = !hasDirective && isDirectionStanceLocked(chatState, existingName);
       const nextBondKind = String(val["关系性质"] || val.bondKind || "").trim();
       if (NPC_BOND_KINDS.includes(nextBondKind) && !card.bondKindLocked) {
-        card["关系性质"] = nextBondKind;
+        const rushedBond = dirStanceLocked && (nextBondKind === "随从部下" || nextBondKind === "暧昧恋人");
+        if (!rushedBond) {
+          card["关系性质"] = nextBondKind;
+        }
       }
       if (!card.entityKindLocked) {
         if (val["动物伙伴"] === true || val.entityKind === "animal" || String(val["角色类型"] || "").trim() === "动物") {
@@ -1005,7 +1041,17 @@ export function mergeUpdateResponse(
       }
 
       // Code-level Stance Anti-Sycophancy Hysteresis & behavioral evidence reconciliation
-      const nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
+      let nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
+      if (dirStanceLocked && nextStance) {
+        const prevStance = String(card["对主角立场"] || "中立").trim();
+        if (prevStance === "敌对" && (nextStance === "亲密" || nextStance === "友善" || nextStance === "中立")) {
+          nextStance = "戒备";
+        } else if (prevStance === "戒备" && (nextStance === "亲密" || nextStance === "友善")) {
+          nextStance = "戒备";
+        } else if (prevStance === "中立" && nextStance === "亲密") {
+          nextStance = "友善";
+        }
+      }
       reconcileSubApiStance(card, nextStance, floorId, { allowDirectiveShift: hasDirective });
       const incomingMindFields = new Set();
       for (const f of strFields) {
@@ -1125,6 +1171,11 @@ export function mergeUpdateResponse(
     }
   }
 
+  // Optional 0-extra-request world direction progress notes & safe completion
+  if (Array.isArray(parsedData["大方向进展"])) {
+    applyDirectionUpdatesFromSubApi(chatState, parsedData["大方向进展"], { floorId });
+  }
+
   // Optional 0-extra-request off-stage NPC-to-NPC interactions (participant-only ledger facts)
   const addedInteractionIds = [];
   if (settings.livingWorld?.npcInteractionsEnabled !== false && Array.isArray(parsedData["幕后交集"])) {
@@ -1205,6 +1256,42 @@ export function createNpcLifeEngine(host) {
   let lastTurnLanding = null;
   let latestWorldPulse = null;
   let lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
+  let gmBridgeSnap = null;
+
+  const resolveActiveGmSnap = () => {
+    const curChatId = String(host.chat.currentChatId?.() || "").trim();
+    const live = readGmBridgeSnapshot(curChatId);
+    if (live) {
+      gmBridgeSnap = live;
+      return live;
+    }
+    if (gmBridgeSnap && typeof gmBridgeSnap === "object") {
+      const snapChatId = String(gmBridgeSnap.chatId || "").trim();
+      if (!curChatId || !snapChatId || curChatId === snapChatId) {
+        return gmBridgeSnap;
+      }
+    }
+    return null;
+  };
+
+  const setGmBridgeSnapshot = (snap) => {
+    gmBridgeSnap = snap && typeof snap === "object" ? structuredClone(snap) : null;
+    return gmBridgeSnap;
+  };
+
+  const getBridgeSnapshot = () => {
+    const recent = cleanReplyText(host.chat.getRecentAssistantMessages?.(1)?.[0]?.message || "", 0);
+    const latestUserText = host.chat.getLatestUserMessage?.() || "";
+    const curFloor = Number.isSafeInteger(Number(chatState.lastProcessedFloor)) && Number(chatState.lastProcessedFloor) >= 0
+      ? Number(chatState.lastProcessedFloor)
+      : Math.max(0, host.chat.lastMessageId?.() ?? 0);
+    return buildNpcLifeBridgeSnapshot(chatState, settings, {
+      chatId: host.chat.currentChatId?.() || "",
+      floorId: curFloor,
+      recentReply: recent,
+      latestUserText
+    });
+  };
 
   const extractStageTrackItems = (stageText = "", npcs = {}) => {
     const inner = String(stageText || "")
@@ -1255,6 +1342,7 @@ export function createNpcLifeEngine(host) {
     bumpChatEpoch();
     abortCurrentUpdate();
     latestWorldPulse = null;
+    gmBridgeSnap = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     chatState = loadChatState(host);
     emitChange();
@@ -1321,13 +1409,15 @@ export function createNpcLifeEngine(host) {
     const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
     const playerName = host.chat.getPlayerInfo?.().name || "";
     const stageRole = settings.livingWorld?.stageInjectRole === "user" ? "user" : "system";
+    const gmYield = evaluateGmYield(resolveActiveGmSnap());
     const stageRes = stageEnabled
       ? buildStagePromptInjectionDetailed(chatState, settings, {
           recentReply: recentText,
           latestUserText,
           currentFloor,
           playerName,
-          isContinue
+          isContinue,
+          gmYield
         })
       : { text: "", ambientHint: null, triggeredEchoIds: [], dedup: null };
     const stageText = stageRes.text;
@@ -1696,6 +1786,11 @@ export function createNpcLifeEngine(host) {
       if (ec.owner === oldName) ec.owner = cleanNew;
       if (Array.isArray(ec.triggers)) ec.triggers = ec.triggers.map((t) => (t === oldName ? cleanNew : t));
     }
+    for (const d of targetState.world?.directions || []) {
+      if (d && Array.isArray(d.targetNpcs)) {
+        d.targetNpcs = d.targetNpcs.map((n) => (n === oldName ? cleanNew : n));
+      }
+    }
     const am = targetState.world?.arcMeta;
     if (am) {
       if (am.npcActivityTrack?.[oldName]) {
@@ -1764,6 +1859,11 @@ export function createNpcLifeEngine(host) {
       }
     }
     targetState.world.echoes = (targetState.world.echoes || []).filter((ec) => !ec || ec.owner !== name);
+    for (const d of targetState.world?.directions || []) {
+      if (d && Array.isArray(d.targetNpcs)) {
+        d.targetNpcs = d.targetNpcs.filter((n) => n !== name);
+      }
+    }
     for (const r of targetState.world.rumors || []) {
       if (!r) continue;
       if (r.originNpc === name) r.originNpc = "";
@@ -1860,12 +1960,29 @@ export function createNpcLifeEngine(host) {
     const cleanTier = String(tier || "").trim();
     const card = chatState.npcs[cleanName];
     if (!card || !NPC_TIERS.includes(cleanTier)) return chatState;
-    card.tier = cleanTier;
-    card.tierLocked = true;
+    const effectiveEditFloor = Math.max(
+      0,
+      Number(chatState.lastProcessedFloor) || 0,
+      activeUpdateFloor >= 0 ? activeUpdateFloor : 0
+    );
+    const applyTier = (targetCard) => {
+      targetCard.tier = cleanTier;
+      targetCard.tierLocked = true;
+      const prevEdited =
+        targetCard.userEditedAtFloor === effectiveEditFloor && Array.isArray(targetCard.userEditedFields)
+          ? targetCard.userEditedFields
+          : [];
+      targetCard.userEditedAtFloor = effectiveEditFloor;
+      targetCard.userEditedFields = Array.from(new Set([...prevEdited, "tier"])).slice(0, 10);
+    };
+    applyTier(card);
     recordInFlightMutation((st) => {
-      if (st?.npcs?.[cleanName]) {
-        st.npcs[cleanName].tier = cleanTier;
-        st.npcs[cleanName].tierLocked = true;
+      if (st?.npcs?.[cleanName]) applyTier(st.npcs[cleanName]);
+    });
+    syncManualMutationToSnapshots(host, (snap) => {
+      if (snap?.npcs?.[cleanName]) {
+        snap.npcs[cleanName].tier = cleanTier;
+        snap.npcs[cleanName].tierLocked = true;
       }
     });
     return await persistState(null, true);
@@ -1884,6 +2001,72 @@ export function createNpcLifeEngine(host) {
       recordInFlightMutation((st) => mutatorFn(st));
     }
     return await persistState(null, syncWb);
+  };
+
+  const addDirection = async (rawText, horizon = "mid") => {
+    const cleanText = String(rawText || "").trim().slice(0, 160);
+    if (!cleanText) return { ok: false, reason: "请输入大方向内容" };
+    const existingOpen = (chatState.world?.directions || []).filter((d) => d && d.status !== "done");
+    if (existingOpen.length >= MAX_WORLD_DIRECTIONS) {
+      return { ok: false, reason: `最多同时挂 ${MAX_WORLD_DIRECTIONS} 条大方向，请先删掉或结项旧条目` };
+    }
+    const curFloor = Math.max(0, Number(chatState.lastProcessedFloor) || 0, host.chat.lastMessageId?.() ?? 0);
+    const created = createWorldDirection(cleanText, horizon, { floor: curFloor, npcs: chatState.npcs });
+    if (!created) return { ok: false, reason: "内容为空" };
+    await mutateWorldAndSync((st) => {
+      if (!Array.isArray(st.world.directions)) st.world.directions = [];
+      st.world.directions.unshift(structuredClone(created));
+    }, { syncWb: false });
+    return { ok: true, direction: created };
+  };
+
+  const nudgeDirection = async (id) => {
+    const targetId = String(id || "").trim();
+    if (!targetId) return false;
+    await mutateWorldAndSync((st) => {
+      const dir = (st.world?.directions || []).find((d) => d && d.id === targetId && d.status !== "done");
+      if (!dir) return;
+      dir.status = "active";
+      dir.elapsedTurns = (Number(dir.elapsedTurns) || 0) + 1;
+      dir.progress = Math.min(99, (Number(dir.progress) || 0) + 18);
+      if (dir.progress >= 84) dir.lastTwist = "climax_door";
+    }, { syncWb: false });
+    return true;
+  };
+
+  const toggleDirectionPause = async (id) => {
+    const targetId = String(id || "").trim();
+    if (!targetId) return false;
+    await mutateWorldAndSync((st) => {
+      const dir = (st.world?.directions || []).find((d) => d && d.id === targetId && d.status !== "done");
+      if (!dir) return;
+      dir.status = dir.status === "paused" ? "active" : "paused";
+    }, { syncWb: false });
+    return true;
+  };
+
+  const completeDirection = async (id) => {
+    const targetId = String(id || "").trim();
+    if (!targetId) return false;
+    const curFloor = Math.max(0, Number(chatState.lastProcessedFloor) || 0);
+    await mutateWorldAndSync((st) => {
+      const dir = (st.world?.directions || []).find((d) => d && d.id === targetId);
+      if (!dir) return;
+      dir.status = "done";
+      dir.progress = 100;
+      dir.doneFloor = curFloor;
+    }, { syncWb: false });
+    return true;
+  };
+
+  const deleteDirection = async (id) => {
+    const targetId = String(id || "").trim();
+    if (!targetId) return false;
+    await mutateWorldAndSync((st) => {
+      if (!Array.isArray(st.world?.directions)) return;
+      st.world.directions = st.world.directions.filter((d) => d && d.id !== targetId);
+    }, { syncWb: false });
+    return true;
   };
 
   const getUpdateSyncStatus = () => {
@@ -1925,6 +2108,7 @@ export function createNpcLifeEngine(host) {
     bumpChatEpoch();
     abortCurrentUpdate();
     latestWorldPulse = null;
+    gmBridgeSnap = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];
@@ -2034,7 +2218,8 @@ export function createNpcLifeEngine(host) {
       if (!card || typeof card !== "object") continue;
       const editedHere = Number(card.userEditedAtFloor) === Number(floorId) && Array.isArray(card.userEditedFields) && card.userEditedFields.length > 0;
       const hasDirective = Boolean(String(card.playerDirective || "").trim());
-      if (!editedHere && !hasDirective) continue;
+      const hasLocks = Boolean(card.tierLocked || card.entityKindLocked);
+      if (!editedHere && !hasDirective && !hasLocks) continue;
       const fields = {};
       if (editedHere) {
         for (const k of card.userEditedFields) {
@@ -2047,14 +2232,14 @@ export function createNpcLifeEngine(host) {
         }
         if (card.activityModeLocked) fields.activityModeLocked = true;
         if (card.bondKindLocked) fields.bondKindLocked = true;
-        if (card.tierLocked) {
-          fields.tierLocked = true;
-          fields.tier = card.tier;
-        }
-        if (card.entityKindLocked) {
-          fields.entityKindLocked = true;
-          fields.entityKind = card.entityKind || "normal";
-        }
+      }
+      if (card.tierLocked) {
+        fields.tierLocked = true;
+        fields.tier = card.tier;
+      }
+      if (card.entityKindLocked) {
+        fields.entityKindLocked = true;
+        fields.entityKind = card.entityKind || "normal";
       }
       if (hasDirective) fields.playerDirective = card.playerDirective;
       captured[name] = {
@@ -2170,27 +2355,45 @@ export function createNpcLifeEngine(host) {
 
         // Ironclad same-floor re-run guard: ALWAYS restore clean pre-floor baseline before analyzing any already-processed floor
         // (covers Regenerate, Swipe, Continue, Edit, and manual double-clicks), while preserving user manual edits made on this floor.
-        const existingRollEntry = getFloorRollEntry(host, floorId);
-        if (existingRollEntry?.preSnap) {
-          const savedManualEdits = captureFloorManualEdits(workingState, floorId);
-          workingState = restoreStateFromSnap(workingState, existingRollEntry.preSnap, Math.max(-1, floorId - 1));
-          reapplyFloorManualEdits(workingState, savedManualEdits);
-        } else if (Number(workingState.lastProcessedFloor) >= floorId) {
-          const savedManualEdits = captureFloorManualEdits(workingState, floorId);
-          const validFloors = (workingState.snapshotFloors || [])
-            .filter((f) => f <= Math.max(-1, floorId - 1))
-            .sort((a, b) => b - a);
-          for (const vf of validFloors) {
-            const vSnap = host.storage.readMessageMeta?.(vf, KEYS.FLOOR_SNAP);
-            if (vSnap && typeof vSnap === "object" && vSnap.npcs) {
-              workingState = restoreStateFromSnap(workingState, { ...vSnap, lastProcessedFloor: vf }, Math.max(-1, floorId - 1));
-              reapplyFloorManualEdits(workingState, savedManualEdits);
-              break;
+        // Exception: same-floor ⭐ 仅更核心 refines existing core NPCs IN PLACE without wiping floor-0 or non-core NPCs.
+        const isSameFloorCoreRefine = Boolean(coreOnly && Number(workingState.lastProcessedFloor) === floorId);
+        const coreBackupCards = {};
+        if (coreOnly && !isSameFloorCoreRefine) {
+          for (const [nm, c] of Object.entries(workingState.npcs || {})) {
+            if (c && c.tracked !== false && !isDeceased(workingState, nm) && resolveNpcTier(c) === "core") {
+              coreBackupCards[nm] = structuredClone(c);
             }
           }
-          ensureFloorPreSnap(host, floorId, workingState);
-        } else {
-          ensureFloorPreSnap(host, floorId, workingState);
+        }
+        const existingRollEntry = getFloorRollEntry(host, floorId);
+        if (!isSameFloorCoreRefine) {
+          if (existingRollEntry?.preSnap) {
+            const savedManualEdits = captureFloorManualEdits(workingState, floorId);
+            workingState = restoreStateFromSnap(workingState, existingRollEntry.preSnap, Math.max(-1, floorId - 1));
+            reapplyFloorManualEdits(workingState, savedManualEdits);
+          } else if (Number(workingState.lastProcessedFloor) >= floorId) {
+            const savedManualEdits = captureFloorManualEdits(workingState, floorId);
+            const validFloors = (workingState.snapshotFloors || [])
+              .filter((f) => f <= Math.max(-1, floorId - 1))
+              .sort((a, b) => b - a);
+            for (const vf of validFloors) {
+              const vSnap = host.storage.readMessageMeta?.(vf, KEYS.FLOOR_SNAP);
+              if (vSnap && typeof vSnap === "object" && vSnap.npcs) {
+                workingState = restoreStateFromSnap(workingState, { ...vSnap, lastProcessedFloor: vf }, Math.max(-1, floorId - 1));
+                reapplyFloorManualEdits(workingState, savedManualEdits);
+                break;
+              }
+            }
+            ensureFloorPreSnap(host, floorId, workingState);
+          } else {
+            ensureFloorPreSnap(host, floorId, workingState);
+          }
+          if (coreOnly && Object.keys(coreBackupCards).length > 0) {
+            workingState.npcs = workingState.npcs || {};
+            for (const [nm, card] of Object.entries(coreBackupCards)) {
+              if (!workingState.npcs[nm]) workingState.npcs[nm] = card;
+            }
+          }
         }
 
         const replyCap = settings.cost?.tokenSlimMode !== false ? Number(settings.cost?.replyCharCap) || 0 : 0;
@@ -2229,8 +2432,10 @@ export function createNpcLifeEngine(host) {
         }
 
         const prevStoryTime = workingState.storyTime || "";
-        // Advance fate clocks locally (0 API calls; supports YYYY-MM-DD & "第 X 天")
-        const clockTick = advanceFateClocks(workingState, latestClean, settings, { floorId });
+        // Advance fate clocks locally (skip re-ticking when refining core NPCs on the exact same floor)
+        const clockTick = isSameFloorCoreRefine
+          ? { elapsedDays: 0, triggered: [], dateAdvanced: false }
+          : advanceFateClocks(workingState, latestClean, settings, { floorId });
 
         // Decide BEFORE main update whether the ensemble engine will handle offstage NPCs this turn (prevents same-turn double-write)
         const arbiterPlan =
@@ -2270,6 +2475,15 @@ export function createNpcLifeEngine(host) {
             emitChange();
             return { ok: false, skipped: true, reason: msg };
           }
+        }
+
+        // Advance organic world directions (skip re-ticking when refining core NPCs on the exact same floor)
+        if (!isSameFloorCoreRefine) {
+          tickWorldDirections(workingState, {
+            floorId,
+            narrativeText: narrativeLatest,
+            inSceneNames
+          });
         }
 
         const director = planDirectorDirectives(workingState, settings, {
@@ -2399,6 +2613,8 @@ export function createNpcLifeEngine(host) {
           coreOnly,
           currentFloor: floorId,
           directorBlock: director.promptBlock,
+          directionBlock: buildDirectionSubApiBlock(workingState),
+          gmContextBlock: formatGmSubApiContextBlock(resolveActiveGmSnap()),
           skipHighBondNpcs: director.arcNpcs || [],
           arbiterHandlesOffstage: willAutoArbiter,
           expandMacro: host.prompt.expandMacros
@@ -2768,6 +2984,7 @@ export function createNpcLifeEngine(host) {
     pendingTriggeredEchoIds = [];
     pendingStageTrack = null;
     latestWorldPulse = null;
+    gmBridgeSnap = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     if (fl < 0) return { rolledBack: false, floor: chatState.lastProcessedFloor, state: chatState };
 
@@ -2941,6 +3158,8 @@ export function createNpcLifeEngine(host) {
     getChatState: () => chatState,
     getBudget: () => budget,
     getPublicSnapshot,
+    getBridgeSnapshot,
+    setGmBridgeSnapshot,
     isBusy: () => Boolean(runningUpdate),
     subscribe(fn) {
       listeners.add(fn);
@@ -2956,6 +3175,11 @@ export function createNpcLifeEngine(host) {
     toggleBlockEncounterNpc,
     persistState,
     mutateWorldAndSync,
+    addDirection,
+    nudgeDirection,
+    toggleDirectionPause,
+    completeDirection,
+    deleteDirection,
     getUpdateSyncStatus,
     addNpc,
     updateNpc,

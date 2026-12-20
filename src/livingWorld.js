@@ -9,6 +9,7 @@
 import { DETAIL_STATUS_FIELDS, ECHO_STAGES, HEARD_RUMOR_FADE_FLOORS, KEYS, MAX_ACTIVE_WORLD_EVENTS, MAX_ARCS, MAX_HEARD_RUMORS_PER_NPC, MAX_INTERACTIONS, MAX_NPC_ECHOES_PER_NPC, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_ECHOES, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, WORLD_EVENT_STAGES, WORLD_EVENT_VISIBILITIES, WORLD_FLAVOR_DEFS, getEnabledDetailFields } from "./constants.js";
 import { callSubApi, parseJsonRobust, recordDiagnostic } from "./api.js";
 import { normalizeEcho, normalizeNpcCircles, normalizeSubjectiveNotes, normalizeWorldTrend } from "./storage.js";
+import { buildDirectionStageHints, hasCalmDirectionActive } from "./directions.js";
 import {
   addClockWithRules,
   buildClockMainDirectives,
@@ -2563,7 +2564,8 @@ export function planWorldEventDirectives(chatState, settings, { inSceneNames = [
   // B. Dual-track creation (causal boomerang / near derivative / distant autonomous) when slots are open & cooldown passed
   const canBreakIce = activeEvents.length === 0 && (safeFloor >= 1 || meta.lastCreateFloor < 0);
   const cooldownMet = meta.lastCreateFloor < 0 || safeFloor - meta.lastCreateFloor >= paceCfg.createCooldown;
-  if (activeEvents.length < maxActive && (canBreakIce || (cooldownMet && lines.length === 0))) {
+  const calmLocked = hasCalmDirectionActive(chatState);
+  if (!calmLocked && activeEvents.length < maxActive && (canBreakIce || (cooldownMet && lines.length === 0))) {
     const roll = Math.abs(parseInt(fastHash(`${safeFloor}|${chatState?.storyTime || ""}|wev|${activeEvents.length}`), 36) || 0);
     const ripeWorldEchoes =
       settings?.livingWorld?.echoesEnabled !== false
@@ -5463,6 +5465,14 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     }
   }
 
+  // 2.8 Subtle, spoiler-free behavioral cues from active top-bar World Directions (early phases never leak raw destination!)
+  const dirHints = !isContinue
+    ? buildDirectionStageHints(chatState, { inSceneNames: inScene, gmBusyYield: Boolean(context.gmYield?.yieldExternalStage) })
+    : { inSceneLines: [], doorwayLine: "" };
+  for (const dl of dirHints.inSceneLines || []) {
+    spotlightCandidates.push(dl);
+  }
+
   // Pick at most 2 spotlight items, preferring 2 distinct NPCs first so one character never hogs everything
   // In "restrained" pace (multi-plugin coexistence), only high-signal beats (priority >= 88: playerDirective, arc handover, manual edits, reunion, triggered echo) surface.
   const eligibleSpotlights =
@@ -5484,8 +5494,12 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     }
   }
 
-  // 3. At most 1 encounter candidate (paused on OOC or continue generation)
-  const rawEncounter =
+  // 3. At most 1 encounter candidate (paused on OOC, continue generation, or GM stage yield)
+  const gmYield = context.gmYield && typeof context.gmYield === "object" ? context.gmYield : null;
+  const gmBusyYield = Boolean(gmYield?.yieldExternalStage);
+  const gmAcceptedId = String(gmYield?.acceptedEventId || "").trim();
+
+  const candidateEncounter =
     !hasOoc && !isContinue
       ? selectBestEncounterCandidate(chatState, settings, {
           recentReply,
@@ -5496,11 +5510,18 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
           playerLocation: chatState.playerLocation || ""
         })
       : null;
+  const rawEncounter =
+    candidateEncounter &&
+    (!gmBusyYield ||
+      (candidateEncounter.kind === "pinned" &&
+        gmAcceptedId !== `nl_pin_${currentFloor}_${candidateEncounter.npc}`))
+      ? candidateEncounter
+      : null;
 
-  const urgentClockLines =
-    !isContinue && settings.livingWorld?.fateClocks ? buildUrgentWorldClockStageLines(chatState) : [];
-  const urgentWorldClockIds =
-    urgentClockLines.length > 0
+  const urgentClockLinesAll =
+    !isContinue && !gmBusyYield && settings.livingWorld?.fateClocks ? buildUrgentWorldClockStageLines(chatState) : [];
+  const urgentWorldClockIdsAll =
+    urgentClockLinesAll.length > 0
       ? (chatState?.world?.clocks || [])
           .filter(
             (c) =>
@@ -5508,11 +5529,19 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
               (c.scope === "world" || c.outcome === "world_event") &&
               c.status === "active" &&
               (Number(c.deadlineDays) || 14) - (Number(c.elapsedDays) || 0) <= 3 &&
-              c.id
+              c.id &&
+              gmAcceptedId !== `nl_clk_${c.id}`
           )
           .slice(0, 2)
           .map((c) => c.id)
       : [];
+  const acceptedClockHit =
+    Boolean(gmAcceptedId) &&
+    (chatState?.world?.clocks || []).some(
+      (c) => c && c.id && gmAcceptedId === `nl_clk_${c.id}`
+    );
+  const urgentClockLines = acceptedClockHit && urgentWorldClockIdsAll.length === 0 ? [] : urgentClockLinesAll;
+  const urgentWorldClockIds = urgentWorldClockIdsAll;
   const hasCriticalWorldClock =
     urgentClockLines.length > 0 &&
     (chatState?.world?.clocks || []).some(
@@ -5520,7 +5549,8 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
         c &&
         (c.scope === "world" || c.outcome === "world_event") &&
         c.status === "active" &&
-        (Number(c.deadlineDays) || 14) - (Number(c.elapsedDays) || 0) <= 2
+        (Number(c.deadlineDays) || 14) - (Number(c.elapsedDays) || 0) <= 2 &&
+        gmAcceptedId !== `nl_clk_${c.id}`
     );
   const routineEncounterKinds = new Set(["boss_dispatch", "hostile_stalk", "reunion"]);
   const encounterTakesPriority = Boolean(
@@ -5529,9 +5559,9 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   const useUrgentClockSlot = Boolean(!encounterTakesPriority && urgentClockLines.length);
   const encounter = useUrgentClockSlot ? null : rawEncounter;
 
-  // 4. Channels 4A / 4B / 5(rumor) / 3: Off-stage prose hint ONLY when neither encounter nor urgent world clock occupies Slot 3
-  const rawAmbientHint =
-    !hasOoc && !isContinue && !encounter && !useUrgentClockSlot
+  // 4. Channels 4A / 4B / 5(rumor) / 3: Off-stage prose hint ONLY when neither encounter, urgent world clock, nor GM yield occupies Slot 3
+  const candidateAmbientHint =
+    !hasOoc && !isContinue && !gmBusyYield && !encounter && !useUrgentClockSlot
       ? selectAmbientProseHint(chatState, settings, {
           inSceneNames: inScene,
           sceneCtx,
@@ -5539,6 +5569,13 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
           playerLocation: chatState.playerLocation || ""
         })
       : null;
+  const rawAmbientHint =
+    candidateAmbientHint &&
+    gmAcceptedId &&
+    ((candidateAmbientHint.kind === "world_event" && gmAcceptedId === `nl_we_${candidateAmbientHint.id}`) ||
+      (candidateAmbientHint.kind === "delayed_echo" && gmAcceptedId === `nl_echo_${candidateAmbientHint.id}`))
+      ? null
+      : candidateAmbientHint;
   const ambientHint =
     stagePace === "restrained"
       ? rawAmbientHint && (rawAmbientHint.urgent || rawAmbientHint.kind === "delayed_echo")
@@ -5551,7 +5588,8 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     !pickedSpotlight.length &&
     !encounter &&
     !useUrgentClockSlot &&
-    !ambientHint
+    !ambientHint &&
+    !dirHints.doorwayLine
   ) {
     return {
       text: "",
@@ -5697,6 +5735,8 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       "【本轮必带出的场外动静（除 OOC 冲突外，必须用 1 处具体画面或随口一笔自然落地，严禁忽略，也严禁新闻播报）】\n" +
         `- ${ambientHint.text}`
     );
+  } else if (dirHints.doorwayLine) {
+    blocks.push(dirHints.doorwayLine);
   }
 
   const emittedEchoIds = pickedSpotlight.map((x) => x.echoId).filter(Boolean);

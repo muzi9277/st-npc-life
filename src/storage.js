@@ -1,5 +1,6 @@
 import {
   ARBITER_MODES,
+  DIRECTION_HORIZONS,
   ECHO_STAGES,
   ISOLATED_MODES,
   KEYS,
@@ -617,6 +618,38 @@ export function normalizeEcho(raw = {}, { storyTime = "", floor = 0 } = {}) {
   };
 }
 
+export function normalizeDirection(raw = {}, { floor = 0 } = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const safeFloor = Number.isSafeInteger(toSafeInt(floor)) ? toSafeInt(floor) : 0;
+  const text = String(src.text || "").trim().slice(0, 160);
+  const hKey = DIRECTION_HORIZONS[src.horizon] ? src.horizon : "mid";
+  const def = DIRECTION_HORIZONS[hKey];
+  const rawStatus = String(src.status || "").trim();
+  const status = rawStatus === "paused" || rawStatus === "done" ? rawStatus : "active";
+  const rawTarget = Math.round(Number(src.targetTurns) || def.minTurns);
+  const targetTurns = Math.max(def.minTurns, Math.min(def.maxTurns, rawTarget));
+  const rawProg = Math.round(Number(src.progress) || 0);
+  const progress = status === "done" ? 100 : Math.max(0, Math.min(100, rawProg));
+  return {
+    id: String(src.id || `dir_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`),
+    text,
+    horizon: hKey,
+    status,
+    progress,
+    targetTurns,
+    elapsedTurns: Math.max(0, Math.round(Number(src.elapsedTurns) || 0)),
+    createdFloor: Number.isSafeInteger(toSafeInt(src.createdFloor)) ? toSafeInt(src.createdFloor) : safeFloor,
+    lastTickFloor: Number.isSafeInteger(toSafeInt(src.lastTickFloor)) ? toSafeInt(src.lastTickFloor) : -1,
+    lastTwist: String(src.lastTwist || "").trim().slice(0, 20),
+    lastNote: String(src.lastNote || "").trim().slice(0, 80),
+    targetNpcs: Array.isArray(src.targetNpcs)
+      ? Array.from(new Set(src.targetNpcs.map((x) => String(x || "").trim()).filter(Boolean))).slice(0, 6)
+      : [],
+    doneFloor: Number.isSafeInteger(toSafeInt(src.doneFloor)) ? toSafeInt(src.doneFloor) : -1,
+    createdAt: Number(src.createdAt) || Date.now()
+  };
+}
+
 export function normalizeChatState(raw) {
   const base = createEmptyChatState();
   if (!raw || typeof raw !== "object") return base;
@@ -754,6 +787,16 @@ export function normalizeChatState(raw) {
         : [],
       echoes: Array.isArray(w.echoes)
         ? w.echoes.map((e) => normalizeEcho(e)).filter((e) => e.originCause && e.currentForm)
+        : [],
+      directions: Array.isArray(w.directions)
+        ? (() => {
+            const norm = w.directions
+              .map((d) => normalizeDirection(d))
+              .filter((d) => d.text);
+            const open = norm.filter((d) => d.status !== "done");
+            const done = norm.filter((d) => d.status === "done").slice(-6);
+            return [...open, ...done];
+          })()
         : [],
       deletedEchoSigs: Array.isArray(w.deletedEchoSigs)
         ? Array.from(new Set(w.deletedEchoSigs.map((x) => String(x || "").trim().slice(0, 48)).filter(Boolean))).slice(-16)

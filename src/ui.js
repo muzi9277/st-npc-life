@@ -2,9 +2,11 @@ import {
   CLOCK_FACTIONS,
   CLOCK_OUTCOMES,
   DETAIL_STATUS_FIELDS,
+  DIRECTION_HORIZONS,
   MAX_INTERACTIONS,
   MAX_RELATIONS,
   MAX_RUMORS,
+  MAX_WORLD_DIRECTIONS,
   NPC_ACTIVITY_MODES,
   NPC_BOND_KINDS,
   NPC_STANCES,
@@ -28,6 +30,7 @@ import {
   testSubApiConnection
 } from "./api.js";
 import { addClockWithRules, createClock, isDeceased, reviveOrUndoClock } from "./clocks.js";
+import { getDirectionPhaseMeta } from "./directions.js";
 import { getEffectiveSystemPrompt } from "./engine.js";
 import {
   diagnoseEncounterStatus,
@@ -147,6 +150,8 @@ export function mountUi(host, engine) {
   let editingNpc = null;
   let editingEntry = null;
   let peekedSecretNpc = null;
+  let dirBarOpen = false;
+  let dirSelectedHorizon = "mid";
   let busyText = "";
   let fetchedModels = [];
   let rosterFilter = "";
@@ -776,8 +781,107 @@ export function mountUi(host, engine) {
     );
   };
 
+  const renderDirectionRibbon = (chatState) => {
+    const allDirs = Array.isArray(chatState?.world?.directions) ? chatState.world.directions : [];
+    const openDirs = allDirs.filter((d) => d && d.status !== "done" && d.text);
+    const doneDirs = allDirs.filter((d) => d && d.status === "done" && d.text).slice(-4).reverse();
+
+    const pillsHtml = openDirs.length
+      ? openDirs
+          .map((d) => {
+            const hDef = DIRECTION_HORIZONS[d.horizon] || DIRECTION_HORIZONS.mid;
+            const meta = getDirectionPhaseMeta(d);
+            const shortTxt = d.text.length > 16 ? `${d.text.slice(0, 16)}…` : d.text;
+            return `<span class="nl4-dir-pill${d.status === "paused" ? " paused" : ""}" title="${esc(d.text)}">${esc(hDef.icon)} ${esc(shortTxt)} <b>${esc(meta.phaseLabel)} ${esc(meta.pct)}%</b></span>`;
+          })
+          .join("")
+      : `<span class="nl4-muted">未设大方向 · 用一句大白话慢慢牵引角色或局势走向</span>`;
+
+    const listHtml = openDirs.length
+      ? `<div class="nl4-dir-list">
+          ${openDirs
+            .map((d) => {
+              const hDef = DIRECTION_HORIZONS[d.horizon] || DIRECTION_HORIZONS.mid;
+              const meta = getDirectionPhaseMeta(d);
+              const twistTag =
+                meta.twistLabel && d.status === "active"
+                  ? `<span class="nl4-badge">${esc(meta.twistLabel)}</span>`
+                  : "";
+              const noteHtml = d.lastNote
+                ? `<div class="nl4-dir-note">${esc(d.lastNote)}</div>`
+                : `<div class="nl4-dir-note nl4-muted">随机火候发酵中（已走 ${esc(d.elapsedTurns || 0)} 轮 · 不会下一轮秒变）</div>`;
+              return `<div class="nl4-dir-item${d.status === "paused" ? " paused" : ""}">
+                <div class="nl4-dir-item-head">
+                  <div class="nl4-dir-item-title">
+                    <span class="nl4-badge">${esc(hDef.icon)} ${esc(hDef.label)}</span>
+                    ${twistTag}
+                    <span>${esc(d.text)}</span>
+                  </div>
+                  <div class="nl4-dir-item-actions">
+                    <button type="button" class="nl4-btn nl4-btn-sm" data-act="nudge-direction" data-id="${esc(d.id)}" title="手动加一点火候">推一把</button>
+                    <button type="button" class="nl4-btn nl4-btn-sm" data-act="toggle-direction" data-id="${esc(d.id)}">${d.status === "paused" ? "继续" : "暂停"}</button>
+                    <button type="button" class="nl4-btn nl4-btn-sm" data-act="complete-direction" data-id="${esc(d.id)}" title="标记为已完成">达成</button>
+                    <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-direction" data-id="${esc(d.id)}">删</button>
+                  </div>
+                </div>
+                <div class="nl4-dir-prog-row">
+                  <div class="nl4-dir-prog"><div class="nl4-dir-prog-fill" style="width:${esc(meta.pct)}%"></div></div>
+                  <span class="nl4-dir-prog-text">${esc(meta.phaseLabel)} · ${esc(meta.pct)}%</span>
+                </div>
+                ${noteHtml}
+              </div>`;
+            })
+            .join("")}
+        </div>`
+      : "";
+
+    const doneHtml = doneDirs.length
+      ? `<details class="nl4-dir-done" data-details-id="dir-done-list"><summary class="nl4-muted" style="cursor:pointer">已达成的大方向（${doneDirs.length} 条）</summary><div class="nl4-dir-list" style="margin-top:6px">${doneDirs
+          .map(
+            (d) => `<div class="nl4-dir-item done"><div class="nl4-dir-item-head"><span>✅ ${esc(d.text)}${d.lastNote ? ` <span class="nl4-muted">（${esc(d.lastNote)}）</span>` : ""}</span><button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-direction" data-id="${esc(d.id)}">删</button></div></div>`
+          )
+          .join("")}</div></details>`
+      : "";
+
+    const horizonBtns = ["near", "mid", "long"]
+      .map((hk) => {
+        const hDef = DIRECTION_HORIZONS[hk];
+        return `<button type="button" class="nl4-dir-hbtn${dirSelectedHorizon === hk ? " active" : ""}" data-act="pick-dir-horizon" data-horizon="${hk}">${esc(hDef.icon)} ${esc(hDef.label)} <span class="nl4-muted">${esc(hDef.rangeLabel)}</span></button>`;
+      })
+      .join("");
+
+    const canAdd = openDirs.length < MAX_WORLD_DIRECTIONS;
+    const drawerHtml = dirBarOpen
+      ? `<div class="nl4-dir-drawer">
+          ${listHtml}
+          <div class="nl4-dir-compose">
+            <textarea id="nl4-dir-input" class="nl4-textarea" rows="2" placeholder="用一句大白话写下想慢慢发生的结果或后台行动（如：让不服我的A慢慢变成最听话的随从 / 让离场的B悄悄去查匿名信 / 让这阵子轻松过几天日常）" ${canAdd ? "" : "disabled"}></textarea>
+            <div class="nl4-dir-compose-row">
+              <div class="nl4-dir-horizons" role="group" aria-label="多久看到最终结果">
+                ${horizonBtns}
+              </div>
+              <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="add-direction" ${canAdd ? "" : "disabled"}>${canAdd ? "＋ 挂入大方向" : `已满 ${MAX_WORLD_DIRECTIONS} 条`}</button>
+            </div>
+            <div class="nl4-muted" style="font-size:11px;margin-top:4px">不用自己分类——插件会自动识别涉及谁、联动哪些后台模块，并按所选区间随机酝酿与加入波折，绝不下一轮秒变。</div>
+          </div>
+          ${doneHtml}
+        </div>`
+      : "";
+
+    return `<div class="nl4-dir-bar${dirBarOpen ? " open" : ""}">
+      <div class="nl4-dir-summary" data-act="toggle-dir-bar" title="点击展开或收起剧情大方向">
+        <span class="nl4-dir-lead">🧭 大方向${openDirs.length ? ` <span class="nl4-dir-count">${openDirs.length}/${MAX_WORLD_DIRECTIONS}</span>` : ""}</span>
+        <div class="nl4-dir-pills">${pillsHtml}</div>
+        <span class="nl4-dir-toggle">${dirBarOpen ? "收起 ▴" : "展开 ▾"}</span>
+      </div>
+      ${drawerHtml}
+    </div>`;
+  };
+
   const hasUnsavedPanelDraft = () => {
     if (editingNpc != null || editingEntry != null) return true;
+    const dirInp = panel.querySelector("#nl4-dir-input");
+    if (dirInp && String(dirInp.value || "").trim()) return true;
     for (const d of panel.querySelectorAll("details[data-details-id][open]")) {
       for (const inp of d.querySelectorAll("input, textarea")) {
         if (inp.type === "checkbox" || inp.type === "radio" || inp.type === "hidden" || inp.type === "number") continue;
@@ -2953,6 +3057,7 @@ export function mountUi(host, engine) {
     const mainClass = activeTab === "npcs" ? "nl4-main nl4-main-npcs" : "nl4-main";
     panel.innerHTML =
       renderTopbar(settings, chatState) +
+      renderDirectionRibbon(chatState) +
       `<div class="${mainClass}">${body}</div>` +
       renderFoot(settings, budgetSnap) +
       renderRightBookTabs(chatState) +
@@ -3101,6 +3206,67 @@ export function mountUi(host, engine) {
       if (stopped) {
         notify("info", "已终止本次更新（下轮更新会自动连同本楼一起补齐）");
       }
+      render();
+      return;
+    }
+
+    if (act === "toggle-dir-bar") {
+      dirBarOpen = !dirBarOpen;
+      render();
+      return;
+    }
+
+    if (act === "pick-dir-horizon") {
+      const h = btn.dataset.horizon;
+      if (DIRECTION_HORIZONS[h]) {
+        dirSelectedHorizon = h;
+        for (const el of panel.querySelectorAll(".nl4-dir-hbtn")) {
+          el.classList.toggle("active", el.dataset.horizon === h);
+        }
+      }
+      return;
+    }
+
+    if (act === "add-direction") {
+      const inp = panel.querySelector("#nl4-dir-input");
+      const rawTxt = inp?.value?.trim() || "";
+      if (!rawTxt) return notify("warn", "请先写一句大方向内容");
+      const res = await engine.addDirection(rawTxt, dirSelectedHorizon);
+      if (res?.ok) {
+        if (inp) inp.value = "";
+        dirBarOpen = true;
+        const hDef = DIRECTION_HORIZONS[res.direction?.horizon] || DIRECTION_HORIZONS.mid;
+        notify("success", `已挂入「${hDef.label}」大方向（${hDef.rangeLabel}随机发酵）`);
+        render();
+      } else {
+        notify("warn", res?.reason || "添加失败");
+      }
+      return;
+    }
+
+    if (act === "nudge-direction") {
+      await engine.nudgeDirection(btn.dataset.id);
+      notify("info", "已加了一点火候");
+      render();
+      return;
+    }
+
+    if (act === "toggle-direction") {
+      await engine.toggleDirectionPause(btn.dataset.id);
+      render();
+      return;
+    }
+
+    if (act === "complete-direction") {
+      await engine.completeDirection(btn.dataset.id);
+      notify("success", "已将该大方向标记为达成");
+      render();
+      return;
+    }
+
+    if (act === "del-direction") {
+      await engine.deleteDirection(btn.dataset.id);
+      notify("info", "已删除该条大方向");
       render();
       return;
     }
