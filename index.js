@@ -11,6 +11,7 @@ import { createHostAdapter } from "./src/host.js";
 import { createNpcLifeEngine } from "./src/engine.js";
 import { cleanReplyText, extractNarrativeForPresence, fastHash } from "./src/text.js";
 import { mountUi } from "./src/ui.js";
+import { GM_BRIDGE_PROTOCOL_VERSION, mountGmBridge } from "./src/gmBridge.js";
 
 function waitForSillyTavern(timeoutMs = 60000, intervalMs = 250) {
   return new Promise((resolve) => {
@@ -95,11 +96,13 @@ async function boot() {
 
     const host = createHostAdapter();
     const engine = createNpcLifeEngine(host);
-    // Expose safe read-only public snapshot API for external plugins (database / phone extensions)
+    // Expose safe read-only public snapshot API for external plugins (database / phone / GM Engine)
     const publicApi = Object.freeze({
       version: VERSION,
+      protocolVersion: GM_BRIDGE_PROTOCOL_VERSION,
       getVersion: () => VERSION,
       getPublicSnapshot: () => engine.getPublicSnapshot(),
+      getBridgeSnapshot: () => engine.getBridgeSnapshot(),
       subscribe: (fn) =>
         typeof fn === "function"
           ? engine.subscribe(() => {
@@ -113,6 +116,7 @@ async function boot() {
     if (typeof window !== "undefined") window.NpcLifeAPI = publicApi;
     // Mount floating orb & entry points IMMEDIATELY so mobile users never wait on TavernHelper
     const ui = mountUi(host, engine);
+    mountGmBridge({ host, engine });
     const ev = host.events.types();
     engine.subscribe(() => {
       const orbEl = document.getElementById("nl4-orb");
