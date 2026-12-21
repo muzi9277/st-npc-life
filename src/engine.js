@@ -8,6 +8,7 @@
 
 import {
   DETAIL_STATUS_FIELDS,
+  DIRECTION_HORIZONS,
   GENERIC_TITLES,
   KEYS,
   MAX_WORLD_DIRECTIONS,
@@ -116,6 +117,7 @@ import {
   applyDirectionUpdatesFromSubApi,
   buildDirectionSubApiBlock,
   createWorldDirection,
+  detectDirectionTargets,
   isDirectionStanceLocked,
   tickWorldDirections
 } from "./directions.js";
@@ -2020,6 +2022,38 @@ export function createNpcLifeEngine(host) {
     return { ok: true, direction: created };
   };
 
+  const updateDirection = async (id, { text, horizon } = {}) => {
+    const targetId = String(id || "").trim();
+    if (!targetId) return { ok: false, reason: "缺少大方向编号" };
+    let cleanText = undefined;
+    if (text !== undefined) {
+      cleanText = String(text || "").trim().slice(0, 160);
+      if (!cleanText) return { ok: false, reason: "大方向内容不能为空" };
+    }
+    const nextHorizon = horizon !== undefined && DIRECTION_HORIZONS[horizon] ? horizon : undefined;
+    if (cleanText === undefined && nextHorizon === undefined) return { ok: false, reason: "没有可修改的内容" };
+    let found = false;
+    let updatedDir = null;
+    await mutateWorldAndSync((st) => {
+      const dir = (st.world?.directions || []).find((d) => d && d.id === targetId);
+      if (!dir) return;
+      found = true;
+      if (cleanText !== undefined) {
+        dir.text = cleanText;
+        dir.targetNpcs = detectDirectionTargets(cleanText, st.npcs || {});
+      }
+      if (nextHorizon !== undefined && nextHorizon !== dir.horizon) {
+        const def = DIRECTION_HORIZONS[nextHorizon];
+        const span = Math.max(1, def.maxTurns - def.minTurns + 1);
+        dir.horizon = nextHorizon;
+        dir.targetTurns = def.minTurns + Math.floor(Math.random() * span);
+      }
+      updatedDir = structuredClone(dir);
+    }, { syncWb: false });
+    if (!found) return { ok: false, reason: "未找到该条大方向" };
+    return { ok: true, direction: updatedDir };
+  };
+
   const nudgeDirection = async (id) => {
     const targetId = String(id || "").trim();
     if (!targetId) return false;
@@ -3176,6 +3210,7 @@ export function createNpcLifeEngine(host) {
     persistState,
     mutateWorldAndSync,
     addDirection,
+    updateDirection,
     nudgeDirection,
     toggleDirectionPause,
     completeDirection,

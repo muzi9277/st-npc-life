@@ -150,8 +150,9 @@ export function mountUi(host, engine) {
   let editingNpc = null;
   let editingEntry = null;
   let peekedSecretNpc = null;
-  let dirBarOpen = false;
   let dirSelectedHorizon = "mid";
+  let editingDirId = null;
+  let editingDirHorizon = "mid";
   let busyText = "";
   let fetchedModels = [];
   let rosterFilter = "";
@@ -781,43 +782,57 @@ export function mountUi(host, engine) {
     );
   };
 
-  const renderDirectionRibbon = (chatState) => {
+  const renderDirectionsSection = (chatState) => {
     const allDirs = Array.isArray(chatState?.world?.directions) ? chatState.world.directions : [];
     const openDirs = allDirs.filter((d) => d && d.status !== "done" && d.text);
     const doneDirs = allDirs.filter((d) => d && d.status === "done" && d.text).slice(-4).reverse();
-
-    const pillsHtml = openDirs.length
-      ? openDirs
-          .map((d) => {
-            const hDef = DIRECTION_HORIZONS[d.horizon] || DIRECTION_HORIZONS.mid;
-            const meta = getDirectionPhaseMeta(d);
-            const shortTxt = d.text.length > 16 ? `${d.text.slice(0, 16)}…` : d.text;
-            return `<span class="nl4-dir-pill${d.status === "paused" ? " paused" : ""}" title="${esc(d.text)}">${esc(hDef.icon)} ${esc(shortTxt)} <b>${esc(meta.phaseLabel)} ${esc(meta.pct)}%</b></span>`;
-          })
-          .join("")
-      : `<span class="nl4-muted">未设大方向 · 用一句大白话慢慢牵引角色或局势走向</span>`;
 
     const listHtml = openDirs.length
       ? `<div class="nl4-dir-list">
           ${openDirs
             .map((d) => {
-              const hDef = DIRECTION_HORIZONS[d.horizon] || DIRECTION_HORIZONS.mid;
+              const hKey = DIRECTION_HORIZONS[d.horizon] ? d.horizon : "mid";
               const meta = getDirectionPhaseMeta(d);
+              if (editingDirId === d.id) {
+                const editHorizonBtns = ["near", "mid", "long"]
+                  .map((hk) => {
+                    const hd = DIRECTION_HORIZONS[hk];
+                    return `<button type="button" class="nl4-dir-hbtn nl4-dir-edit-hbtn${editingDirHorizon === hk ? " active" : ""}" data-act="pick-edit-dir-horizon" data-horizon="${hk}">${esc(hd.icon)} ${esc(hd.label)} <span class="nl4-muted">${esc(hd.rangeLabel)}</span></button>`;
+                  })
+                  .join("");
+                return `<div class="nl4-dir-item nl4-dir-item-editing">
+                  <textarea id="nl4-dir-edit-input" class="nl4-textarea" rows="2" placeholder="修改大方向内容">${esc(d.text)}</textarea>
+                  <div class="nl4-dir-compose-row" style="margin-top:6px">
+                    <div class="nl4-dir-horizons" role="group" aria-label="修改预计轮数">${editHorizonBtns}</div>
+                    <div class="nl4-dir-item-actions">
+                      <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="save-direction" data-id="${esc(d.id)}">保存</button>
+                      <button type="button" class="nl4-btn nl4-btn-sm" data-act="cancel-edit-direction">取消</button>
+                    </div>
+                  </div>
+                </div>`;
+              }
               const twistTag =
                 meta.twistLabel && d.status === "active"
                   ? `<span class="nl4-badge">${esc(meta.twistLabel)}</span>`
                   : "";
+              const quickHorizonPills = ["near", "mid", "long"]
+                .map((hk) => {
+                  const hd = DIRECTION_HORIZONS[hk];
+                  return `<button type="button" class="nl4-dir-mhbtn${hKey === hk ? " active" : ""}" data-act="switch-dir-horizon" data-id="${esc(d.id)}" data-horizon="${hk}" title="点击随时切换为「${esc(hd.label)}（${esc(hd.rangeLabel)}）」">${esc(hd.icon)}${esc(hd.label)}</button>`;
+                })
+                .join("");
               const noteHtml = d.lastNote
                 ? `<div class="nl4-dir-note">${esc(d.lastNote)}</div>`
-                : `<div class="nl4-dir-note nl4-muted">随机火候发酵中（已走 ${esc(d.elapsedTurns || 0)} 轮 · 不会下一轮秒变）</div>`;
+                : `<div class="nl4-dir-note nl4-muted">随机火候发酵中（已走 ${esc(d.elapsedTurns || 0)} 轮 · 可随时点上面切换周期或点「改」改字）</div>`;
               return `<div class="nl4-dir-item${d.status === "paused" ? " paused" : ""}">
                 <div class="nl4-dir-item-head">
                   <div class="nl4-dir-item-title">
-                    <span class="nl4-badge">${esc(hDef.icon)} ${esc(hDef.label)}</span>
+                    <span class="nl4-dir-mini-horizons" role="group" aria-label="切换周期">${quickHorizonPills}</span>
                     ${twistTag}
                     <span>${esc(d.text)}</span>
                   </div>
                   <div class="nl4-dir-item-actions">
+                    <button type="button" class="nl4-btn nl4-btn-sm" data-act="edit-direction" data-id="${esc(d.id)}">改</button>
                     <button type="button" class="nl4-btn nl4-btn-sm" data-act="nudge-direction" data-id="${esc(d.id)}" title="手动加一点火候">推一把</button>
                     <button type="button" class="nl4-btn nl4-btn-sm" data-act="toggle-direction" data-id="${esc(d.id)}">${d.status === "paused" ? "继续" : "暂停"}</button>
                     <button type="button" class="nl4-btn nl4-btn-sm" data-act="complete-direction" data-id="${esc(d.id)}" title="标记为已完成">达成</button>
@@ -851,35 +866,28 @@ export function mountUi(host, engine) {
       .join("");
 
     const canAdd = openDirs.length < MAX_WORLD_DIRECTIONS;
-    const drawerHtml = dirBarOpen
-      ? `<div class="nl4-dir-drawer">
-          ${listHtml}
-          <div class="nl4-dir-compose">
-            <textarea id="nl4-dir-input" class="nl4-textarea" rows="2" placeholder="用一句大白话写下想慢慢发生的结果或后台行动（如：让不服我的A慢慢变成最听话的随从 / 让离场的B悄悄去查匿名信 / 让这阵子轻松过几天日常）" ${canAdd ? "" : "disabled"}></textarea>
-            <div class="nl4-dir-compose-row">
-              <div class="nl4-dir-horizons" role="group" aria-label="多久看到最终结果">
-                ${horizonBtns}
-              </div>
-              <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="add-direction" ${canAdd ? "" : "disabled"}>${canAdd ? "＋ 挂入大方向" : `已满 ${MAX_WORLD_DIRECTIONS} 条`}</button>
-            </div>
-            <div class="nl4-muted" style="font-size:11px;margin-top:4px">不用自己分类——插件会自动识别涉及谁、联动哪些后台模块，并按所选区间随机酝酿与加入波折，绝不下一轮秒变。</div>
-          </div>
-          ${doneHtml}
-        </div>`
-      : "";
-
-    return `<div class="nl4-dir-bar${dirBarOpen ? " open" : ""}">
-      <div class="nl4-dir-summary" data-act="toggle-dir-bar" title="点击展开或收起剧情大方向">
-        <span class="nl4-dir-lead">🧭 大方向${openDirs.length ? ` <span class="nl4-dir-count">${openDirs.length}/${MAX_WORLD_DIRECTIONS}</span>` : ""}</span>
-        <div class="nl4-dir-pills">${pillsHtml}</div>
-        <span class="nl4-dir-toggle">${dirBarOpen ? "收起 ▴" : "展开 ▾"}</span>
+    return `<div class="nl4-box nl4-dir-box" id="nl4-sec-directions">
+      <div class="nl4-card-head" style="margin-bottom:6px">
+        <h3 class="nl4-h3">🧭 剧情大方向${openDirs.length ? ` <span class="nl4-dir-count">${openDirs.length}/${MAX_WORLD_DIRECTIONS}</span>` : ""}</h3>
+        <span class="nl4-muted" style="font-size:11.5px">写入后随时可改内容或点切换周期</span>
       </div>
-      ${drawerHtml}
+      ${listHtml}
+      <div class="nl4-dir-compose">
+        <textarea id="nl4-dir-input" class="nl4-textarea" rows="2" placeholder="用一句大白话写下想慢慢发生的结果或后台行动（如：让不服我的A慢慢变成最听话的随从 / 让离场的B悄悄去查匿名信 / 让这阵子轻松过几天日常）" ${canAdd ? "" : "disabled"}></textarea>
+        <div class="nl4-dir-compose-row">
+          <div class="nl4-dir-horizons" role="group" aria-label="多久看到最终结果">
+            ${horizonBtns}
+          </div>
+          <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="add-direction" ${canAdd ? "" : "disabled"}>${canAdd ? "＋ 挂入大方向" : `已满 ${MAX_WORLD_DIRECTIONS} 条`}</button>
+        </div>
+        <div class="nl4-muted" style="font-size:11px">不用自己分类——插件会自动识别涉及谁、联动哪些后台模块，并按所选区间随机酝酿与加入波折，绝不下一轮秒变。</div>
+      </div>
+      ${doneHtml}
     </div>`;
   };
 
   const hasUnsavedPanelDraft = () => {
-    if (editingNpc != null || editingEntry != null) return true;
+    if (editingNpc != null || editingEntry != null || editingDirId != null) return true;
     const dirInp = panel.querySelector("#nl4-dir-input");
     if (dirInp && String(dirInp.value || "").trim()) return true;
     for (const d of panel.querySelectorAll("details[data-details-id][open]")) {
@@ -1995,6 +2003,7 @@ export function mountUi(host, engine) {
 
     return `
       <div class="nl4-section">
+        ${renderDirectionsSection(chatState)}
         ${metaBoxHtml}
         ${flavorPanelHtml}
         <div class="nl4-box" id="nl4-sec-trends">
@@ -3057,7 +3066,6 @@ export function mountUi(host, engine) {
     const mainClass = activeTab === "npcs" ? "nl4-main nl4-main-npcs" : "nl4-main";
     panel.innerHTML =
       renderTopbar(settings, chatState) +
-      renderDirectionRibbon(chatState) +
       `<div class="${mainClass}">${body}</div>` +
       renderFoot(settings, budgetSnap) +
       renderRightBookTabs(chatState) +
@@ -3095,6 +3103,7 @@ export function mountUi(host, engine) {
       activeTab = tabBtn.dataset.tab;
       editingNpc = null;
       editingEntry = null;
+      editingDirId = null;
       peekedSecretNpc = null;
       render();
       return;
@@ -3106,6 +3115,7 @@ export function mountUi(host, engine) {
       selectedNpc = rosterBtn.dataset.selectNpc;
       editingNpc = null;
       editingEntry = null;
+      editingDirId = null;
       peekedSecretNpc = null;
       render();
       return;
@@ -3210,17 +3220,11 @@ export function mountUi(host, engine) {
       return;
     }
 
-    if (act === "toggle-dir-bar") {
-      dirBarOpen = !dirBarOpen;
-      render();
-      return;
-    }
-
     if (act === "pick-dir-horizon") {
-      const h = btn.dataset.horizon;
+      const h = actBtn.dataset.horizon;
       if (DIRECTION_HORIZONS[h]) {
         dirSelectedHorizon = h;
-        for (const el of panel.querySelectorAll(".nl4-dir-hbtn")) {
+        for (const el of panel.querySelectorAll(".nl4-dir-hbtn:not(.nl4-dir-edit-hbtn)")) {
           el.classList.toggle("active", el.dataset.horizon === h);
         }
       }
@@ -3234,7 +3238,6 @@ export function mountUi(host, engine) {
       const res = await engine.addDirection(rawTxt, dirSelectedHorizon);
       if (res?.ok) {
         if (inp) inp.value = "";
-        dirBarOpen = true;
         const hDef = DIRECTION_HORIZONS[res.direction?.horizon] || DIRECTION_HORIZONS.mid;
         notify("success", `已挂入「${hDef.label}」大方向（${hDef.rangeLabel}随机发酵）`);
         render();
@@ -3244,28 +3247,87 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "switch-dir-horizon") {
+      const h = actBtn.dataset.horizon;
+      const res = await engine.updateDirection(actBtn.dataset.id, { horizon: h });
+      if (res?.ok) {
+        const hDef = DIRECTION_HORIZONS[h] || DIRECTION_HORIZONS.mid;
+        notify("success", `已切换为「${hDef.label}（${hDef.rangeLabel}）」`);
+        render();
+      } else {
+        notify("warn", res?.reason || "切换失败");
+      }
+      return;
+    }
+
+    if (act === "edit-direction") {
+      const targetId = actBtn.dataset.id || "";
+      const curDir = (engine.getChatState()?.world?.directions || []).find((d) => d && d.id === targetId);
+      if (!curDir) return;
+      editingDirId = targetId;
+      editingDirHorizon = DIRECTION_HORIZONS[curDir.horizon] ? curDir.horizon : "mid";
+      render();
+      return;
+    }
+
+    if (act === "pick-edit-dir-horizon") {
+      const h = actBtn.dataset.horizon;
+      if (DIRECTION_HORIZONS[h]) {
+        editingDirHorizon = h;
+        for (const el of panel.querySelectorAll(".nl4-dir-edit-hbtn")) {
+          el.classList.toggle("active", el.dataset.horizon === h);
+        }
+      }
+      return;
+    }
+
+    if (act === "save-direction") {
+      const inp = panel.querySelector("#nl4-dir-edit-input");
+      const rawTxt = inp?.value?.trim() || "";
+      const res = await engine.updateDirection(actBtn.dataset.id, {
+        text: rawTxt,
+        horizon: editingDirHorizon
+      });
+      if (res?.ok) {
+        editingDirId = null;
+        notify("success", "已保存大方向修改");
+        render();
+      } else {
+        notify("warn", res?.reason || "保存失败");
+      }
+      return;
+    }
+
+    if (act === "cancel-edit-direction") {
+      editingDirId = null;
+      render();
+      return;
+    }
+
     if (act === "nudge-direction") {
-      await engine.nudgeDirection(btn.dataset.id);
+      await engine.nudgeDirection(actBtn.dataset.id);
       notify("info", "已加了一点火候");
       render();
       return;
     }
 
     if (act === "toggle-direction") {
-      await engine.toggleDirectionPause(btn.dataset.id);
+      await engine.toggleDirectionPause(actBtn.dataset.id);
       render();
       return;
     }
 
     if (act === "complete-direction") {
-      await engine.completeDirection(btn.dataset.id);
+      await engine.completeDirection(actBtn.dataset.id);
+      if (editingDirId === actBtn.dataset.id) editingDirId = null;
       notify("success", "已将该大方向标记为达成");
       render();
       return;
     }
 
     if (act === "del-direction") {
-      await engine.deleteDirection(btn.dataset.id);
+      await engine.deleteDirection(actBtn.dataset.id);
+      if (editingDirId === actBtn.dataset.id) editingDirId = null;
       notify("info", "已删除该条大方向");
       render();
       return;
