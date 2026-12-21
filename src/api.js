@@ -167,6 +167,59 @@ function isReasoningParamErr(msg) {
   );
 }
 
+function isAutoRetryableFailure(err, opts = {}) {
+  if (!err || opts?.noRetry === true || opts?.kind === "test") return false;
+  if (err.isUserAbort || err.isTimeout || err.name === "AbortError") return false;
+  const status = Number(err.status);
+  if (status === 401 || status === 403 || status === 404 || status === 422) return false;
+  const msg = String(err.message || err);
+  if (isMaxTokensConflict(msg) || isMaxTokensRangeErr(msg) || isReasoningParamErr(msg)) return false;
+  if (/未配置|缺少副 API|附加请求体参数|网页 HTML|reasoning_content|failed to fetch|networkerror|load failed|cors/i.test(msg)) {
+    return false;
+  }
+  if (status === 400) return true;
+  if (status >= 500 && status <= 599) return true;
+  if (/副 API (?:转发)?返回(?:内容)?为空/.test(msg)) return true;
+  if (!Number.isFinite(status) || status === 0) {
+    if (/\b(400|500|502|503|504)\b|prohibited_content|sensitive words|inappropriate content/i.test(msg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sleepWithAbort(ms, signal = null) {
+  return new Promise((resolve, reject) => {
+    const abortNow = () => {
+      const err = new Error("已手动终止本次更新");
+      err.name = "AbortError";
+      err.isUserAbort = true;
+      reject(err);
+    };
+    if (signal?.aborted) {
+      abortNow();
+      return;
+    }
+    const waitMs = Math.max(0, Number(ms) || 0);
+    if (waitMs === 0) {
+      resolve();
+      return;
+    }
+    let timer = null;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      abortNow();
+    };
+    if (signal) {
+      signal.addEventListener?.("abort", onAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, waitMs);
+  });
+}
+
 function parseExtraBodyJson(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
@@ -189,7 +242,8 @@ function parseChatCompletionResponse(rawText, res, opts = {}) {
   } catch {}
 
   if (!res.ok) {
-    const errMsg = data?.error?.message || data?.message || rawText.slice(0, 260) || `HTTP ${res.status}`;
+    const arrErrMsg = Array.isArray(data) ? data[0]?.error?.message : "";
+    const errMsg = data?.error?.message || arrErrMsg || data?.message || rawText.slice(0, 260) || `HTTP ${res.status}`;
     const err = new Error(errMsg);
     err.status = res.status;
     throw err;
@@ -483,26 +537,26 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     }
   };
 
-  try {
-    let result;
+  const runWithParamFallbacks = async () => {
     try {
-      result = await execWith429Retry(maxTokens, "primary");
+      return await execWith429Retry(maxTokens, "primary");
     } catch (err) {
       if (err?.isUserAbort || externalSignal?.aborted) throw err;
       const msg = String(err?.message || err);
       if (isMaxTokensConflict(msg)) {
-        result = await execWith429Retry(null, "primary");
-      } else if (isMaxTokensRangeErr(msg) && maxTokens != null) {
+        return await execWith429Retry(null, "primary");
+      }
+      if (isMaxTokensRangeErr(msg) && maxTokens != null) {
         try {
-          result = await execWith429Retry(null, "primary");
+          return await execWith429Retry(null, "primary");
         } catch (omitErr) {
           if (maxTokens > 8192) {
-            result = await execWith429Retry(8192, "primary");
-          } else {
-            throw omitErr;
+            return await execWith429Retry(8192, "primary");
           }
+          throw omitErr;
         }
-      } else if (
+      }
+      if (
         api.direct !== false &&
         api.reasoningEffort &&
         api.reasoningEffort !== "default" &&
@@ -510,26 +564,48 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       ) {
         if (api.reasoningEffort === "off") {
           try {
-            result = await execWith429Retry(maxTokens, "alt_off");
+            return await execWith429Retry(maxTokens, "alt_off");
           } catch (altErr) {
             if (isReasoningParamErr(altErr?.message || altErr)) {
-              result = await execWith429Retry(maxTokens, "strip");
-            } else {
-              throw altErr;
+              return await execWith429Retry(maxTokens, "strip");
             }
+            throw altErr;
           }
-        } else {
-          result = await execWith429Retry(maxTokens, "strip");
         }
-      } else {
-        throw err;
+        return await execWith429Retry(maxTokens, "strip");
       }
+      throw err;
+    }
+  };
+
+  let didAutoRetry = false;
+  try {
+    let result;
+    try {
+      result = await runWithParamFallbacks();
+    } catch (firstErr) {
+      if (
+        firstErr?.isUserAbort ||
+        externalSignal?.aborted ||
+        !isAutoRetryableFailure(firstErr, opts)
+      ) {
+        throw firstErr;
+      }
+      const delayMs = Number.isFinite(Number(opts.retryDelayMs))
+        ? Math.max(0, Number(opts.retryDelayMs))
+        : 1200;
+      await sleepWithAbort(delayMs, externalSignal);
+      didAutoRetry = true;
+      result = await runWithParamFallbacks();
     }
 
     const text = result.text;
     const truncated = Boolean(result.truncated);
     const reasoningOnly = Boolean(result.reasoningOnly);
     const durationMs = Date.now() - started;
+    const baseDetail = truncated
+      ? `成功但输出被截断（返回 ${text.length} 字，建议在「接口」调大最大输出 Token）`
+      : `成功（返回 ${text.length} 字）`;
     recordDiagnostic({
       kind,
       status: "ok",
@@ -540,11 +616,9 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       replyChars: opts.replyChars || 0,
       model: api.model,
       route,
-      detail: truncated
-        ? `成功但输出被截断（返回 ${text.length} 字，建议在「接口」调大最大输出 Token）`
-        : `成功（返回 ${text.length} 字）`
+      detail: didAutoRetry ? `${baseDetail}（失败自动重试 1 次后成功）` : baseDetail
     });
-    return { ok: true, text, truncated, reasoningOnly, tokens, durationMs, route };
+    return { ok: true, text, truncated, reasoningOnly, tokens, durationMs, route, retried: didAutoRetry };
   } catch (err) {
     const durationMs = Date.now() - started;
     if (err?.isUserAbort || externalSignal?.aborted) {
@@ -581,6 +655,9 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     if (api.direct !== false && /failed to fetch|networkerror|load failed|cors/i.test(reason)) {
       reason += "（疑似浏览器跨域 CORS 拦截，请在「接口」关闭「浏览器直连」改走酒馆转发）";
     }
+    if (didAutoRetry) {
+      reason += "（已自动重试 1 次仍失败）";
+    }
     recordDiagnostic({
       kind,
       status: "error",
@@ -593,7 +670,7 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       route,
       detail: reason
     });
-    return { ok: false, error: reason, tokens, durationMs, route };
+    return { ok: false, error: reason, tokens, durationMs, route, retried: didAutoRetry };
   }
 }
 
