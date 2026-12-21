@@ -98,6 +98,7 @@ import {
   estimateTokens,
   extractNarrativeForPresence,
   extractNpcSnippetFromCard,
+  extractGmMetaFromReply,
   extractStoryDate,
   fastHash,
   measureExplicitStoryTimeGap,
@@ -111,6 +112,7 @@ import {
   buildNpcLifeBridgeSnapshot,
   evaluateGmYield,
   formatGmSubApiContextBlock,
+  isRumorLeakingNonCriticalDarkThread,
   readGmBridgeSnapshot
 } from "./gmBridge.js";
 import {
@@ -253,9 +255,16 @@ export function buildAdaptiveRepliesPayload(
     return { repliesText: "", replyCount: 0, adaptiveTrimmed: false };
   }
   const slim = tokenSlimMode !== false;
-  if (slim && recentMsgs.length >= 2) {
-    const latestMsg = recentMsgs[recentMsgs.length - 1];
-    const prevMsg = recentMsgs[recentMsgs.length - 2];
+  // Filter out earlier non-canon side floors (【IF】/【小剧场】/【画外】) so they never bleed into canon context
+  let workingMsgs = recentMsgs;
+  if (recentMsgs.length >= 2) {
+    const latestMsgRef = recentMsgs[recentMsgs.length - 1];
+    const filteredPrior = recentMsgs.slice(0, -1).filter((m) => !extractGmMetaFromReply(m?.message || "").isNonCanonSideFloor);
+    workingMsgs = [...filteredPrior, latestMsgRef];
+  }
+  if (slim && workingMsgs.length >= 2) {
+    const latestMsg = workingMsgs[workingMsgs.length - 1];
+    const prevMsg = workingMsgs[workingMsgs.length - 2];
     const prevFloorId = Number(prevMsg?.message_id);
     const prevClean = cleanReplyText(prevMsg?.message || "", 0);
     const prevNarrative = extractNarrativeForPresence(prevClean);
@@ -284,14 +293,14 @@ export function buildAdaptiveRepliesPayload(
     }
   }
 
-  const cleanedReplies = recentMsgs.map((m, idx) => {
-    const label = idx === recentMsgs.length - 1 ? "最新回复" : `较早回复 ${idx + 1}`;
+  const cleanedReplies = workingMsgs.map((m, idx) => {
+    const label = idx === workingMsgs.length - 1 ? "最新回复" : `较早回复 ${idx + 1}`;
     const text = slim ? cleanReplyText(m?.message || "", replyCap) : String(m?.message || "");
     return `【${label}】\n${text}`;
   });
   return {
     repliesText: cleanedReplies.join("\n\n"),
-    replyCount: recentMsgs.length,
+    replyCount: workingMsgs.length,
     adaptiveTrimmed: false
   };
 }
@@ -317,6 +326,7 @@ export function buildUpdateMessages({
   directorBlock = "",
   directionBlock = "",
   gmContextBlock = "",
+  dreamMode = false,
   skipHighBondNpcs = [],
   arbiterHandlesOffstage = false,
   expandMacro
@@ -488,6 +498,9 @@ export function buildUpdateMessages({
       autoTrackHint,
       detailFieldsHint,
       animalHint,
+      dreamMode
+        ? "【梦境防入真账铁律（本楼疑似梦境/夜梦/幻境）】严禁将梦中发生之事写入「近期关键事件 / 未完成事项 / 传闻 / 世界事件 / 幕后交集 / 命运钟 / 新建NPC / 移除NPC」；严禁改动剧情时间、位置、衣着、伤势或立场；最多仅允许对已建档在场角色在「心事」或「当前状态」里留 1 句带余韵的轻量感受。"
+        : "",
       directorBlock,
       directionBlock,
       editedTruthAnchor,
@@ -770,7 +783,7 @@ export function mergeUpdateResponse(
   playerName = "",
   inSceneNames = [],
   floorId = -1,
-  { skipDynamicWorldClocks = false, createdHintSeed = "", latestNarrativeText = "" } = {}
+  { skipDynamicWorldClocks = false, createdHintSeed = "", latestNarrativeText = "", dreamMode = false, gmSnap = null } = {}
 ) {
   if (!parsedData || typeof parsedData !== "object") return { changedNpcs: [], addedNpcs: [] };
 
@@ -788,38 +801,40 @@ export function mergeUpdateResponse(
     "剧情时间", "主角位置", "主角化名", "当前场景", "移除NPC", "势力警觉", "世界事件", "世界近况", "因果余响", "大方向进展", "幕后交集", "幕后支线", "新命运钟", "解除命运钟",
     "storyTime", "playerLocation", "playerAliases", "sceneState", "removeNpcs", "arcs", "worldEvents", "echoes", "directions"
   ]);
-  if (typeof parsedData["剧情时间"] === "string" && parsedData["剧情时间"].trim()) {
-    chatState.storyTime = parsedData["剧情时间"].trim();
-  } else if (parsedData["剧情时间"] && typeof parsedData["剧情时间"] === "object") {
-    const endT = String(parsedData["剧情时间"]["结束"] || parsedData["剧情时间"]["开始"] || "").trim();
-    if (endT) chatState.storyTime = endT;
-  }
-  const parsedPlayerLoc = String(parsedData["主角位置"] || parsedData.playerLocation || "").trim();
-  if (parsedPlayerLoc) {
-    chatState.playerLocation = parsedPlayerLoc;
-  }
-  const rawPlayerAliases = Array.isArray(parsedData["主角化名"])
-    ? parsedData["主角化名"]
-    : Array.isArray(parsedData.playerAliases)
-      ? parsedData.playerAliases
-      : [];
-  if (rawPlayerAliases.length) {
-    const mergedAliases = new Set(Array.isArray(chatState.playerAliases) ? chatState.playerAliases : []);
-    for (const al of rawPlayerAliases) {
-      const cleanAl = String(al || "").trim();
-      if (cleanAl.length >= 2 && cleanAl !== String(playerName || "").trim()) {
-        mergedAliases.add(cleanAl);
-      }
+  if (!dreamMode) {
+    if (typeof parsedData["剧情时间"] === "string" && parsedData["剧情时间"].trim()) {
+      chatState.storyTime = parsedData["剧情时间"].trim();
+    } else if (parsedData["剧情时间"] && typeof parsedData["剧情时间"] === "object") {
+      const endT = String(parsedData["剧情时间"]["结束"] || parsedData["剧情时间"]["开始"] || "").trim();
+      if (endT) chatState.storyTime = endT;
     }
-    chatState.playerAliases = Array.from(mergedAliases).slice(0, 12);
+    const parsedPlayerLoc = String(parsedData["主角位置"] || parsedData.playerLocation || "").trim();
+    if (parsedPlayerLoc) {
+      chatState.playerLocation = parsedPlayerLoc;
+    }
+    const rawPlayerAliases = Array.isArray(parsedData["主角化名"])
+      ? parsedData["主角化名"]
+      : Array.isArray(parsedData.playerAliases)
+        ? parsedData.playerAliases
+        : [];
+    if (rawPlayerAliases.length) {
+      const mergedAliases = new Set(Array.isArray(chatState.playerAliases) ? chatState.playerAliases : []);
+      for (const al of rawPlayerAliases) {
+        const cleanAl = String(al || "").trim();
+        if (cleanAl.length >= 2 && cleanAl !== String(playerName || "").trim()) {
+          mergedAliases.add(cleanAl);
+        }
+      }
+      chatState.playerAliases = Array.from(mergedAliases).slice(0, 12);
+    }
   }
   const playerAliasSet = new Set(Array.isArray(chatState.playerAliases) ? chatState.playerAliases : []);
-  const parsedScene = parseSubApiSceneState(parsedData["当前场景"] ?? parsedData.sceneState, floorId);
+  const parsedScene = !dreamMode ? parseSubApiSceneState(parsedData["当前场景"] ?? parsedData.sceneState, floorId) : null;
   if (parsedScene) {
     chatState.world.sceneState = parsedScene;
   }
 
-  const removeList = Array.isArray(parsedData["移除NPC"]) ? parsedData["移除NPC"] : [];
+  const removeList = !dreamMode && Array.isArray(parsedData["移除NPC"]) ? parsedData["移除NPC"] : [];
   for (const rawDead of removeList) {
     const deadName = typeof rawDead === "string" ? rawDead : rawDead?.npc || rawDead?.name || "";
     const deadReason = typeof rawDead === "object" && rawDead?.reason ? rawDead.reason : "剧情中已确认死亡";
@@ -837,7 +852,7 @@ export function mergeUpdateResponse(
 
   // Optional 0-extra-request Living World Events (supports both new "世界事件" & legacy "世界近况")
   let worldEventHighlights = [];
-  if (settings.livingWorld?.worldTrendsEnabled !== false) {
+  if (!dreamMode && settings.livingWorld?.worldTrendsEnabled !== false) {
     const evRes = applyWorldEventUpdates(chatState, parsedData["世界事件"], parsedData["世界近况"], {
       floorId,
       storyTime: chatState.storyTime,
@@ -849,7 +864,7 @@ export function mergeUpdateResponse(
 
   // Optional 0-extra-request delayed causal echoes & NPC psychological imprints
   let echoHighlights = [];
-  if (settings.livingWorld?.echoesEnabled !== false) {
+  if (!dreamMode && settings.livingWorld?.echoesEnabled !== false) {
     const echoRes = applyEchoUpdates(chatState, parsedData["因果余响"], {
       floorId,
       storyTime: chatState.storyTime,
@@ -861,6 +876,7 @@ export function mergeUpdateResponse(
 
   // Optional 0-extra-request prose fate clocks (default dynamic so they obey maxDynamicWorldClocks unless explicitly main)
   if (
+    !dreamMode &&
     settings.livingWorld?.fateClocks &&
     settings.livingWorld?.autoCreateClocksFromProse !== false &&
     Array.isArray(parsedData["新命运钟"])
@@ -882,7 +898,7 @@ export function mergeUpdateResponse(
       addClockWithRules(chatState, rawC, settings, { defaultOrigin: "dynamic", playerName });
     }
   }
-  if (settings.livingWorld?.fateClocks && Array.isArray(parsedData["解除命运钟"])) {
+  if (!dreamMode && settings.livingWorld?.fateClocks && Array.isArray(parsedData["解除命运钟"])) {
     resolveClocksByHints(chatState, parsedData["解除命运钟"]);
   }
 
@@ -960,7 +976,7 @@ export function mergeUpdateResponse(
     if (existingName && isDeceased(chatState, existingName)) continue;
 
     if (!existingName) {
-      if (!settings.autoTrack) continue;
+      if (dreamMode || !settings.autoTrack) continue;
       const sanitizedIncoming = Object.fromEntries(
         Object.entries(val).filter(([k]) => !DETAIL_STATUS_SET.has(k) || enabledDetailSet.has(k))
       );
@@ -1005,6 +1021,19 @@ export function mergeUpdateResponse(
         接下来想做: card["接下来想做"] || ""
       };
       const isInSceneNpc = earlyInSceneSet.has(existingName) || earlyInSceneSet.has(key);
+      if (dreamMode) {
+        if (isInSceneNpc) {
+          let dreamTouched = false;
+          for (const df of ["心事", "当前状态"]) {
+            if (typeof val[df] === "string" && val[df].trim()) {
+              card[df] = val[df].trim();
+              dreamTouched = true;
+            }
+          }
+          if (dreamTouched) changedNpcs.push(existingName);
+        }
+        continue;
+      }
       const hasDirective = Boolean(String(card.playerDirective || "").trim());
       const strFields = [
         "位置", "当前在做", "当前状态", "生活状态",
@@ -1129,12 +1158,15 @@ export function mergeUpdateResponse(
 
     const targetName = existingName || key;
     const card = chatState.npcs[targetName];
-    if (typeof val["传闻"] === "string" && val["传闻"].trim() && !isAnimalCompanion(card)) {
-      pushRumor(chatState, {
-        originNpc: targetName,
-        location: card?.["位置"] || "",
-        content: val["传闻"].trim()
-      });
+    if (!dreamMode && typeof val["传闻"] === "string" && val["传闻"].trim() && !isAnimalCompanion(card)) {
+      const rumorTxt = val["传闻"].trim();
+      if (!isRumorLeakingNonCriticalDarkThread(gmSnap, rumorTxt)) {
+        pushRumor(chatState, {
+          originNpc: targetName,
+          location: card?.["位置"] || "",
+          content: rumorTxt
+        });
+      }
     }
   }
 
@@ -1174,13 +1206,13 @@ export function mergeUpdateResponse(
   }
 
   // Optional 0-extra-request world direction progress notes & safe completion
-  if (Array.isArray(parsedData["大方向进展"])) {
+  if (!dreamMode && Array.isArray(parsedData["大方向进展"])) {
     applyDirectionUpdatesFromSubApi(chatState, parsedData["大方向进展"], { floorId });
   }
 
   // Optional 0-extra-request off-stage NPC-to-NPC interactions (participant-only ledger facts)
   const addedInteractionIds = [];
-  if (settings.livingWorld?.npcInteractionsEnabled !== false && Array.isArray(parsedData["幕后交集"])) {
+  if (!dreamMode && settings.livingWorld?.npcInteractionsEnabled !== false && Array.isArray(parsedData["幕后交集"])) {
     const beforeIxIds = new Set((chatState.world?.interactions || []).map((x) => x && x.id).filter(Boolean));
     for (const rawIx of parsedData["幕后交集"]) {
       if (!rawIx || typeof rawIx !== "object") continue;
@@ -1198,7 +1230,9 @@ export function mergeUpdateResponse(
         location: rawIx["地点"] || rawIx.location || "",
         summary: rawIx["内容"] || rawIx.summary || "",
         fallout: rawIx["余波"] || rawIx["结果"] || rawIx.fallout || rawIx.outcome || "",
-        rumor: rawIx["传闻"] || rawIx.rumor || "",
+        rumor: isRumorLeakingNonCriticalDarkThread(gmSnap, rawIx["传闻"] || rawIx.rumor || "")
+          ? ""
+          : rawIx["传闻"] || rawIx.rumor || "",
         oneWay: Boolean(rawIx["单向"] || rawIx.oneWay),
         awareNpcs: rawIx["知情方"] || rawIx.awareNpcs || null,
         floorId,
@@ -2348,9 +2382,19 @@ export function createNpcLifeEngine(host) {
         const latestMsg = recentMsgs[recentMsgs.length - 1];
         const floorId = latestMsg.message_id;
         const latestSwipe = Number.isSafeInteger(Number(latestMsg.swipe_id)) ? Number(latestMsg.swipe_id) : 0;
+        const gmReplyMeta = extractGmMetaFromReply(latestMsg.message || "");
+        const isDreamTurn = Boolean(gmReplyMeta.isDreamFloor);
         const latestClean = cleanReplyText(latestMsg.message, 0);
         const narrativeLatest = extractNarrativeForPresence(latestClean);
         const latestHash = fastHash(narrativeLatest || latestClean);
+
+        // Non-canon side floors (【IF】 / 【小剧场】 / 【画外】) skip auto-tracking to prevent polluting canon history
+        if (!force && gmReplyMeta.isNonCanonSideFloor) {
+          const msg = `跳过非主线楼层（${gmReplyMeta.nonCanonTag || "番外"}），防污染正史档案`;
+          recordDiagnostic({ kind: "update", status: "skipped", detail: msg });
+          emitChange();
+          return { ok: false, skipped: true, reason: msg };
+        }
 
         // Persistent idempotency gate: hash-first on same floor so preset switches/reloads skip, while Regenerate/Continue auto-update!
         if (!force && Number(chatState.lastProcessedFloor) >= 0) {
@@ -2466,14 +2510,19 @@ export function createNpcLifeEngine(host) {
         }
 
         const prevStoryTime = workingState.storyTime || "";
-        // Advance fate clocks locally (skip re-ticking when refining core NPCs on the exact same floor)
-        const clockTick = isSameFloorCoreRefine
-          ? { elapsedDays: 0, triggered: [], dateAdvanced: false }
-          : advanceFateClocks(workingState, latestClean, settings, { floorId });
+        const activeGmSnap = resolveActiveGmSnap();
+        if (!workingState.storyTime && activeGmSnap?.enabled && activeGmSnap.dateValid && activeGmSnap.storyDate) {
+          workingState.storyTime = String(activeGmSnap.storyDate).trim();
+        }
+        // Advance fate clocks locally (skip on same-floor core refine OR dream turns)
+        const clockTick =
+          isSameFloorCoreRefine || isDreamTurn
+            ? { elapsedDays: 0, triggered: [], dateAdvanced: false }
+            : advanceFateClocks(workingState, latestClean, settings, { floorId });
 
         // Decide BEFORE main update whether the ensemble engine will handle offstage NPCs this turn (prevents same-turn double-write)
         const arbiterPlan =
-          !coreOnly && settings.livingWorld?.enabled !== false
+          !isDreamTurn && !coreOnly && settings.livingWorld?.enabled !== false
             ? shouldAutoRunBackstageArbiter(workingState, settings, {
                 inSceneNames,
                 floorId,
@@ -2511,8 +2560,8 @@ export function createNpcLifeEngine(host) {
           }
         }
 
-        // Advance organic world directions (skip re-ticking when refining core NPCs on the exact same floor)
-        if (!isSameFloorCoreRefine) {
+        // Advance organic world directions (skip on same-floor core refine OR dream turns)
+        if (!isSameFloorCoreRefine && !isDreamTurn) {
           tickWorldDirections(workingState, {
             floorId,
             narrativeText: narrativeLatest,
@@ -2647,8 +2696,15 @@ export function createNpcLifeEngine(host) {
           coreOnly,
           currentFloor: floorId,
           directorBlock: director.promptBlock,
-          directionBlock: buildDirectionSubApiBlock(workingState),
-          gmContextBlock: formatGmSubApiContextBlock(resolveActiveGmSnap()),
+          directionBlock: isDreamTurn ? "" : buildDirectionSubApiBlock(workingState),
+          gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
+            npcs: workingState.npcs,
+            activeBatchNames: Object.keys(promptCards),
+            extractedNow: gmReplyMeta.nowLine,
+            extractedCal: gmReplyMeta.calLine,
+            forArbiter: false
+          }),
+          dreamMode: isDreamTurn,
           skipHighBondNpcs: director.arcNpcs || [],
           arbiterHandlesOffstage: willAutoArbiter,
           expandMacro: host.prompt.expandMacros
@@ -2719,10 +2775,12 @@ export function createNpcLifeEngine(host) {
         const merged = mergeUpdateResponse(workingState, parsed, effectiveMergeSettings, playerInfo.name, inSceneNames, floorId, {
           skipDynamicWorldClocks: willAutoArbiter,
           createdHintSeed: director.worldEventSeed || "",
-          latestNarrativeText: narrativeLatest
+          latestNarrativeText: narrativeLatest,
+          dreamMode: isDreamTurn,
+          gmSnap: activeGmSnap
         });
         // Keep lastStoryDate & clocks synced when sub-API updates workingState.storyTime ahead of pre-merge clock date
-        if (settings.livingWorld?.fateClocks) {
+        if (!isDreamTurn && settings.livingWorld?.fateClocks) {
           const mergedDate = extractStoryDate(workingState.storyTime);
           if (mergedDate && (!workingState.world.lastStoryDate || mergedDate > workingState.world.lastStoryDate)) {
             advanceFateClocks(workingState, latestClean, settings, {
@@ -2830,7 +2888,12 @@ export function createNpcLifeEngine(host) {
             skipRumorDiffusion: true,
             timeGapMin: postGap.minutes,
             explicitTimeGap: postGap.explicit,
-            playerName: playerInfo.name || ""
+            playerName: playerInfo.name || "",
+            gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
+              npcs: workingState.npcs,
+              activeBatchNames: arbiterTargets,
+              forArbiter: true
+            })
           });
           if (arbRes?.aborted || isTurnAborted()) return restoreCleanStateOnAbort(floorId);
           if (arbRes?.ok && Array.isArray(arbRes.worldEventHighlights)) {
@@ -2852,11 +2915,13 @@ export function createNpcLifeEngine(host) {
         }
 
         // Diffuse rumors & refresh queue ONCE after both main update and arbiter/isolated finish
-        diffuseRumorsLocal(workingState, floorId, {
-          timeGapMin: postGap.minutes,
-          explicitTimeGap: postGap.explicit
-        });
-        refreshEncounterQueue(workingState, effectiveInScene);
+        if (!isDreamTurn) {
+          diffuseRumorsLocal(workingState, floorId, {
+            timeGapMin: postGap.minutes,
+            explicitTimeGap: postGap.explicit
+          });
+          refreshEncounterQueue(workingState, effectiveInScene);
+        }
 
         if (host.chat.currentChatId() !== startChatId || chatEpoch !== startEpoch) {
           return { ok: false, skipped: true, reason: "聊天已切换，已安全放弃旧聊天后台结果" };
@@ -3260,13 +3325,19 @@ export function createNpcLifeEngine(host) {
       const charCardInfo = host.chat.getCharacterCardInfo?.() || null;
       const wb = await readRelevantWorldbook(host, settings, "", inScene, Object.keys(chatState.npcs));
       const personaRefs = collectOffstagePersonaRefs(wb.rawEntries, charCardInfo, inScene);
+      const offstageTargets = selectArbiterOffstageCandidates(chatState, inScene);
       const res = await runBackstageArbiter(host, chatState, settings, {
         inSceneNames: inScene,
         floorId,
         budget,
         bypassBudget: true,
         personaRefs,
-        playerName: host.chat.getPlayerInfo?.().name || ""
+        playerName: host.chat.getPlayerInfo?.().name || "",
+        gmContextBlock: formatGmSubApiContextBlock(resolveActiveGmSnap(), {
+          npcs: chatState.npcs,
+          activeBatchNames: offstageTargets,
+          forArbiter: true
+        })
       });
       if (res.ok) {
         if (res.worldEventHighlights?.length) recordWorldPulse(res.worldEventHighlights[0]);

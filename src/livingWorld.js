@@ -6093,7 +6093,8 @@ export async function runBackstageArbiter(
     skipRumorDiffusion = false,
     timeGapMin = null,
     explicitTimeGap = false,
-    playerName = ""
+    playerName = "",
+    gmContextBlock = ""
   } = {}
 ) {
   const npcs = chatState?.npcs || {};
@@ -6222,6 +6223,7 @@ export async function runBackstageArbiter(
     [
       chatState.storyTime ? `【当前剧情时间】${chatState.storyTime}` : "",
       flavorBlock,
+      gmContextBlock,
       breezeBlock,
       arbiterWorldPlan.lines.length ? `【世界事件调度】\n${arbiterWorldPlan.lines.join("\n")}` : "",
       activeWorldClocks ? `【活跃世界命运钟】\n${activeWorldClocks}` : "",

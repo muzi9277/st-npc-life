@@ -11,7 +11,7 @@
 
 import { isDeceased } from "./clocks.js";
 import { resolveEffectiveInScene } from "./livingWorld.js";
-import { extractStoryDate } from "./text.js";
+import { computeTextSimilarity, extractStoryDate } from "./text.js";
 
 export const GM_BRIDGE_PROTOCOL_VERSION = 1;
 
@@ -280,10 +280,15 @@ export function readGmBridgeSnapshot(expectedChatId = "", explicitWin = null) {
 
 /**
  * Decide whether NPC Life's depth-1 stage should yield external beats to GM Engine this turn.
- * In-scene character psychology (心绪层次 / 玩家嘱咐 / 暗中打算 / 重逢细节 / 关系暗流) stays active.
+ * Under GM v1.0.14 (coexistMode === "collision" or busy !== true), NPC Life NEVER yields or silences
+ * its stage — both plugins coexist via GM's collision-merge guidance.
+ * Legacy/generic busy: true snapshots without coexistMode === "collision" still yield cleanly.
  */
 export function evaluateGmYield(gmSnap) {
   if (!gmSnap || typeof gmSnap !== "object" || gmSnap.enabled === false) {
+    return { yieldExternalStage: false, acceptedEventId: "", turnMode: "idle" };
+  }
+  if (gmSnap.coexistMode === "collision") {
     return { yieldExternalStage: false, acceptedEventId: "", turnMode: "idle" };
   }
   const turnMode = String(gmSnap.turnMode || "idle");
@@ -294,38 +299,151 @@ export function evaluateGmYield(gmSnap) {
   return { yieldExternalStage, acceptedEventId, turnMode };
 }
 
-/**
- * Format a compact context block ONLY for NPC Life's background sub-API (NEVER main model).
- * - Feeds GM calendar holidays/birthdays so off-stage NPCs prepare gifts/festivals behind the scenes.
- * - Feeds GM's last landed public event so off-stage NPCs can ripple consequences later (with anti-omniscience guard).
- */
-export function formatGmSubApiContextBlock(gmSnap) {
-  if (!gmSnap || typeof gmSnap !== "object" || gmSnap.enabled === false) return "";
-  const blocks = [];
+function matchNpcNamesInText(text = "", npcs = {}) {
+  const hay = String(text || "");
+  if (!hay || !npcs || typeof npcs !== "object") return [];
+  const hits = [];
+  for (const [name, card] of Object.entries(npcs)) {
+    if (!name || !card || card.tracked === false) continue;
+    let matched = hay.includes(name);
+    if (!matched && Array.isArray(card.aliases)) {
+      matched = card.aliases.some((al) => {
+        const a = String(al || "").trim();
+        return a.length >= 2 && hay.includes(a);
+      });
+    }
+    if (matched) hits.push(name);
+  }
+  return hits;
+}
 
-  const todayList = Array.isArray(gmSnap.calendar?.today)
-    ? gmSnap.calendar.today.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 4)
-    : [];
-  const upcomingList = Array.isArray(gmSnap.calendar?.upcoming)
-    ? gmSnap.calendar.upcoming.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 4)
-    : [];
-  if (todayList.length || upcomingList.length) {
-    const parts = [];
-    if (todayList.length) parts.push(`今日：${todayList.join("、")}`);
-    if (upcomingList.length) parts.push(`临近：${upcomingList.join("、")}`);
-    blocks.push(
-      `【外部日历节庆参考（仅作离场 NPC 后台备礼/过节氛围参考，严禁重复播报）】${parts.join("；")}`
-    );
+/**
+ * Detect whether a proposed public rumor leaks the truth of a non-critical GM dark thread.
+ * Critical threads ("临界") are allowed to surface; dormant/clue/crack threads stay locked.
+ */
+export function isRumorLeakingNonCriticalDarkThread(gmSnap, rumorText = "") {
+  if (!gmSnap || gmSnap.enabled !== true) return false;
+  const threads = Array.isArray(gmSnap.darkThreads) ? gmSnap.darkThreads : [];
+  if (!threads.length) return false;
+  const cleanRumor = String(rumorText || "").replace(/[\s，。！？、；：“”‘’（）()【】\[\]—\-·.,!?;:'"]+/g, "");
+  if (cleanRumor.length < 4) return false;
+  for (const dt of threads) {
+    if (!dt || typeof dt !== "object") continue;
+    if (String(dt.status || "").includes("临界")) continue;
+    const cleanTruth = String(dt.truth || "").replace(/[\s，。！？、；：“”‘’（）()【】\[\]—\-·.,!?;:'"]+/g, "");
+    if (cleanTruth.length < 4) continue;
+    if (computeTextSimilarity(cleanRumor, cleanTruth) >= 0.45) return true;
+    if (cleanTruth.length === 4) {
+      if (cleanRumor.includes(cleanTruth)) return true;
+    } else {
+      for (let i = 0; i <= cleanTruth.length - 5; i++) {
+        if (cleanRumor.includes(cleanTruth.slice(i, i + 5))) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Format a compact context block ONLY for NPC Life's background sub-API & off-stage Arbiter (NEVER main model).
+ * Aligned 100% with GM Engine (共梦) v1.0.14 contract + code-level physical truth isolation:
+ * - Physically strips `truth` when status is `潜伏`, when no tracked NPC is implicated, OR when no implicated NPC
+ *   is in the current request's `activeBatchNames`!
+ * - `trigger` is included ONLY when status includes `临界`.
+ * - Optionally appends NOW scene anchor ONLY for main sub-API (forArbiter=true omits it to preserve isolation).
+ */
+export function formatGmSubApiContextBlock(
+  gmSnap,
+  { npcs = {}, activeBatchNames = null, extractedNow = "", extractedCal = "", forArbiter = false } = {}
+) {
+  const blocks = [];
+  const gmEnabled = Boolean(gmSnap && typeof gmSnap === "object" && gmSnap.enabled === true);
+  const batchSet = Array.isArray(activeBatchNames)
+    ? new Set(activeBatchNames.map((n) => String(n || "").trim()).filter(Boolean))
+    : null;
+
+  if (gmEnabled) {
+    const cal = gmSnap.calendar && typeof gmSnap.calendar === "object" ? gmSnap.calendar : {};
+    const calText = String(cal.calText || "").trim();
+    const todayList = Array.isArray(cal.today)
+      ? cal.today.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 4)
+      : [];
+    const upcomingList = Array.isArray(cal.upcoming)
+      ? cal.upcoming.map((x) => String(x || "").trim()).filter(Boolean).slice(0, 4)
+      : [];
+    const dateNote =
+      gmSnap.dateValid === true && String(gmSnap.storyDate || "").trim()
+        ? `当前记账日期：${String(gmSnap.storyDate).trim()}\n`
+        : "";
+
+    if (calText) {
+      blocks.push(
+        `【共梦日历与节庆参考（仅作离场 NPC 后台备礼、筹备过节与日常氛围参考；严禁重复播报给主模型，无关角色勿强行全员过节）】\n${dateNote}${calText.slice(0, 520)}`
+      );
+    } else if (todayList.length || upcomingList.length) {
+      const parts = [];
+      if (todayList.length) parts.push(`今日：${todayList.join("、")}`);
+      if (upcomingList.length) parts.push(`临近：${upcomingList.join("、")}`);
+      blocks.push(
+        `【共梦日历与节庆参考（仅作离场 NPC 后台备礼、筹备过节与日常氛围参考；严禁重复播报给主模型，无关角色勿强行全员过节）】\n${dateNote}${parts.join("；")}`
+      );
+    } else if (extractedCal) {
+      blocks.push(
+        `【共梦日历与节庆参考（仅作离场 NPC 后台备礼与氛围参考）】\n${dateNote}${extractedCal}`
+      );
+    }
+
+    const darkThreads = Array.isArray(gmSnap.darkThreads)
+      ? gmSnap.darkThreads.filter((d) => d && typeof d === "object" && (d.name || d.surface || d.truth)).slice(0, 3)
+      : [];
+    if (darkThreads.length) {
+      const tLines = darkThreads.map((dt) => {
+        const nm = String(dt.name || "未命名暗线").trim();
+        const st = String(dt.status || "潜伏").trim();
+        const truth = String(dt.truth || "").trim();
+        const surface = String(dt.surface || "").trim();
+        const clue = String(dt.clue || "").trim();
+        const trigger = st.includes("临界") ? String(dt.trigger || "").trim() : "";
+        const implicatedAll = matchNpcNamesInText(truth, npcs);
+        const implicatedInBatch = batchSet
+          ? implicatedAll.filter((n) => batchSet.has(n))
+          : implicatedAll;
+        const allowTruth = Boolean(truth) && st !== "潜伏" && implicatedInBatch.length > 0;
+        const parts = [`- 「${nm}」[${st}]`];
+        if (allowTruth) {
+          parts.push(`真相（仅限本人 ${implicatedInBatch.join("、")} 私下反推，严禁波及其他角色）：${truth}`);
+        }
+        if (surface) parts.push(`表象：${surface}`);
+        if (clue) parts.push(`线头：${clue}`);
+        if (trigger) parts.push(`临界引爆：${trigger}`);
+        return parts.join("｜");
+      });
+      blocks.push(
+        [
+          "【共梦在册暗线参考（代码已做物理隐私裁切，严守防全知）】",
+          "① 仅标注「仅限本人」的真相才可反推该角色私下的「藏起来的打算 / 心事 / 单向幕后交集」（严禁泄入公开传闻或他人知情账本）；",
+          "② 未附真相的暗线严禁脑补猜底，最多只能通过合理渠道察觉「表象」或「线头」；",
+          "③ 非「临界」状态严禁提前引爆。",
+          ...tLines
+        ].join("\n")
+      );
+    }
+
+    const landed = gmSnap.lastLandedPublic;
+    const landedSummary = String(landed?.summary || "").trim();
+    if (landedSummary) {
+      const landedTitle = String(landed?.title || "").trim();
+      const label = landedTitle ? `「${landedTitle}」` : "";
+      blocks.push(
+        `【主舞台刚落地的公开事态（仅作后台后续传闻与余波参考，未在场 NPC 仍须严格遵守防全知，不可立刻凭空知晓）】${label}${landedSummary.slice(0, 140)}`
+      );
+    }
+  } else if (extractedCal) {
+    blocks.push(`【共梦日历参考（仅作离场 NPC 后台备礼与氛围参考）】${extractedCal}`);
   }
 
-  const landed = gmSnap.lastLandedPublic;
-  const landedSummary = String(landed?.summary || "").trim();
-  if (landedSummary) {
-    const landedTitle = String(landed?.title || "").trim();
-    const label = landedTitle ? `「${landedTitle}」` : "";
-    blocks.push(
-      `【主舞台刚落地的公开事态（仅作后台后续传闻与余波参考，未在场 NPC 仍须严格遵守防全知，不可立刻凭空知晓）】${label}${landedSummary.slice(0, 140)}`
-    );
+  if (!forArbiter && String(extractedNow || "").trim()) {
+    blocks.push(`【共梦当前场景锚点（NOW）】${String(extractedNow).trim().slice(0, 140)}`);
   }
 
   return blocks.join("\n\n");
@@ -363,6 +481,7 @@ export function mountGmBridge({ host, engine, hostWin = null } = {}) {
     }
   };
 
+  let lastYieldSig = "";
   const onGmDispatchReady = (ev) => {
     try {
       const detail = ev?.detail;
@@ -370,14 +489,23 @@ export function mountGmBridge({ host, engine, hostWin = null } = {}) {
       if (Number(detail.protocolVersion) !== GM_BRIDGE_PROTOCOL_VERSION) return;
       if (detail.enabled === false) {
         engine?.setGmBridgeSnapshot?.(null);
-        engine?.refreshPromptInjections?.().catch?.(() => {});
+        const nextSig = JSON.stringify(evaluateGmYield(null));
+        if (nextSig !== lastYieldSig) {
+          lastYieldSig = nextSig;
+          engine?.refreshPromptInjections?.().catch?.(() => {});
+        }
         return;
       }
       const curChatId = String(host?.chat?.currentChatId?.() || "").trim();
       const gotChatId = String(detail.chatId || "").trim();
       if (curChatId && gotChatId && curChatId !== gotChatId) return;
-      engine?.setGmBridgeSnapshot?.(cloneSafe(detail));
-      engine?.refreshPromptInjections?.().catch?.(() => {});
+      const cloned = cloneSafe(detail);
+      engine?.setGmBridgeSnapshot?.(cloned);
+      const nextSig = JSON.stringify(evaluateGmYield(cloned));
+      if (nextSig !== lastYieldSig) {
+        lastYieldSig = nextSig;
+        engine?.refreshPromptInjections?.().catch?.(() => {});
+      }
     } catch {}
   };
 

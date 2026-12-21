@@ -83,9 +83,68 @@ const COT_CLOSED_RE = new RegExp(`<\\s*(${COT_TAG_GROUP})(?=[\\s>/])[^>]*>[\\s\\
 const COT_ORPHAN_CLOSE_RE = new RegExp(`^([\\s\\S]*?)<\\s*\\/\\s*(?:${COT_TAG_GROUP})\\s*>`, "i");
 const COT_COMMENT_RE = /<!--\s*(?:cot|think|thinking|thought|reasoning|思考|思考过程|思维链|推理)[\s\S]*?-->/gi;
 
+const GM_MISE_RE = /<\s*mise-en-scene(?=[\s>/])[^>]*>([\s\S]*?)<\s*\/\s*mise-en-scene\s*>/gi;
+const GM_VAR_RE = /<\s*GM变量(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*GM变量\s*>/gi;
+const GM_LEGACY_MEMO_RE = /<\s*GM_memo(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*GM_memo\s*>/gi;
+const GM_DISPATCH_RE = /<\s*gm_dispatch(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*gm_dispatch\s*>/gi;
+
+function isEmptyGmMetaValue(val) {
+  const s = String(val || "").trim();
+  return !s || /^[—\-–－]+$/.test(s) || /^(无|暂无|none)$/i.test(s);
+}
+
 /**
- * Strip reasoning/CoT tags (including common SillyTavern preset thinking blocks & prefill-orphan closings)
- * and our own parallel/stage blocks;
+ * Extract lightweight scene/calendar metadata and non-canon / dream flags from a reply
+ * BEFORE stripping GM's <mise-en-scene> and <GM变量> blocks.
+ */
+export function extractGmMetaFromReply(rawText = "") {
+  const raw = String(rawText || "");
+  let nowLine = "";
+  let calLine = "";
+  if (raw) {
+    GM_MISE_RE.lastIndex = 0;
+    let m;
+    let lastMise = "";
+    while ((m = GM_MISE_RE.exec(raw)) !== null) {
+      lastMise = String(m[1] || "");
+    }
+    if (lastMise) {
+      const nowMatch = lastMise.match(/^\s*NOW\s*[｜|：:]\s*(.+)$/m);
+      if (nowMatch && !isEmptyGmMetaValue(nowMatch[1])) {
+        nowLine = String(nowMatch[1]).trim().slice(0, 140);
+      }
+      const calMatch = lastMise.match(/^\s*CAL\s*[｜|：:]\s*(.+)$/m);
+      if (calMatch && !isEmptyGmMetaValue(calMatch[1])) {
+        calLine = String(calMatch[1]).trim().slice(0, 160);
+      }
+    }
+  }
+
+  const storyBody = cleanReplyText(raw, 0);
+  let isNonCanonSideFloor = false;
+  let nonCanonTag = "";
+  if (/【\s*IF(?:\s*完)?\s*】/i.test(storyBody)) {
+    isNonCanonSideFloor = true;
+    nonCanonTag = "IF平行线";
+  } else if (/^\s*【\s*小剧场\s*】/.test(storyBody.slice(0, 120))) {
+    isNonCanonSideFloor = true;
+    nonCanonTag = "小剧场";
+  } else if (/【\s*画外\s*】/.test(storyBody)) {
+    isNonCanonSideFloor = true;
+    nonCanonTag = "画外番外";
+  }
+
+  const isDreamFloor =
+    !isNonCanonSideFloor &&
+    (/【\s*(?:梦境|夜梦|入梦|梦中|幻境)[^】]{0,12}】/.test(storyBody) ||
+      /(?:梦境|夜梦|梦中|幻梦|虚幻梦境)/.test(nowLine));
+
+  return { nowLine, calLine, isNonCanonSideFloor, nonCanonTag, isDreamFloor };
+}
+
+/**
+ * Strip reasoning/CoT tags (including common SillyTavern preset thinking blocks & prefill-orphan closings),
+ * our own parallel/stage blocks, and GM Engine <mise-en-scene> / <GM变量> / <GM_memo> / <gm_dispatch> blocks;
  * PRESERVE full story prose AND <status> / <状态栏> / <time_loc> / <details> by default!
  * Only truncates if cap > 0 (opt-in by user).
  */
@@ -102,6 +161,11 @@ export function cleanReplyText(text, replyCharCap = 0) {
       out = rest;
     }
   }
+  out = out
+    .replace(GM_MISE_RE, "")
+    .replace(GM_VAR_RE, "")
+    .replace(GM_LEGACY_MEMO_RE, "")
+    .replace(GM_DISPATCH_RE, "");
   out = out.replace(/\n{3,}/g, "\n\n").trim();
 
   const limitNum = Number(replyCharCap);
