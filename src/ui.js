@@ -4,6 +4,7 @@ import {
   DETAIL_STATUS_FIELDS,
   DIRECTION_HORIZONS,
   MAX_INTERACTIONS,
+  MAX_NPC_HABITS,
   MAX_RELATIONS,
   MAX_RUMORS,
   MAX_WORLD_DIRECTIONS,
@@ -1764,6 +1765,46 @@ export function mountUi(host, engine) {
                   .join("")}
               </div>`;
             })()}
+            ${(() => {
+              const habits = Array.isArray(card.habits) ? card.habits : [];
+              const stageMeta = {
+                seed: { icon: "🌱", label: "萌芽" },
+                forming: { icon: "🌀", label: "养成中" },
+                formed: { icon: "🔒", label: "已成型" }
+              };
+              const srcLabel = { worldbook: "世界书", prose: "剧情养成", panel: "手动定型" };
+              const rowsHtml = habits.length
+                ? habits
+                    .map((h) => {
+                      const sm = stageMeta[h.stage] || stageMeta.seed;
+                      const src = srcLabel[h.source] || "剧情养成";
+                      const canLock = !(h.stage === "formed" && h.locked);
+                      return `<div class="nl4-habit-row">
+                        <span class="nl4-badge ${h.stage === "formed" ? "nl4-ix-trade" : ""}">${sm.icon} ${sm.label}</span>
+                        <span class="nl4-habit-label">${esc(h.label)}${h.trigger ? ` <span class="nl4-muted">（${esc(h.trigger)}）</span>` : ""}</span>
+                        <span class="nl4-muted nl4-habit-meta">${esc(src)}${h.source === "prose" && h.stage !== "formed" ? ` · ${h.hits || 0}次` : ""}</span>
+                        <span class="nl4-habit-acts">
+                          ${canLock ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="lock-habit" data-npc="${esc(name)}" data-id="${esc(h.id)}">锁定成型</button>` : ""}
+                          <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="del-habit" data-npc="${esc(name)}" data-id="${esc(h.id)}">删</button>
+                        </span>
+                      </div>`;
+                    })
+                    .join("")
+                : `<div class="nl4-muted" style="font-size:11.5px">暂无已记录习惯；剧情反复强化或手动添加后，成型特质将覆写初始人设。</div>`;
+              const addForm =
+                habits.length < MAX_NPC_HABITS
+                  ? `<div class="nl4-habit-add">
+                      <input class="nl4-input" data-habit-input="label" placeholder="手动添加成型习惯/特质（≤28字）" maxlength="28">
+                      <input class="nl4-input nl4-habit-trigger-in" data-habit-input="trigger" placeholder="触发场合（可选）" maxlength="20">
+                      <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="add-habit" data-npc="${esc(name)}">＋ 定型</button>
+                    </div>`
+                  : `<div class="nl4-muted" style="font-size:11px;margin-top:4px">已满 ${MAX_NPC_HABITS} 条上限，删除后可继续添加。</div>`;
+              return `<div class="nl4-habit-box">
+                <div class="nl4-muted" style="font-size:11.5px;margin-bottom:5px"><b>🧬 习惯与演化特质（${habits.length}/${MAX_NPC_HABITS} · 成型后覆写初始人设）</b></div>
+                ${rowsHtml}
+                ${addForm}
+              </div>`;
+            })()}
           </div>`;
       }
     }
@@ -2922,6 +2963,12 @@ export function mountUi(host, engine) {
                   </select>`
                 })}
                 ${renderToggleRow({ title: "启用活世界事件与公共局势（0 额外请求）", desc: "支持世界事件自动创造、分阶段推演、余波转传闻及环境判词注入", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
+                ${renderToggleRow({
+                  title: "🧪 双锅物理防全知（串行 · 实验性）",
+                  desc: "主更新只管在场角色，隔 1 秒再零正文推进离场角色；物理根治说漏嘴、避免并发 429，请求数变为每轮 2 次（公益站慎开）",
+                  attrs: 'data-lw="serialDualPotIsolation"',
+                  checked: lw.serialDualPotIsolation === true
+                })}
                 ${renderControlRow({
                   title: "🎭 离场群像自动推演（0 正文防全知）",
                   desc: "满足离场人数门槛时，离场角色交由独立无正文群像推演，绝不偷窥主角正文",
@@ -3510,6 +3557,35 @@ export function mountUi(host, engine) {
           ? `已将「${targetNpc}」设为🐾 动物伙伴（已清理旧传闻并启用屏蔽罩）`
           : `已将「${targetNpc}」切回🧑 正常人物`
       );
+      return;
+    }
+    if (act === "add-habit") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const box = actBtn.closest?.(".nl4-habit-box") || panel;
+      const labelEl = box?.querySelector?.('[data-habit-input="label"]');
+      const trigEl = box?.querySelector?.('[data-habit-input="trigger"]');
+      const label = String(labelEl?.value || "").trim();
+      const trigger = String(trigEl?.value || "").trim();
+      if (!label) {
+        notify("warn", "请先输入习惯/特质描述");
+        return;
+      }
+      const created = await engine.addNpcHabit(targetNpc, { label, trigger });
+      if (created) notify("success", `已为「${targetNpc}」锁定成型特质：${created.label}`);
+      return;
+    }
+    if (act === "lock-habit") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const habitId = actBtn.dataset.id || "";
+      const ok = await engine.lockNpcHabit(targetNpc, habitId);
+      if (ok) notify("success", `已锁定成型并同步至快照`);
+      return;
+    }
+    if (act === "del-habit") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const habitId = actBtn.dataset.id || "";
+      const ok = await engine.deleteNpcHabit(targetNpc, habitId);
+      if (ok) notify("info", `已删除习惯特质（已同步快照防复活）`);
       return;
     }
     if (act === "revive-npc") {

@@ -280,6 +280,24 @@ export function formatWorldbookEntry(chatState, settings, opts = {}) {
         headerLines.push([r.name, ...nonEmptyCols.map((c) => r.vals[c.idx] || "—")].join(" | "));
       }
     }
+
+    const evolvedLines = [];
+    for (const [name, card] of entries) {
+      if (focusSet && !focusSet.has(name)) continue;
+      const formed = (Array.isArray(card.habits) ? card.habits : []).filter(
+        (h) => h && h.stage === "formed" && h.label
+      );
+      if (!formed.length) continue;
+      const parts = formed.map((h) => `${h.label}${h.trigger ? `（场合：${h.trigger}）` : ""}`);
+      evolvedLines.push(`- ${name}：${parts.join("；")}`);
+    }
+    if (evolvedLines.length) {
+      headerLines.push("");
+      headerLines.push(
+        "【现状演化特质（覆写初设优先）】以下角色已经历真实成长与习惯定型，凡与初始世界书/角色卡人设参考或旧身份锚点冲突之处，一律以本段已成型演化特质为准，严禁强行拉回初始人设："
+      );
+      headerLines.push(...evolvedLines);
+    }
   }
 
   if (digestText) {

@@ -8,6 +8,8 @@ import { normalizeDirection } from "./storage.js";
 
 const STANCE_SHIFT_RE =
   /(顺从|听话|随从|臣服|归顺|服从|信任|爱上|动心|倒贴|喜欢|原谅|和好|改观|反水|背叛|黑化|反目|决裂|依赖|倾心|驯服|效忠|死心塌地|追随|投靠)/;
+const STAY_CLOSE_DIRECTION_RE =
+  /(留住|挽留|留下|留下来|别走|不许走|别离开|不离开|不许离开|陪着|亲近|靠近|黏着|粘着|贴近|拉近|在一起|同居|贴身)/;
 const REST_CALM_RE =
   /(轻松|日常|歇一歇|喘口气|治愈|别出大事|少危机|和平|安稳|休整|慢生活|放松)/;
 
@@ -48,8 +50,26 @@ export function inferDirectionSignals(dirText = "") {
   const txt = String(dirText || "");
   return {
     isStanceShift: STANCE_SHIFT_RE.test(txt),
+    isStayClose: STAY_CLOSE_DIRECTION_RE.test(txt),
     isRestCalm: REST_CALM_RE.test(txt)
   };
+}
+
+export function getActiveDirectionTargetNpcs(chatState) {
+  const out = new Set();
+  const dirs = Array.isArray(chatState?.world?.directions) ? chatState.world.directions : [];
+  const npcs = chatState?.npcs || {};
+  for (const d of dirs) {
+    if (!d || d.status !== "active" || !d.text) continue;
+    for (const n of Array.isArray(d.targetNpcs) ? d.targetNpcs : []) {
+      const clean = String(n || "").trim();
+      if (clean && npcs[clean] && npcs[clean].tracked !== false) out.add(clean);
+    }
+    for (const n of detectDirectionTargets(d.text, npcs)) {
+      out.add(n);
+    }
+  }
+  return out;
 }
 
 export function hasCalmDirectionActive(chatState) {
@@ -148,8 +168,9 @@ export function tickWorldDirections(
       else twist = "detour";
       delta = baseStep * (0.65 + rand() * 0.55) + resonance;
     } else if (p < 78) {
-      const pullbackCut = dir.horizon === "near" ? 0.12 : 0.22;
-      if (r < pullbackCut) {
+      const dirSignals = inferDirectionSignals(dir.text);
+      const pullbackCut = dirSignals.isStayClose ? 0 : (dir.horizon === "near" ? 0.12 : 0.22);
+      if (pullbackCut > 0 && r < pullbackCut) {
         twist = "pullback";
         delta = -3 + Math.floor(rand() * 6);
       } else if (r < pullbackCut + 0.2) {
@@ -281,8 +302,9 @@ export function applyDirectionUpdatesFromSubApi(chatState, rawUpdates, { floorId
 }
 
 /**
- * Concise, spoiler-free behavioral cues for main model depth-1 stage.
- * NEVER leaks the raw final goal string during early phases!
+ * Only emits a gentle climax doorway hint when a direction is ready to land ("door" phase).
+ * Early/mid phases deliberately emit NO per-turn micro-behavior cue to avoid abrupt OOC acting;
+ * active directions steer naturally via conflict suppression and background encounter bias instead.
  */
 export function buildDirectionStageHints(
   chatState,
@@ -294,43 +316,19 @@ export function buildDirectionStageHints(
   if (!dirs.length) return { inSceneLines: [], doorwayLine: "" };
 
   const inSceneSet = new Set(Array.isArray(inSceneNames) ? inSceneNames : []);
-  const inSceneLines = [];
   let doorwayLine = "";
 
   for (const d of dirs) {
     const meta = getDirectionPhaseMeta(d);
-    const targets = Array.isArray(d.targetNpcs) ? d.targetNpcs : [];
-    const hitNpc = targets.find((n) => inSceneSet.has(n)) || "";
-
-    if (meta.phaseKey === "door") {
-      if (!gmBusyYield && !doorwayLine) {
-        const who = hitNpc || targets[0] || "";
-        const hintTrace = d.lastNote || (who ? `${who}这边积攒已久的伏笔与铺垫已到火候` : "近期暗中酝酿的局势已到火候");
-        doorwayLine = `【水到渠成的剧情契机】${hintTrace}。若本轮气氛顺当，可自然留出一个由主角亲手推动或见证收尾的口子，勿用旁白强行跳结果。`;
-      }
-      continue;
-    }
-
-    if (hitNpc && inSceneLines.length < 1) {
-      let cue = "";
-      if (d.lastTwist === "pullback") {
-        cue = "隐约觉得自己先前松口太多，本轮拉不下脸故意硬撑或别扭半句，保留原有棱角。";
-      } else if (meta.phaseKey === "seed") {
-        cue = "外在仍维持原有态度与分寸，绝不突兀服软或突变；仅在极细微处露出一丝不易察觉的留意。";
-      } else if (meta.phaseKey === "tug") {
-        cue = "态度处在摇摆拉扯期：嘴上可能依旧保留防备或面子，但在不起眼的小动作上允许有一丁点松动。";
-      } else if (meta.phaseKey === "tilt") {
-        cue = "内心重心已悄然倾斜，配合度比以前自然提高，只留最后一点习惯性的克制或嘴硬。";
-      }
-      if (cue) {
-        inSceneLines.push({
-          priority: 84,
-          npc: hitNpc,
-          text: `- [渐进微调] ${hitNpc}：${cue}`
-        });
-      }
+    if (meta.phaseKey !== "door") continue;
+    if (!gmBusyYield && !doorwayLine) {
+      const targets = Array.isArray(d.targetNpcs) ? d.targetNpcs : [];
+      const hitNpc = targets.find((n) => inSceneSet.has(n)) || "";
+      const who = hitNpc || targets[0] || "";
+      const hintTrace = d.lastNote || (who ? `${who}这边积攒已久的伏笔与铺垫已到火候` : "近期暗中酝酿的局势已到火候");
+      doorwayLine = `【水到渠成的剧情契机】${hintTrace}。若本轮气氛顺当，可自然留出一个由主角亲手推动或见证收尾的口子，勿用旁白强行跳结果。`;
     }
   }
 
-  return { inSceneLines, doorwayLine };
+  return { inSceneLines: [], doorwayLine };
 }

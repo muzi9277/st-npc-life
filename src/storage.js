@@ -2,12 +2,15 @@ import {
   ARBITER_MODES,
   DIRECTION_HORIZONS,
   ECHO_STAGES,
+  HABIT_SOURCES,
+  HABIT_STAGES,
   ISOLATED_MODES,
   KEYS,
   MAX_ARCS,
   MAX_FLOOR_ROLL_VERSIONS,
   MAX_FLOOR_SNAPSHOTS,
   MAX_NPC_CIRCLES,
+  MAX_NPC_HABITS,
   MAX_RELATIONS,
   MAX_SUBJECTIVE_NOTES,
   NPC_ACTIVITY_MODES,
@@ -185,6 +188,7 @@ function mergeSettings(raw) {
       playerRole: validPlayerRole,
       proseSurfacingEnabled: lwRaw.proseSurfacingEnabled !== false,
       arbiterMode: validArbiterMode,
+      serialDualPotIsolation: lwRaw.serialDualPotIsolation === true,
       maxDynamicWorldClocks,
       isolatedMode: validIsolatedMode,
       isolatedNpcCalls: validIsolatedMode !== "off",
@@ -275,6 +279,90 @@ export function normalizeNpcCircles(rawList) {
   return out;
 }
 
+export function normalizeNpcHabits(rawList, { floor = -1 } = {}) {
+  const arr = Array.isArray(rawList) ? rawList : [];
+  const safeFloor = Number.isSafeInteger(toSafeInt(floor)) ? toSafeInt(floor) : -1;
+  const out = [];
+  const byLabel = new Map();
+  for (const item of arr) {
+    let label = "";
+    let trigger = "";
+    let source = "prose";
+    let stage = "";
+    let hits = 0;
+    let lastHitFloor = -999;
+    let lastHitSceneFloor = -999;
+    let locked = false;
+    let id = "";
+    if (typeof item === "string") {
+      label = item.trim();
+    } else if (item && typeof item === "object") {
+      id = String(item.id || "").trim();
+      label = String(item.label || item["描述"] || item["内容"] || item.text || "").trim();
+      trigger = String(item.trigger || item["场合"] || item["触发场合"] || "").trim();
+      const rawSrc = String(item.source || item["来源"] || "prose").trim().toLowerCase();
+      source = HABIT_SOURCES.includes(rawSrc) ? rawSrc : "prose";
+      const rawStage = String(item.stage || item["阶段"] || "").trim().toLowerCase();
+      stage = HABIT_STAGES.includes(rawStage) ? rawStage : "";
+      hits = Math.max(0, Math.round(toFiniteNumber(item.hits) || 0));
+      const lf = toSafeInt(item.lastHitFloor);
+      lastHitFloor = Number.isSafeInteger(lf) ? lf : safeFloor >= 0 ? safeFloor : -999;
+      const lsf = toSafeInt(item.lastHitSceneFloor);
+      lastHitSceneFloor = Number.isSafeInteger(lsf) ? lsf : -999;
+      locked = Boolean(item.locked);
+    }
+    label = label.slice(0, 28);
+    trigger = trigger.slice(0, 20);
+    if (!label || EMPTY_CARD_SENTINEL_RE.test(label)) continue;
+    if (source === "panel" || locked) {
+      locked = true;
+      stage = "formed";
+    } else if (source === "worldbook" && !stage) {
+      stage = "formed";
+    } else if (!HABIT_STAGES.includes(stage)) {
+      stage = hits >= 2 ? "forming" : "seed";
+    }
+    const sig = label.toLowerCase();
+    if (byLabel.has(sig)) {
+      const idx = byLabel.get(sig);
+      const prev = out[idx];
+      const rank = { seed: 1, forming: 2, formed: 3 };
+      if (locked || prev.locked) {
+        prev.locked = true;
+        prev.stage = "formed";
+      } else if ((rank[stage] || 1) > (rank[prev.stage] || 1)) {
+        prev.stage = stage;
+      }
+      prev.hits = Math.max(prev.hits, hits);
+      if (lastHitFloor > prev.lastHitFloor) prev.lastHitFloor = lastHitFloor;
+      if (lastHitSceneFloor > prev.lastHitSceneFloor) prev.lastHitSceneFloor = lastHitSceneFloor;
+      if (!prev.trigger && trigger) prev.trigger = trigger;
+      if (source === "panel" || (source === "worldbook" && prev.source === "prose")) prev.source = source;
+      continue;
+    }
+    const entry = {
+      id: id || `hb_${Math.abs(out.length + 1)}_${Date.now().toString(36).slice(-4)}_${Math.random().toString(36).slice(2, 5)}`,
+      label,
+      trigger,
+      stage,
+      hits: Math.max(stage === "formed" && hits === 0 ? 1 : 0, hits),
+      lastHitFloor,
+      lastHitSceneFloor,
+      source,
+      locked
+    };
+    byLabel.set(sig, out.length);
+    out.push(entry);
+  }
+  while (out.length > MAX_NPC_HABITS) {
+    const dropSeedIdx = out.findIndex((h) => !h.locked && h.stage === "seed");
+    const dropFormingIdx = dropSeedIdx >= 0 ? dropSeedIdx : out.findIndex((h) => !h.locked && h.stage === "forming");
+    const dropUnlockedIdx = dropFormingIdx >= 0 ? dropFormingIdx : out.findIndex((h) => !h.locked);
+    out.splice(dropUnlockedIdx >= 0 ? dropUnlockedIdx : 0, 1);
+  }
+  return out;
+}
+
 /**
  * Sanitize an NPC card (strips legacy physio/romance bloat during migration or model merge).
  */
@@ -341,6 +429,7 @@ export function sanitizeNpcCard(name, raw = {}) {
   }
   card["主观小记"] = normalizeSubjectiveNotes(src["主观小记"]);
   card["圈子"] = normalizeNpcCircles(src["圈子"]);
+  card.habits = normalizeNpcHabits(src.habits);
   if (typeof src.stanceShiftHint === "string" && src.stanceShiftHint.trim()) {
     card.stanceShiftHint = src.stanceShiftHint.trim().slice(0, 40);
   }
@@ -677,6 +766,15 @@ export function normalizeChatState(raw) {
       }
     }
   }
+  const cleanLeaveDefer = {};
+  if (em.naturalLeaveDeferUntil && typeof em.naturalLeaveDeferUntil === "object") {
+    for (const [k, v] of Object.entries(em.naturalLeaveDeferUntil)) {
+      const fv = toSafeInt(v);
+      if (k && Number.isSafeInteger(fv) && fv >= 0) {
+        cleanLeaveDefer[k] = fv;
+      }
+    }
+  }
   const cleanSecretRepeat = {};
   if (em.secretRepeat && typeof em.secretRepeat === "object") {
     for (const [k, v] of Object.entries(em.secretRepeat)) {
@@ -817,6 +915,7 @@ export function normalizeChatState(raw) {
           : [],
         cooldowns: cleanCooldowns,
         inSceneStreak: cleanStreak,
+        naturalLeaveDeferUntil: cleanLeaveDefer,
         lastInScene: Array.isArray(em.lastInScene)
           ? Array.from(new Set(em.lastInScene.map((n) => String(n || "").trim()).filter(Boolean)))
           : [],

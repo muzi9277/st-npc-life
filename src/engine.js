@@ -35,6 +35,7 @@ import {
 import {
   applyArcUpdatesAndEffects,
   applyEchoUpdates,
+  applyHabitTendency,
   applyWorldEventUpdates,
   buildMainPromptInjection,
   buildStageDiagnostics,
@@ -44,6 +45,7 @@ import {
   diffuseRumorsLocal,
   formatActiveEchoesForSubApi,
   formatActiveWorldTrends,
+  formatEvolvedTraitsBlock,
   formatHighBondOffstageHints,
   formatRecentInteractions,
   formatWorldFlavorBlock,
@@ -78,6 +80,7 @@ import {
   loadSettings,
   normalizeChatState,
   normalizeNpcCircles,
+  normalizeNpcHabits,
   normalizeSubjectiveNotes,
   pruneRollGuardAfterFloor,
   recordFloorHashSnap,
@@ -120,6 +123,7 @@ import {
   buildDirectionSubApiBlock,
   createWorldDirection,
   detectDirectionTargets,
+  getActiveDirectionTargetNpcs,
   isDirectionStanceLocked,
   tickWorldDirections
 } from "./directions.js";
@@ -178,6 +182,7 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
     "近期关键事件": "YYYY-MM-DD HH:mm 本轮新经历简述（无重大新事省略）",
     "未完成事项": [{"编号":"1","状态":"进行中|已完成|已作废","时间":"","内容":"正文明确具名约定（禁编超时吐槽）","结果":""}],
     "主观小记": ["仅核心/常驻有触动时写1条<=35字第一人称带偏见印象，极为难忘加★（无变动省略）"],
+    "习惯倾向": {"描述":"<=24字（仅世界书固有习惯或本轮明显强化某习惯/渴求倾向时填1条，普通推进省略）","场合":"触发场合(可空)","来源":"worldbook|prose"},
     "圈子": ["日常小圈名（最多2个，无变动省略）"],
     "传闻": "可传播的公开消息/八卦（可选）"
   }
@@ -218,7 +223,7 @@ export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护
    - 每个 NPC 只知道自己亲眼看到、亲耳听到、亲身经历或正文明确写明被告知/传信的事。未出场的 NPC 不知道最新正文与【最新用户输入】里的任何内容，即使以“听说/担心”的形式也不得泄露未告知事件。
    - 旧状态卡内容是其过往亲历，默认可信，严禁清洗旧记忆；若旧卡误写入越界信息，本轮修正为它自己知道的内容。
 8. 身份锚点、客观活动模式与对主角立场：
-   - 新建必填 1~2 句「身份锚点」（性格底色 + 常去场所/日常习惯 + 行为底线）、客观「活动模式」（"坐镇幕后" / "一线奔走" / "受制/边缘"）与「对主角立场」（"亲密|友善|中立|戒备|敌对" 之一）；若定位清晰可附「关系性质」（"暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路"，初识临时合作请填合作同路或省略）。立场变动须有客观事实支撑，一次最多挪一档，禁止廉价洗白。若在场角色本轮与主角确有实质关系互动（排除单纯战斗交手、误伤、主角单方面发号施令及冷漠旁观），可附可选短字段 "互动信号"（亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对 之一，无明显变动省略）。
+   - 新建必填 1~2 句「身份锚点」（性格底色 + 常去场所/日常习惯 + 行为底线）、客观「活动模式」（"坐镇幕后" / "一线奔走" / "受制/边缘"）与「对主角立场」（"亲密|友善|中立|戒备|敌对" 之一）；若定位清晰可附「关系性质」（"暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路"，初识临时合作请填合作同路或省略）。立场变动须有客观事实支撑，一次最多挪一档，禁止廉价洗白。若在场角色本轮与主角确有实质关系互动（排除单纯战斗交手、误伤、主角单方面发号施令及冷漠旁观），可附可选短字段 "互动信号"（亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对 之一，无明显变动省略）。若世界书自带固有习惯或本轮正文/交互明显强化了某习惯/渴求倾向，可附可选字段 "习惯倾向": {"描述":"<=24字","场合":"触发场合(可空)","来源":"worldbook|prose"}（普通推进省略）。
 
 输出格式要求：
 - 只输出一个完整 JSON 对象，首个非空白字符必须是 {，最后一个必须是 }。禁止任何解释、Markdown 代码围栏及 <think> / <reasoning> 等思维标签；JSON 字符串内禁止裸换行。
@@ -309,6 +314,36 @@ export function buildAdaptiveRepliesPayload(
  * Build cache-friendly messages for the main NPC update request:
  * Static prefix (system rule + player persona + worldbook) first -> dynamic reply + compact JSON cards last.
  */
+function sleepAbortable(ms, signal = null) {
+  return new Promise((resolve, reject) => {
+    const abortNow = () => {
+      const err = new Error("已手动终止本次更新");
+      err.name = "AbortError";
+      err.isUserAbort = true;
+      reject(err);
+    };
+    if (signal?.aborted) {
+      abortNow();
+      return;
+    }
+    const waitMs = Math.max(0, Number(ms) || 0);
+    if (waitMs === 0) {
+      resolve();
+      return;
+    }
+    let timer = null;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      abortNow();
+    };
+    if (signal) signal.addEventListener?.("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, waitMs);
+  });
+}
+
 export function buildUpdateMessages({
   settings,
   chatState,
@@ -329,6 +364,8 @@ export function buildUpdateMessages({
   dreamMode = false,
   skipHighBondNpcs = [],
   arbiterHandlesOffstage = false,
+  dualPotMode = false,
+  offstageKnownNames = [],
   expandMacro
 }) {
   const expand = typeof expandMacro === "function" ? expandMacro : (x) => x;
@@ -403,7 +440,7 @@ export function buildUpdateMessages({
       );
     }
   }
-  if (settings.livingWorld?.enabled !== false) {
+  if (settings.livingWorld?.enabled !== false && !dualPotMode) {
     const bondHints = formatHighBondOffstageHints(chatState, currentFloor, settings, inSceneNames, {
       skipNpcs: skipHighBondNpcs
     });
@@ -440,15 +477,21 @@ export function buildUpdateMessages({
 
   const autoTrackHint = coreOnly
     ? "【仅精修核心角色模式】：本轮只更新下方核心角色的状态卡，严禁为名单外的新角色或轮休角色建档/输出。"
-    : arbiterHandlesOffstage
-      ? "【分工提示】本轮离场角色将由独立群像推演更新，你只需专注更新在场角色、新登场角色与正文时间/地点/公开近况，无需重复改写未在场角色。"
-      : settings.autoTrack
-        ? "自动建档：已开启（可为最新正文中实际出场且有明确姓名的新重要 NPC 建档）。"
-        : "【仅更新已追踪 NPC】：自动建档已关闭，严禁为名单外的新角色建档，只返回已追踪名单中的角色。";
+    : dualPotMode
+      ? "【双锅物理隔离·第一锅（仅台前）】本轮离场角色将在第二锅无正文独立推进！你只负责更新下方在场/刚退场角色卡片、正文新登场角色以及剧情时间/主角位置/台前传闻，严禁输出或改写任何离场角色。"
+      : arbiterHandlesOffstage
+        ? "【分工提示】本轮离场角色将由独立群像推演更新，你只需专注更新在场角色、新登场角色与正文时间/地点/公开近况，无需重复改写未在场角色。"
+        : settings.autoTrack
+          ? "自动建档：已开启（可为最新正文中实际出场且有明确姓名的新重要 NPC 建档）。"
+          : "【仅更新已追踪 NPC】：自动建档已关闭，严禁为名单外的新角色建档，只返回已追踪名单中的角色。";
 
   const offstageMustReturnHint =
-    !arbiterHandlesOffstage && !coreOnly && Object.keys(currentCards || {}).length > 0
+    !dualPotMode && !arbiterHandlesOffstage && !coreOnly && Object.keys(currentCards || {}).length > 0
       ? "【必填要求】下方状态卡中的每一位角色（包括未在场的离场角色）本轮都必须返回推进后的「位置 / 当前在做 / 当前状态」，严禁只更在场角色而遗漏离场角色。"
+      : "";
+  const offstageNamesOnlyHint =
+    dualPotMode && Array.isArray(offstageKnownNames) && offstageKnownNames.length > 0
+      ? `【其余已知但不在场角色名（仅防建重名卡，本轮禁止更新）】${offstageKnownNames.join("、")}`
       : "";
 
   const recentlyEditedNames = Object.keys(currentCards || {}).filter((n) =>
@@ -457,6 +500,9 @@ export function buildUpdateMessages({
   const editedTruthAnchor = recentlyEditedNames.length
     ? `【最新手动改定以档案为准】以下角色档案刚被手动调整（${recentlyEditedNames.join("、")}）：本轮推演一律以他们当前卡片里的「心事 / 藏起来的打算 / 接下来想做 / 当前目标」为最高事实基准，严禁被改前旧剧情或旧事件拽回老思路。`
     : "";
+  const evolvedTraitsBlock = formatEvolvedTraitsBlock(chatState, {
+    targetNames: Object.keys(currentCards || {})
+  });
 
   const directiveLines = Object.keys(currentCards || {})
     .filter((n) => String(chatState.npcs?.[n]?.playerDirective || "").trim())
@@ -494,6 +540,7 @@ export function buildUpdateMessages({
       deferredNames.length
         ? `【本轮轮休的已建档角色（勿更新、勿当作新角色重建档）】${deferredNames.join("、")}`
         : "",
+      offstageNamesOnlyHint,
       `【本轮疑似在场 NPC】${inSceneNames.length ? inSceneNames.join("、") : "(无)"}`,
       autoTrackHint,
       detailFieldsHint,
@@ -503,6 +550,7 @@ export function buildUpdateMessages({
         : "",
       directorBlock,
       directionBlock,
+      evolvedTraitsBlock,
       editedTruthAnchor,
       directiveBlock,
       offstageMustReturnHint,
@@ -783,9 +831,15 @@ export function mergeUpdateResponse(
   playerName = "",
   inSceneNames = [],
   floorId = -1,
-  { skipDynamicWorldClocks = false, createdHintSeed = "", latestNarrativeText = "", dreamMode = false, gmSnap = null } = {}
+  { skipDynamicWorldClocks = false, createdHintSeed = "", latestNarrativeText = "", dreamMode = false, gmSnap = null, ignoreNpcNames = null } = {}
 ) {
   if (!parsedData || typeof parsedData !== "object") return { changedNpcs: [], addedNpcs: [] };
+  const ignoreSet =
+    ignoreNpcNames instanceof Set
+      ? ignoreNpcNames
+      : Array.isArray(ignoreNpcNames)
+        ? new Set(ignoreNpcNames.map((n) => String(n || "").trim()).filter(Boolean))
+        : null;
 
   const enabledDetailSet = new Set(getEnabledDetailFields(settings));
   const allowDetailFields = enabledDetailSet.size > 0;
@@ -938,6 +992,7 @@ export function mergeUpdateResponse(
     "在场NPC状态更新", "离场NPC状态更新", "NPC状态更新", "角色状态更新", "状态更新", "NPC档案", "角色档案"
   ]);
   const newEventsByNpc = new Map();
+  const activeDirTargets = getActiveDirectionTargetNpcs(chatState);
   const flatCandidates = [];
   for (const [rawKey, val] of Object.entries(parsedData)) {
     if (metaKeys.has(rawKey) || !val || typeof val !== "object") continue;
@@ -974,6 +1029,7 @@ export function mergeUpdateResponse(
 
     const existingName = findExistingNpcByNameOrAlias(chatState.npcs, key);
     if (existingName && isDeceased(chatState, existingName)) continue;
+    if (ignoreSet && (ignoreSet.has(key) || (existingName && ignoreSet.has(existingName)))) continue;
 
     if (!existingName) {
       if (dreamMode || !settings.autoTrack) continue;
@@ -1000,6 +1056,14 @@ export function mergeUpdateResponse(
         newCard["主观小记"] = [];
       }
       chatState.npcs[key] = newCard;
+      const newHabitRaw = val["习惯倾向"] ?? val.habitTendency;
+      if (!dreamMode && newHabitRaw) {
+        applyHabitTendency(chatState, key, newCard, newHabitRaw, {
+          floorId,
+          inScene: earlyInSceneSet.has(key),
+          hasExplicitGuidance: activeDirTargets.has(key)
+        });
+      }
       addedNpcs.push(key);
       changedNpcs.push(key);
       const normNewSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
@@ -1035,6 +1099,7 @@ export function mergeUpdateResponse(
         continue;
       }
       const hasDirective = Boolean(String(card.playerDirective || "").trim());
+      const hasFormedHabit = Array.isArray(card.habits) && card.habits.some((h) => h && h.stage === "formed");
       const strFields = [
         "位置", "当前在做", "当前状态", "生活状态",
         "心事", "藏起来的打算", "当前目标", "接下来想做",
@@ -1042,12 +1107,12 @@ export function mergeUpdateResponse(
       ];
       const clearableFields = new Set(["藏起来的打算", "伤势/体力"]);
       const clearSentinelRe = /^(无|没有|暂无|已清空|已解决|已放弃|已暴露|已恢复|痊愈|无伤)$/i;
-      // Preserve stable 身份锚点 unless empty/short, OR temporarily unlocked by a pending playerDirective (guarding against destructive wipes)
+      // Preserve stable 身份锚点 unless empty/short, OR unlocked by pending playerDirective / formed evolved traits (guarding against destructive wipes)
       if (typeof val["身份锚点"] === "string" && val["身份锚点"].trim()) {
         const nextAnc = val["身份锚点"].trim();
         if (!card["身份锚点"] || card["身份锚点"].length < 8) {
           card["身份锚点"] = nextAnc;
-        } else if (hasDirective && nextAnc.length >= Math.min(8, Math.floor(card["身份锚点"].length * 0.5))) {
+        } else if ((hasDirective || hasFormedHabit) && nextAnc.length >= Math.min(8, Math.floor(card["身份锚点"].length * 0.5))) {
           card["身份锚点"] = nextAnc;
         }
       }
@@ -1150,6 +1215,14 @@ export function mergeUpdateResponse(
       if (val["圈子"] != null) {
         const nextCircles = normalizeNpcCircles(val["圈子"]);
         if (nextCircles.length) card["圈子"] = nextCircles;
+      }
+      const habitRaw = val["习惯倾向"] ?? val.habitTendency;
+      if (!dreamMode && habitRaw) {
+        applyHabitTendency(chatState, existingName, card, habitRaw, {
+          floorId,
+          inScene: isInSceneNpc,
+          hasExplicitGuidance: hasDirective || activeDirTargets.has(existingName)
+        });
       }
       const normSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
       if (normSig) interactionSignals[existingName] = normSig;
@@ -1664,7 +1737,7 @@ export function createNpcLifeEngine(host) {
 
   const MANUAL_EDIT_TRACK_FIELDS = [
     "playerDirective", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
-    "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点"
+    "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点", "habits"
   ];
   const applyUpdateNpcToState = (targetState, name, fields, editFloorOverride = null) => {
     const prev = targetState?.npcs?.[name];
@@ -1859,6 +1932,10 @@ export function createNpcLifeEngine(host) {
         em.mindRepeat[cleanNew] = em.mindRepeat[oldName];
         delete em.mindRepeat[oldName];
       }
+      if (em.naturalLeaveDeferUntil?.[oldName] != null) {
+        em.naturalLeaveDeferUntil[cleanNew] = em.naturalLeaveDeferUntil[oldName];
+        delete em.naturalLeaveDeferUntil[oldName];
+      }
     }
   };
 
@@ -1921,7 +1998,93 @@ export function createNpcLifeEngine(host) {
       delete em.cooldowns?.[name];
       delete em.secretRepeat?.[name];
       delete em.mindRepeat?.[name];
+      delete em.naturalLeaveDeferUntil?.[name];
     }
+  };
+
+  const addNpcHabit = async (name, { label = "", trigger = "" } = {}) => {
+    const cleanLabel = String(label || "").trim().slice(0, 28);
+    if (!cleanLabel || !chatState.npcs?.[name]) return null;
+    const cleanTrigger = String(trigger || "").trim().slice(0, 20);
+    const curFloor = Math.max(0, Number(chatState.lastProcessedFloor) || 0, activeUpdateFloor >= 0 ? activeUpdateFloor : 0);
+    let created = null;
+    const mutate = (st) => {
+      const c = st?.npcs?.[name];
+      if (!c) return;
+      const res = applyHabitTendency(
+        st,
+        name,
+        c,
+        { label: cleanLabel, trigger: cleanTrigger, source: "panel", locked: true },
+        { floorId: curFloor, inScene: false, hasExplicitGuidance: true }
+      );
+      if (res?.habit && !created) created = structuredClone(res.habit);
+    };
+    mutate(chatState);
+    recordInFlightMutation(mutate);
+    syncManualMutationToSnapshots(host, (snap) => {
+      const sc = snap?.npcs?.[name];
+      if (!sc || !created) return;
+      sc.habits = normalizeNpcHabits([...(Array.isArray(sc.habits) ? sc.habits : []), created], { floor: curFloor });
+    });
+    await persistState(null, true);
+    return created;
+  };
+
+  const lockNpcHabit = async (name, habitId) => {
+    const targetId = String(habitId || "").trim();
+    if (!targetId || !chatState.npcs?.[name]) return false;
+    let lockedCopy = null;
+    const mutate = (st) => {
+      const c = st?.npcs?.[name];
+      if (!c || !Array.isArray(c.habits)) return;
+      const hit = c.habits.find((h) => h && h.id === targetId);
+      if (!hit) return;
+      hit.stage = "formed";
+      hit.locked = true;
+      hit.hits = Math.max(1, Number(hit.hits) || 0);
+      if (!lockedCopy) lockedCopy = structuredClone(hit);
+    };
+    mutate(chatState);
+    if (!lockedCopy) return false;
+    recordInFlightMutation(mutate);
+    syncManualMutationToSnapshots(host, (snap) => {
+      const sc = snap?.npcs?.[name];
+      if (!sc) return;
+      const list = Array.isArray(sc.habits) ? sc.habits : [];
+      const hit = list.find((h) => h && h.id === targetId);
+      if (hit) {
+        hit.stage = "formed";
+        hit.locked = true;
+      } else {
+        sc.habits = normalizeNpcHabits([...list, lockedCopy]);
+      }
+    });
+    await persistState(null, true);
+    return true;
+  };
+
+  const deleteNpcHabit = async (name, habitId) => {
+    const targetId = String(habitId || "").trim();
+    if (!targetId || !chatState.npcs?.[name]) return false;
+    let deletedLabel = "";
+    const mutate = (st) => {
+      const c = st?.npcs?.[name];
+      if (!c || !Array.isArray(c.habits)) return;
+      const hit = c.habits.find((h) => h && h.id === targetId);
+      if (hit && !deletedLabel) deletedLabel = hit.label || "";
+      c.habits = c.habits.filter((h) => h && h.id !== targetId);
+    };
+    mutate(chatState);
+    if (!deletedLabel) return false;
+    recordInFlightMutation(mutate);
+    syncManualMutationToSnapshots(host, (snap) => {
+      const sc = snap?.npcs?.[name];
+      if (!sc || !Array.isArray(sc.habits)) return;
+      sc.habits = sc.habits.filter((h) => h && h.id !== targetId && h.label !== deletedLabel);
+    });
+    await persistState(null, true);
+    return true;
   };
 
   const deleteNpc = async (name) => {
@@ -2286,7 +2449,8 @@ export function createNpcLifeEngine(host) {
       if (!card || typeof card !== "object") continue;
       const editedHere = Number(card.userEditedAtFloor) === Number(floorId) && Array.isArray(card.userEditedFields) && card.userEditedFields.length > 0;
       const hasDirective = Boolean(String(card.playerDirective || "").trim());
-      const hasLocks = Boolean(card.tierLocked || card.entityKindLocked);
+      const hasLockedHabits = Array.isArray(card.habits) && card.habits.some((h) => h && h.locked);
+      const hasLocks = Boolean(card.tierLocked || card.entityKindLocked || hasLockedHabits);
       if (!editedHere && !hasDirective && !hasLocks) continue;
       const fields = {};
       if (editedHere) {
@@ -2310,6 +2474,7 @@ export function createNpcLifeEngine(host) {
         fields.entityKind = card.entityKind || "normal";
       }
       if (hasDirective) fields.playerDirective = card.playerDirective;
+      if (hasLockedHabits) fields.habits = structuredClone(card.habits);
       captured[name] = {
         fields,
         userEditedAtFloor: editedHere ? Number(floorId) : card.userEditedAtFloor,
@@ -2335,7 +2500,7 @@ export function createNpcLifeEngine(host) {
   };
 
   // --- Main Turn Update (called on MESSAGE_RECEIVED or manual button) ---
-  const runUpdateTurn = async ({ force = false, bypassBudget = false, coreOnly = false } = {}) => {
+  const runUpdateTurn = async ({ force = false, bypassBudget = false, coreOnly = false, dualPotDelayMs = 1000 } = {}) => {
     while (runningUpdate) {
       if (force && !runningUpdateForce) {
         const prevRes = await runningUpdate.catch(() => null);
@@ -2520,9 +2685,17 @@ export function createNpcLifeEngine(host) {
             ? { elapsedDays: 0, triggered: [], dateAdvanced: false }
             : advanceFateClocks(workingState, latestClean, settings, { floorId });
 
+        // Dual-pot serial physical isolation (opt-in experimental switch; default false keeps single-pot 100% intact)
+        const isDualPot = Boolean(
+          settings.livingWorld?.serialDualPotIsolation === true &&
+            !coreOnly &&
+            !isDreamTurn &&
+            settings.livingWorld?.enabled !== false
+        );
+
         // Decide BEFORE main update whether the ensemble engine will handle offstage NPCs this turn (prevents same-turn double-write)
         const arbiterPlan =
-          !isDreamTurn && !coreOnly && settings.livingWorld?.enabled !== false
+          !isDualPot && !isDreamTurn && !coreOnly && settings.livingWorld?.enabled !== false
             ? shouldAutoRunBackstageArbiter(workingState, settings, {
                 inSceneNames,
                 floorId,
@@ -2533,7 +2706,7 @@ export function createNpcLifeEngine(host) {
               })
             : { run: false };
         const arbiterTargets = arbiterPlan.run ? selectArbiterOffstageCandidates(workingState, inSceneNames) : [];
-        const willAutoArbiter = arbiterTargets.length >= 2;
+        const willAutoArbiter = !isDualPot && arbiterTargets.length >= 2;
 
         const activeArcNpcs = [];
         for (const arc of workingState.world?.arcs || []) {
@@ -2569,18 +2742,43 @@ export function createNpcLifeEngine(host) {
           });
         }
 
+        let pot1Names = [];
+        let offstageOnlyNames = [];
+        if (isDualPot) {
+          const inSceneSet = new Set(inSceneNames);
+          const inSceneValid = inSceneNames.filter(
+            (n) => workingState.npcs[n] && workingState.npcs[n].tracked !== false && !isDeceased(workingState, n)
+          );
+          const prevInScene = Array.isArray(workingState.world?.encounterMeta?.lastInScene)
+            ? workingState.world.encounterMeta.lastInScene
+            : [];
+          const justDeparted = prevInScene.filter(
+            (n) => !inSceneSet.has(n) && workingState.npcs[n] && workingState.npcs[n].tracked !== false && !isDeceased(workingState, n)
+          );
+          pot1Names = Array.from(new Set([...inSceneValid, ...justDeparted]));
+          const pot1Set = new Set(pot1Names);
+          offstageOnlyNames = trackedNames.filter((n) => !pot1Set.has(n));
+        }
+
         const director = planDirectorDirectives(workingState, settings, {
           inSceneNames,
           currentFloor: floorId,
           prevStoryTime,
           storyTime: latestDate || prevStoryTime,
           narrativeText: narrativeLatest,
-          restrictToNames: coreOnly ? corePreSelection.selectedNames : willAutoArbiter ? inSceneNames : null
+          restrictToNames: coreOnly ? corePreSelection.selectedNames : isDualPot ? pot1Names : willAutoArbiter ? inSceneNames : null
         });
 
         let selection;
         if (coreOnly) {
           selection = corePreSelection;
+        } else if (isDualPot) {
+          selection = {
+            selectedNames: pot1Names,
+            deferredNames: [],
+            coreOnly: false,
+            noCoreFound: false
+          };
         } else if (willAutoArbiter) {
           const arbiterSet = new Set(arbiterTargets);
           const inSceneValid = inSceneNames.filter(
@@ -2707,17 +2905,20 @@ export function createNpcLifeEngine(host) {
           dreamMode: isDreamTurn,
           skipHighBondNpcs: director.arcNpcs || [],
           arbiterHandlesOffstage: willAutoArbiter,
+          dualPotMode: isDualPot,
+          offstageKnownNames: offstageOnlyNames,
           expandMacro: host.prompt.expandMacros
         });
 
         // Call sub-API (max 2 attempts only when JSON parse fails; never retry hard API errors)
+        const pot1DiagKind = isDualPot ? "main-onstage" : "update";
         let parsed = null;
         let lastRes = null;
         let lastParseError = "";
         for (let attempt = 1; attempt <= 2; attempt++) {
           if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
           lastRes = await callSubApi(host, settings, messages, {
-            kind: attempt === 1 ? "update" : "update-retry",
+            kind: attempt === 1 ? pot1DiagKind : `${pot1DiagKind}-retry`,
             budget,
             signal: turnAbortCtrl?.signal || null,
             bypassBudget: Boolean(bypassBudget),
@@ -2742,7 +2943,7 @@ export function createNpcLifeEngine(host) {
             const rawPreview = String(lastRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
             lastParseError = `${tryParse.error || "JSON 解析失败"}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`;
             recordDiagnostic({
-              kind: "update",
+              kind: pot1DiagKind,
               status: "error",
               tokens: lastRes.tokens,
               model: settings.api.model,
@@ -2777,7 +2978,8 @@ export function createNpcLifeEngine(host) {
           createdHintSeed: director.worldEventSeed || "",
           latestNarrativeText: narrativeLatest,
           dreamMode: isDreamTurn,
-          gmSnap: activeGmSnap
+          gmSnap: activeGmSnap,
+          ignoreNpcNames: isDualPot ? new Set(offstageOnlyNames) : null
         });
         // Keep lastStoryDate & clocks synced when sub-API updates workingState.storyTime ahead of pre-merge clock date
         if (!isDreamTurn && settings.livingWorld?.fateClocks) {
@@ -2872,9 +3074,65 @@ export function createNpcLifeEngine(host) {
           narrativeLatest
         );
 
-        // Optional pure-objective Ensemble Backstage Engine (updates arbiterTargets without double-ticking events or rumors)
+        // Optional pure-objective Ensemble Backstage Engine OR Dual-Pot Pot 2 (0 protagonist prose)
         let arbiterHighlights = [];
-        if (willAutoArbiter) {
+        let dualPotPot2Ran = false;
+        let pot2ResInfo = null;
+        if (isDualPot) {
+          const effInSceneSet = new Set(effectiveInScene);
+          const pot1TouchedSet = new Set(actuallyChanged);
+          const pot2Eligible = Object.keys(workingState.npcs || {}).filter(
+            (n) =>
+              workingState.npcs[n] &&
+              workingState.npcs[n].tracked !== false &&
+              !isDeceased(workingState, n) &&
+              !effInSceneSet.has(n) &&
+              !pot1TouchedSet.has(n)
+          );
+          if (pot2Eligible.length > 0 && !isTurnAborted()) {
+            try {
+              await sleepAbortable(dualPotDelayMs, turnAbortCtrl?.signal || null);
+            } catch (waitErr) {
+              if (waitErr?.isUserAbort || isTurnAborted()) return restoreCleanStateOnAbort(floorId);
+            }
+            if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
+            const pot2MaxCap = Number(settings.cost?.maxNpcsPerUpdate) || 0;
+            const pot2Batch = selectArbiterOffstageCandidates(workingState, effectiveInScene, {
+              includeAllTracked: true,
+              maxCandidates: pot2MaxCap
+            }).filter((n) => pot2Eligible.includes(n));
+            const personaRefs = collectOffstagePersonaRefs(wbRes.rawEntries, charCardInfo, effectiveInScene);
+            const pot2Res = await runBackstageArbiter(host, workingState, settings, {
+              inSceneNames: effectiveInScene,
+              floorId,
+              budget,
+              bypassBudget: Boolean(bypassBudget),
+              signal: turnAbortCtrl?.signal || null,
+              personaRefs,
+              allowedNames: pot2Batch,
+              minCandidates: 1,
+              includeAllTracked: true,
+              maxCandidates: pot2MaxCap,
+              diagnosticKind: "offstage-isolated",
+              skipEventAdvance: true,
+              skipRumorDiffusion: true,
+              timeGapMin: postGap.minutes,
+              explicitTimeGap: postGap.explicit,
+              playerName: playerInfo.name || "",
+              gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
+                npcs: workingState.npcs,
+                activeBatchNames: pot2Batch,
+                forArbiter: true
+              })
+            });
+            dualPotPot2Ran = true;
+            pot2ResInfo = pot2Res;
+            if (pot2Res?.aborted || isTurnAborted()) return restoreCleanStateOnAbort(floorId);
+            if (pot2Res?.ok && Array.isArray(pot2Res.worldEventHighlights)) {
+              arbiterHighlights = pot2Res.worldEventHighlights;
+            }
+          }
+        } else if (willAutoArbiter) {
           if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
           const personaRefs = collectOffstagePersonaRefs(wbRes.rawEntries, charCardInfo, effectiveInScene);
           const arbRes = await runBackstageArbiter(host, workingState, settings, {
@@ -2903,7 +3161,7 @@ export function createNpcLifeEngine(host) {
 
         // Optional legacy per-NPC isolated profiling (runs post-reply inside runUpdateTurn so it obeys autoUpdate, never blocks input or repeats on swipe, and saves into 10-floor snapshots)
         const isoMode = settings.livingWorld?.isolatedMode || (settings.livingWorld?.isolatedNpcCalls ? "all" : "off");
-        if (!coreOnly && !willAutoArbiter && settings.livingWorld?.enabled !== false && isoMode !== "off") {
+        if (!coreOnly && !isDualPot && !willAutoArbiter && settings.livingWorld?.enabled !== false && isoMode !== "off") {
           if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
           await runIsolatedNpcUpdates(host, workingState, settings, latestClean, {
             budget,
@@ -2967,7 +3225,10 @@ export function createNpcLifeEngine(host) {
           changedNpcs: merged.changedNpcs,
           addedNpcs: merged.addedNpcs,
           truncated: Boolean(lastRes?.truncated),
-          tokens: lastRes?.tokens || 0
+          tokens: (lastRes?.tokens || 0) + (pot2ResInfo?.tokens || 0),
+          dualPot: isDualPot,
+          dualPotPot2Ran,
+          dualPotPot2Ok: pot2ResInfo ? Boolean(pot2ResInfo.ok) : null
         };
       } finally {
         if (activeTurnMutations === turnMutations) {
@@ -3288,6 +3549,9 @@ export function createNpcLifeEngine(host) {
     toggleNpcTracked,
     setNpcStance,
     setNpcTier,
+    addNpcHabit,
+    lockNpcHabit,
+    deleteNpcHabit,
     reviveNpc,
     clearCurrentChat,
     importChatState,

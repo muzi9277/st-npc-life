@@ -6,10 +6,10 @@
  * 但要是一声不响直接拿走，他会觉得不礼貌并且掉小珍珠的 (；′⌒`)
  */
 
-import { DETAIL_STATUS_FIELDS, ECHO_STAGES, HEARD_RUMOR_FADE_FLOORS, KEYS, MAX_ACTIVE_WORLD_EVENTS, MAX_ARCS, MAX_HEARD_RUMORS_PER_NPC, MAX_INTERACTIONS, MAX_NPC_ECHOES_PER_NPC, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_ECHOES, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, WORLD_EVENT_STAGES, WORLD_EVENT_VISIBILITIES, WORLD_FLAVOR_DEFS, getEnabledDetailFields } from "./constants.js";
+import { DETAIL_STATUS_FIELDS, ECHO_STAGES, HABIT_SOURCES, HABIT_STAGES, HEARD_RUMOR_FADE_FLOORS, KEYS, MAX_ACTIVE_WORLD_EVENTS, MAX_ARCS, MAX_HEARD_RUMORS_PER_NPC, MAX_INTERACTIONS, MAX_NPC_ECHOES_PER_NPC, MAX_NPC_HABITS, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_ECHOES, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, WORLD_EVENT_STAGES, WORLD_EVENT_VISIBILITIES, WORLD_FLAVOR_DEFS, getEnabledDetailFields } from "./constants.js";
 import { callSubApi, parseJsonRobust, recordDiagnostic } from "./api.js";
-import { normalizeEcho, normalizeNpcCircles, normalizeSubjectiveNotes, normalizeWorldTrend } from "./storage.js";
-import { buildDirectionStageHints, hasCalmDirectionActive } from "./directions.js";
+import { normalizeEcho, normalizeNpcCircles, normalizeNpcHabits, normalizeSubjectiveNotes, normalizeWorldTrend } from "./storage.js";
+import { buildDirectionStageHints, getActiveDirectionTargetNpcs, hasCalmDirectionActive } from "./directions.js";
 import {
   addClockWithRules,
   buildClockMainDirectives,
@@ -45,7 +45,7 @@ const INTERNAL_CARD_KEYS = new Set([
   "hostilityScore", "bossPressure", "bossLastDispatchFloor", "bossPeakFloor",
   "seekingSinceFloor", "tierLocked", "lastUpdatedFloor", "stanceSoftenStreak", "activityModeLocked",
   "stanceShiftHint", "bondKindLocked", "entityKind", "entityKindLocked",
-  "userEditedAtFloor", "userEditedFields", "playerDirective", "relProfile"
+  "userEditedAtFloor", "userEditedFields", "playerDirective", "relProfile", "habits"
 ]);
 
 export function isAnimalCompanion(card) {
@@ -180,7 +180,11 @@ export function drawLocalBreezeHint(chatState, settings, { floorId = 0 } = {}) {
     const idx = Math.abs(parseInt(fastHash(`${seedBase}|${salt}`), 36) || 0) % pool.length;
     return pool[idx];
   };
-  return `- [随机微风] 气候：${pick(pacePool, "pace")}｜微火花：${pick(BREEZE_SPARK_POOL, "spark")}｜日常痕：${pick(BREEZE_TEXTURE_POOL, "tex")}（顺人设自然添生活味，禁强扩成阴谋）`;
+  const hasActiveDir =
+    (Array.isArray(chatState?.world?.directions) && chatState.world.directions.some((d) => d && d.status === "active")) ||
+    Object.values(chatState?.npcs || {}).some((c) => c && String(c.playerDirective || "").trim());
+  const yieldNote = hasActiveDir ? "；若与玩家大方向/嘱咐冲突，无条件以大方向/嘱咐优先" : "";
+  return `- [随机微风] 气候：${pick(pacePool, "pace")}｜微火花：${pick(BREEZE_SPARK_POOL, "spark")}｜日常痕：${pick(BREEZE_TEXTURE_POOL, "tex")}（顺人设自然添生活味，禁强扩成阴谋${yieldNote}）`;
 }
 
 /**
@@ -557,6 +561,7 @@ function ensureEncounterMeta(chatState) {
       blockedNpcs: [],
       cooldowns: {},
       inSceneStreak: {},
+      naturalLeaveDeferUntil: {},
       lastInScene: [],
       lastInSceneFloor: -1,
       secretRepeat: {},
@@ -572,6 +577,7 @@ function ensureEncounterMeta(chatState) {
   if (!Array.isArray(em.blockedNpcs)) em.blockedNpcs = [];
   if (!em.cooldowns || typeof em.cooldowns !== "object") em.cooldowns = {};
   if (!em.inSceneStreak || typeof em.inSceneStreak !== "object") em.inSceneStreak = {};
+  if (!em.naturalLeaveDeferUntil || typeof em.naturalLeaveDeferUntil !== "object") em.naturalLeaveDeferUntil = {};
   if (!Array.isArray(em.lastInScene)) em.lastInScene = [];
   if (!Number.isSafeInteger(Number(em.lastInSceneFloor))) em.lastInSceneFloor = -1;
   if (!em.secretRepeat || typeof em.secretRepeat !== "object") em.secretRepeat = {};
@@ -582,6 +588,266 @@ function ensureEncounterMeta(chatState) {
   if (!Array.isArray(em.surfacedOutreachIds)) em.surfacedOutreachIds = [];
   if (!Array.isArray(em.surfacedEventIds)) em.surfacedEventIds = [];
   return em;
+}
+
+const KEEP_OR_STAY_USER_RE =
+  /(别走|留下|留下来|别离开|陪我|再待|再坐|等一下|先别走|跟我|一起|留步|别急着走)/;
+const HABIT_SEEK_RE =
+  /(想见|找主角|找你|黏|粘|依赖|上瘾|渴望|敲门|靠近|贴近|偷看|闻|讨要|求抱|寻来|离不开|控制不住|惦记|思念|追着|找上门|见不到|心痒|瘾)/;
+
+export function computeNaturalLeaveDeferUntil(npcName, currentFloor = 0) {
+  const safeFloor = Number.isSafeInteger(Number(currentFloor)) ? Number(currentFloor) : 0;
+  const turns = 3 + (Math.abs(parseInt(fastHash(`nl_defer|${npcName}|${safeFloor}`), 36) || 0) % 3); // 3..5 轮
+  return safeFloor + turns * 2; // +6..10 楼层
+}
+
+export function isUserMentioningOrKeepingNpc(latestUserText = "", npcName = "", card = null, inSceneCount = 0) {
+  const ut = String(latestUserText || "").trim();
+  if (!ut) return false;
+  if (npcName && textMentionsNpc(ut, npcName, card?.aliases)) return true;
+  return inSceneCount === 1 && KEEP_OR_STAY_USER_RE.test(ut);
+}
+
+export function parseIncomingHabit(raw) {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const clean = raw.trim().slice(0, 28);
+    if (!clean || /^(无|没有|暂无|略|空)$/i.test(clean)) return null;
+    return { label: clean, trigger: "", source: "prose" };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) return null;
+  const label = String(raw.label || raw["描述"] || raw["内容"] || raw.text || "").trim().slice(0, 28);
+  if (!label || /^(无|没有|暂无|略|空)$/i.test(label)) return null;
+  const trigger = String(raw.trigger || raw["场合"] || raw["触发场合"] || "").trim().slice(0, 20);
+  const rawSrc = String(raw.source || raw["来源"] || "prose").trim().toLowerCase();
+  const source = HABIT_SOURCES.includes(rawSrc) ? rawSrc : "prose";
+  const locked = Boolean(raw.locked);
+  return { label, trigger, source, locked };
+}
+
+function deterministicDie6(seed) {
+  return (Math.abs(parseInt(fastHash(String(seed || "")), 36) || 0) % 6) + 1;
+}
+
+/**
+ * Local JS dual-dice habit / addiction evolution engine (0 extra API calls, fastHash deterministic):
+ * - Same-scene cap lock prevents farming inside one continuous scene or within <6 floors without leaving.
+ * - Initial immunity lock: 2 independent scenes (3 for restrained / 戒备 / 敌对) stay at 0/6 (seed/forming).
+ * - Explicit player guidance (active direction / playerDirective) skips 0/6 cold start, STILL capped per scene.
+ * - Escalating dice after immunity: 1/6 -> 2/6 -> 3/6 -> 4/6 (guaranteed formed at 4/6).
+ * - worldbook innate habits land straight as formed; panel manual add/lock forces formed + locked.
+ */
+export function applyHabitTendency(
+  chatState,
+  npcName,
+  card,
+  rawHabit,
+  { floorId = 0, inScene = true, hasExplicitGuidance = false } = {}
+) {
+  if (!card || typeof card !== "object") return { changed: false, blockedReason: "no_card" };
+  const incoming = parseIncomingHabit(rawHabit);
+  if (!incoming) return { changed: false, blockedReason: "empty" };
+  const meta = ensureEncounterMeta(chatState);
+  const safeFloor = Number.isSafeInteger(Number(floorId)) ? Number(floorId) : 0;
+  card.habits = normalizeNpcHabits(card.habits, { floor: safeFloor });
+
+  const matchIdx = card.habits.findIndex((h) => {
+    if (!h || !h.label) return false;
+    if (h.label === incoming.label) return true;
+    if (h.label.includes(incoming.label) || incoming.label.includes(h.label)) return true;
+    return computeTextSimilarity(h.label, incoming.label) >= 0.55;
+  });
+  let existing = matchIdx >= 0 ? card.habits[matchIdx] : null;
+
+  // Panel / manual god mode
+  if (incoming.source === "panel" || incoming.locked) {
+    if (existing) {
+      existing.label = incoming.label;
+      if (incoming.trigger) existing.trigger = incoming.trigger;
+      existing.source = "panel";
+      existing.stage = "formed";
+      existing.locked = true;
+      existing.lastHitFloor = safeFloor;
+      existing.hits = Math.max(1, existing.hits);
+      return { changed: true, promoted: true, habit: existing };
+    }
+    const next = normalizeNpcHabits(
+      [
+        ...card.habits,
+        {
+          id: `hb_${fastHash(`panel|${npcName}|${incoming.label}|${safeFloor}`).slice(0, 8)}`,
+          label: incoming.label,
+          trigger: incoming.trigger,
+          stage: "formed",
+          hits: 1,
+          lastHitFloor: safeFloor,
+          lastHitSceneFloor: safeFloor,
+          source: "panel",
+          locked: true
+        }
+      ],
+      { floor: safeFloor }
+    );
+    card.habits = next;
+    return { changed: true, promoted: true, habit: card.habits[card.habits.length - 1] };
+  }
+
+  // Worldbook innate habit lands directly as formed (anti-OOC)
+  if (incoming.source === "worldbook") {
+    if (existing) {
+      if (!existing.locked) {
+        existing.stage = "formed";
+        existing.source = "worldbook";
+      }
+      if (!existing.trigger && incoming.trigger) existing.trigger = incoming.trigger;
+      existing.hits = Math.max(1, existing.hits);
+      return { changed: true, promoted: !existing.locked, habit: existing };
+    }
+    if (card.habits.length >= MAX_NPC_HABITS) {
+      const dropIdx = card.habits.findIndex((h) => !h.locked && h.stage !== "formed");
+      if (dropIdx >= 0) card.habits.splice(dropIdx, 1);
+      else return { changed: false, blockedReason: "cap_full" };
+    }
+    const created = {
+      id: `hb_${fastHash(`wb|${npcName}|${incoming.label}`).slice(0, 8)}`,
+      label: incoming.label,
+      trigger: incoming.trigger,
+      stage: "formed",
+      hits: 1,
+      lastHitFloor: safeFloor,
+      lastHitSceneFloor: -999,
+      source: "worldbook",
+      locked: false
+    };
+    card.habits.push(created);
+    return { changed: true, promoted: true, habit: created };
+  }
+
+  // Prose-driven tendency: enforce same-scene cap lock, immunity lock, temperament resistance & escalating dice
+  const streak = Math.max(1, Number(meta.inSceneStreak?.[npcName]) || 1);
+  const curSceneAnchorFloor = inScene ? safeFloor - Math.max(0, (streak - 1) * 2) : safeFloor;
+  if (existing && (existing.locked || existing.stage === "formed")) {
+    if (!existing.trigger && incoming.trigger) existing.trigger = incoming.trigger;
+    return { changed: false, blockedReason: "already_formed", habit: existing };
+  }
+  if (existing) {
+    const hadLeftSinceLastHit = Boolean(
+      card.leaveSnapshot &&
+        Number.isSafeInteger(Number(card.leaveSnapshot.floor)) &&
+        Number(card.leaveSnapshot.floor) > existing.lastHitFloor &&
+        Number(card.leaveSnapshot.floor) < safeFloor
+    );
+    const sameContinuousScene = inScene && existing.lastHitSceneFloor === curSceneAnchorFloor;
+    const tooCloseWithoutLeave = safeFloor - existing.lastHitFloor < 6 && !hadLeftSinceLastHit;
+    if (sameContinuousScene || tooCloseWithoutLeave) {
+      return { changed: false, blockedReason: "same_scene_cap", habit: existing };
+    }
+  } else {
+    if (card.habits.length >= MAX_NPC_HABITS) {
+      const dropSeedIdx = card.habits.findIndex((h) => !h.locked && h.stage === "seed");
+      if (dropSeedIdx >= 0) card.habits.splice(dropSeedIdx, 1);
+      else return { changed: false, blockedReason: "cap_full" };
+    }
+    existing = {
+      id: `hb_${fastHash(`pr|${npcName}|${incoming.label}`).slice(0, 8)}`,
+      label: incoming.label,
+      trigger: incoming.trigger,
+      stage: "seed",
+      hits: 0,
+      lastHitFloor: -999,
+      lastHitSceneFloor: -999,
+      source: "prose",
+      locked: false
+    };
+    card.habits.push(existing);
+  }
+
+  existing.hits = (Number(existing.hits) || 0) + 1;
+  existing.lastHitFloor = safeFloor;
+  existing.lastHitSceneFloor = curSceneAnchorFloor;
+  if (!existing.trigger && incoming.trigger) existing.trigger = incoming.trigger;
+
+  const activeDirTargets = getActiveDirectionTargetNpcs(chatState);
+  const explicit = Boolean(
+    hasExplicitGuidance ||
+      String(card.playerDirective || "").trim() ||
+      activeDirTargets.has(npcName)
+  );
+  const temper = classifyBondTemperament(card);
+  const stance = resolveNpcStance(card);
+  const baseImmune = 2 + (temper === "restrained" || stance === "戒备" || stance === "敌对" ? 1 : 0);
+  const effectiveImmune = explicit ? 0 : baseImmune;
+
+  let promoted = false;
+  let rollStep = 0;
+  let die = 0;
+  if (existing.hits <= effectiveImmune) {
+    existing.stage = existing.hits >= 2 ? "forming" : "seed";
+  } else {
+    rollStep = existing.hits - effectiveImmune; // 1 -> 1/6, 2 -> 2/6, 3 -> 3/6, >=4 -> guaranteed
+    die = deterministicDie6(`hb_form|${npcName}|${existing.id}|${safeFloor}|${existing.hits}`);
+    if (rollStep >= 4 || die <= rollStep) {
+      existing.stage = "formed";
+      promoted = true;
+    } else {
+      existing.stage = "forming";
+    }
+  }
+  return { changed: true, promoted, rollStep, die, effectiveImmune, habit: existing };
+}
+
+export function rollFormedHabitTrigger(
+  npcName,
+  habit,
+  { floorId = 0, sceneText = "", mode = "in_scene" } = {}
+) {
+  if (!habit || habit.stage !== "formed" || !habit.label) {
+    return { triggered: false, die: 0 };
+  }
+  const safeFloor = Number.isSafeInteger(Number(floorId)) ? Number(floorId) : 0;
+  if (mode === "offstage_seek") {
+    if (!HABIT_SEEK_RE.test(`${habit.label} ${habit.trigger || ""}`)) {
+      return { triggered: false, die: 0 };
+    }
+    const die = deterministicDie6(`hb_seek|${npcName}|${habit.id}|${safeFloor}`);
+    return { triggered: die <= 2, die };
+  }
+  const die = deterministicDie6(`hb_act|${npcName}|${habit.id}|${safeFloor}`);
+  if (die > 2) return { triggered: false, die };
+  const trig = String(habit.trigger || "").trim();
+  if (trig && sceneText) {
+    const tokens = (trig.match(/[\u4e00-\u9fa5]{2,4}|[a-zA-Z0-9]{2,}/g) || []).filter((t) => t.length >= 2);
+    if (tokens.length && !tokens.some((tk) => sceneText.includes(tk))) {
+      return { triggered: false, die, contextMismatch: true };
+    }
+  }
+  return { triggered: true, die };
+}
+
+export function formatEvolvedTraitsBlock(chatState, { targetNames = null } = {}) {
+  const npcs = chatState?.npcs || {};
+  const allowSet = Array.isArray(targetNames)
+    ? new Set(targetNames.map((n) => String(n || "").trim()).filter(Boolean))
+    : null;
+  const lines = [];
+  for (const [name, card] of Object.entries(npcs)) {
+    if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+    if (allowSet && !allowSet.has(name)) continue;
+    const formed = (Array.isArray(card.habits) ? card.habits : []).filter(
+      (h) => h && h.stage === "formed" && h.label
+    );
+    if (!formed.length) continue;
+    const desc = formed
+      .map((h) => `${h.label}${h.trigger ? `（场合：${h.trigger}）` : ""}${h.locked ? "[手动锁定]" : ""}`)
+      .join("；");
+    lines.push(`- ${name}：${desc}`);
+  }
+  if (!lines.length) return "";
+  return [
+    "【现状演化特质（覆写初始人设最高优先）】",
+    "以下角色已经历真实成长与转变，凡与初始世界书/角色卡「人设参考」或旧「身份锚点」冲突之处，一律以当前已成型的演化特质为准，严禁强行拉回初始人设：",
+    ...lines
+  ].join("\n");
 }
 
 function buildLeaveSnapshot(card, floorId, storyTime) {
@@ -653,6 +919,22 @@ export function updatePresenceAndSnapshots(
       meta.cooldowns[name] = safeFloor;
       meta.inSceneStreak[name] = (Number(meta.inSceneStreak[name]) || 0) + 1;
       if (meta.pinnedNpc === name) meta.pinnedNpc = "";
+      const leaveTask = String(card["接下来想做"] || card["当前目标"] || "").trim();
+      const eligibleForNaturalLeave =
+        !isAnimalCompanion(card) &&
+        !String(card.playerDirective || "").trim() &&
+        !isRecentlyUserEdited(card, safeFloor, 10) &&
+        meta.inSceneStreak[name] >= 4 &&
+        Boolean(leaveTask) &&
+        !EMPTY_OR_GENERIC_GOAL_RE.test(leaveTask) &&
+        !STAY_OR_PROTAG_INTENT_RE.test(`${leaveTask} ${card["藏起来的打算"] || ""} ${card["心事"] || ""}`);
+      if (
+        eligibleForNaturalLeave &&
+        isUserMentioningOrKeepingNpc(latestUserText, name, card, inSceneSet.size) &&
+        !(Number.isFinite(Number(meta.naturalLeaveDeferUntil?.[name])) && safeFloor < Number(meta.naturalLeaveDeferUntil[name]))
+      ) {
+        meta.naturalLeaveDeferUntil[name] = computeNaturalLeaveDeferUntil(name, safeFloor);
+      }
 
       updateNpcRelationshipProfile(chatState, name, card, {
         inScene: true,
@@ -696,6 +978,7 @@ export function updatePresenceAndSnapshots(
         });
       }
       delete meta.inSceneStreak[name];
+      delete meta.naturalLeaveDeferUntil[name];
       delete meta.secretRepeat[name];
       delete meta.mindRepeat[name];
     }
@@ -1646,17 +1929,31 @@ export function formatHighBondOffstageHints(chatState, currentFloor = 0, setting
   const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : 0;
 
   const entries = [];
+  const activeDirTargets = getActiveDirectionTargetNpcs(chatState);
   let quietCareUsed = false;
   for (const [name, card] of Object.entries(chatState?.npcs || {})) {
     if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name) || skipSet.has(name)) {
       continue;
     }
-    if (!isHighBondNpc(card) || isBossAntagonist(card)) continue;
+    const isDirTarget = activeDirTargets.has(name);
+    if ((!isHighBondNpc(card) && !isDirTarget) || isBossAntagonist(card)) continue;
     const stance = resolveNpcStance(card);
-    if (stance === "敌对" && (Number(card.intimateTurns) || 0) < 2) continue;
+    if (!isDirTarget && stance === "敌对" && (Number(card.intimateTurns) || 0) < 2) continue;
     if (card.lastSeenFloor == null || safeFloor <= card.lastSeenFloor) continue;
     if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
     if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
+
+    if (!isHighBondNpc(card) && isDirTarget) {
+      if (isCrossRealmSeparated(card["位置"], chatState.playerLocation || "")) continue;
+      const dirAwayTurns = Math.floor((safeFloor - card.lastSeenFloor) / 2);
+      if (dirAwayTurns >= 1) {
+        entries.push({
+          score: 52 + dirAwayTurns * 2,
+          line: `- ${name}（剧情动向牵引）：已离场约 ${dirAwayTurns} 轮，请按自身性格与日常动线自然往公共区域走动或留出合理照面由头（严禁剧透主角实际所在，严守防全知）。`
+        });
+      }
+      continue;
+    }
 
     const awayTurns = Math.floor((safeFloor - card.lastSeenFloor) / 2);
     const wait = computeAffectionSeekTurns(name, card, freq);
@@ -1975,8 +2272,12 @@ export function selectBestEncounterCandidate(
     return true;
   };
 
+  const activeDirTargets = getActiveDirectionTargetNpcs(chatState);
   const passesCooldown = (name, cooldownOverride = null) => {
-    const reqCd = cooldownOverride != null ? cooldownOverride : cfg.cooldownFloors;
+    const baseCd = activeDirTargets.has(name)
+      ? Math.max(cfg.minLeaveFloors, Math.floor(cfg.cooldownFloors * 0.5))
+      : cfg.cooldownFloors;
+    const reqCd = cooldownOverride != null ? cooldownOverride : baseCd;
     const lastCd = meta.cooldowns?.[name];
     if (lastCd != null && safeFloor - lastCd < reqCd) return false;
     return passesMinLeave(name, cfg.minLeaveFloors);
@@ -2132,8 +2433,13 @@ export function selectBestEncounterCandidate(
     if (isBossAntagonist(card)) continue;
     const elig = checkNpcSceneEligibility(chatState, q.npc, card, sceneCtx, { inSceneNames, playerName });
     if (!elig.eligible) continue;
-    if (elig.score > bestApproachScore) {
-      bestApproachScore = elig.score;
+    const dirBoost = activeDirTargets.has(q.npc) ? 20 : 0;
+    const habitSeekHit = (Array.isArray(card.habits) ? card.habits : []).some(
+      (h) => rollFormedHabitTrigger(q.npc, h, { floorId: safeFloor, mode: "offstage_seek" }).triggered
+    );
+    const totalScore = elig.score + dirBoost + (habitSeekHit ? 18 : 0);
+    if (totalScore > bestApproachScore) {
+      bestApproachScore = totalScore;
       bestApproach = {
         npc: q.npc,
         kind: "approach",
@@ -2202,6 +2508,60 @@ export function selectBestEncounterCandidate(
     }
   }
   if (bestAffection) return bestAffection;
+
+  // 3.55 Formed craving/seek habits (2/6 fastHash roll) & active World Direction target pull (respects all spatial/scene/OOC guards)
+  let bestGuidedReturn = null;
+  let bestGuidedScore = -1;
+  for (const [name, card] of Object.entries(chatState.npcs || {})) {
+    if (!isEligible(name) || isBossAntagonist(card)) continue;
+    if (BUSY_OR_UNREACHABLE_RE.test(`${card["当前在做"] || ""}${card["当前状态"] || ""}`)) continue;
+    if (DISTANT_LOC_RE.test(String(card["位置"] || ""))) continue;
+    if (isCrossRealmSeparated(effectivePlayerLoc, card["位置"])) continue;
+    const dist = estimateSoftDistance(card, effectivePlayerLoc, recentReply, latestUserText);
+    if (dist === "far") continue;
+    const isDirTarget = activeDirTargets.has(name);
+    const hitHabit = (Array.isArray(card.habits) ? card.habits : []).find(
+      (h) => rollFormedHabitTrigger(name, h, { floorId: safeFloor, mode: "offstage_seek" }).triggered
+    );
+    if (!isDirTarget && !hitHabit) continue;
+    const reqCd = isDirTarget
+      ? Math.max(cfg.minLeaveFloors, Math.floor(cfg.cooldownFloors * 0.5))
+      : Math.max(cfg.minLeaveFloors, 4);
+    if (!passesCooldown(name, reqCd)) continue;
+    const elig = checkNpcSceneEligibility(chatState, name, card, sceneCtx, { inSceneNames, playerName });
+    if (!elig.eligible) continue;
+    const score = (hitHabit ? 30 : 0) + (isDirTarget ? 25 : 0) + (dist === "near" ? 12 : 4) + elig.score * 2;
+    if (score > bestGuidedScore) {
+      bestGuidedScore = score;
+      bestGuidedReturn = hitHabit
+        ? {
+            npc: name,
+            kind: "habit_seek",
+            stance: resolveNpcStance(card),
+            habitLabel: hitHabit.label,
+            reason: isAnimalCompanion(card)
+              ? `已养成的动物习性「${hitHabit.label}」发作，凭气味与熟稔自己找来蹭近主角`
+              : `已成型的习惯/念想「${hitHabit.label}」发作，忍不住找借口过来看看主角`,
+            location: String(card["位置"] || "").trim(),
+            sceneMode: sceneCtx.mode,
+            doorLocked: sceneCtx.doorLocked,
+            dramaticTag: elig.tag,
+            reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
+          }
+        : {
+            npc: name,
+            kind: "direction_pull",
+            stance: resolveNpcStance(card),
+            reason: "顺着当下生活与局势自然回到主角视野附近（严禁生硬瞬移或提前透露结果）",
+            location: String(card["位置"] || "").trim(),
+            sceneMode: sceneCtx.mode,
+            doorLocked: sceneCtx.doorLocked,
+            dramaticTag: elig.tag,
+            reunion: buildReunionDeltaSummary(chatState, name, safeFloor, settings)
+          };
+    }
+  }
+  if (bestGuidedReturn) return bestGuidedReturn;
 
   // 3.6 Sitting Boss pressure dispatch (sends hostile minion NPC or unnamed faction henchmen/spies instead of Boss wandering streets)
   let bestDispatch = null;
@@ -5271,6 +5631,42 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     }
   }
 
+  const activeDirTargets = getActiveDirectionTargetNpcs(chatState);
+
+  // 1.92 Formed habits / evolved traits (fixed 2/6 fastHash roll per turn, matches trigger occasion, anti-repeat)
+  const hasFormedInScene = [];
+  if (!isContinue && inScene.length) {
+    const habitSceneBlob = [extractNarrativeForPresence(recentReply).slice(-400), latestUserText, chatState.playerLocation || ""]
+      .filter(Boolean)
+      .join("\n");
+    for (const name of inScene) {
+      const card = chatState.npcs?.[name];
+      if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+      const formed = (Array.isArray(card.habits) ? card.habits : []).filter(
+        (h) => h && h.stage === "formed" && h.label
+      );
+      if (!formed.length) continue;
+      hasFormedInScene.push(name);
+      for (const h of formed) {
+        const rolled = rollFormedHabitTrigger(name, h, {
+          floorId: currentFloor,
+          sceneText: habitSceneBlob,
+          mode: "in_scene"
+        });
+        if (!rolled.triggered) continue;
+        const animalHabitCue = isAnimalCompanion(card)
+          ? "（动物伙伴：仅通过肢体本能表现，严禁说人话）"
+          : "（自然渗进动作、措辞或停顿里，勿生硬报幕）";
+        spotlightCandidates.push({
+          priority: h.locked ? 90 : 86,
+          npc: name,
+          text: `- [已成习惯] ${name}：「${h.label}」${h.trigger ? `（触发场合：${h.trigger}）` : ""}${animalHabitCue}`
+        });
+        break;
+      }
+    }
+  }
+
   // 1.95 Natural leave rhythm when an NPC stayed >= 4 turns in a non-crisis, non-intimate scene and has own business
   if (
     !isContinue &&
@@ -5283,7 +5679,11 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     for (const name of inScene) {
       const card = chatState.npcs?.[name];
       if (!card || card.tracked === false || isDeceased(chatState, name) || isAnimalCompanion(card)) continue;
+      if (activeDirTargets.has(name)) continue;
       if (String(card.playerDirective || "").trim() || isRecentlyUserEdited(card, currentFloor, 10)) continue;
+      const deferUntil = Number(meta.naturalLeaveDeferUntil?.[name]);
+      if (Number.isFinite(deferUntil) && currentFloor < deferUntil) continue;
+      if (isUserMentioningOrKeepingNpc(latestUserText, name, card, inScene.length)) continue;
       const streak = Number(meta.inSceneStreak?.[name]) || 0;
       const task = String(card["接下来想做"] || card["当前目标"] || "").trim();
       if (
@@ -5609,6 +6009,11 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       "3. 当前为主角反派/恶役视角：受制或弱势者常表面顺从或敷衍讨好，暗地保留怨恨、逃脱/求援或留把柄之心（不降智送死，也不瞬间变死忠）。"
     );
   }
+  if (hasFormedInScene.length) {
+    ruleLines.push(
+      `${ruleLines.length + 1}. 真实演化优先（${hasFormedInScene.join("、")}）：若角色已有已成型的习惯/演化特质与初始角色卡或世界书旧人设冲突，一律以当前演化特质为准，严禁强行拽回初设。`
+    );
+  }
   const slot1Lines = [
     "【本轮即时演出准则（低于 OOC，高于老好人惯性）】",
     ...ruleLines,
@@ -5695,6 +6100,22 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       blocks.push(
         `${dramHeader}\n` +
           `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}。${arrivalNote}${lockGuide}请完全顺其原本人设性格自然演绎，勿套用刻板模板。`
+      );
+    } else if (encounter.kind === "habit_seek") {
+      const lockGuide = encounter.doorLocked
+        ? "注意：房门已反锁，严禁穿墙瞬移！请演成门外动静、敲门或远远留意。"
+        : "顺其自身性格自然切入照面，切忌生硬报幕。";
+      blocks.push(
+        "【习惯 / 念想驱使自然寻来】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}${hostileTag}。${lockGuide}`
+      );
+    } else if (encounter.kind === "direction_pull") {
+      const lockGuide = encounter.doorLocked
+        ? "注意：房门已反锁，严禁穿墙瞬移！仅可写门外动静或消息牵引。"
+        : "请顺当前场面找合理由头自然重逢/路过照面，勿强行塞戏或剧透。";
+      blocks.push(
+        "【自然重逢牵引】\n" +
+          `- ${encounter.npc}${encounter.location ? `（@${encounter.location}）` : ""}：${encounter.reason}${deltaNote}${hostileTag}。${lockGuide}`
       );
     } else if (encounter.kind === "affection_seek") {
       const arrivalNote = encounter.travelArrived ? "（对方先前因相距较远已动身一路寻来，此刻刚巧赶到附近）" : "";
@@ -6056,21 +6477,35 @@ function mergeArbiterKeyEvents(existingText, incomingText) {
   return prevLines.slice(-3).join("\n");
 }
 
-export function selectArbiterOffstageCandidates(chatState, inSceneNames = []) {
+export function selectArbiterOffstageCandidates(
+  chatState,
+  inSceneNames = [],
+  { includeAllTracked = false, maxCandidates = 8 } = {}
+) {
   const npcs = chatState?.npcs || {};
   const inSceneSet = new Set(inSceneNames || []);
-  return Object.keys(npcs)
+  const tierRank = (c) => {
+    const t = resolveNpcTier(c);
+    return t === "core" ? 0 : t === "normal" ? 1 : 2;
+  };
+  const list = Object.keys(npcs)
     .filter((name) => {
       const c = npcs[name];
-      if (!c || c.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name) || isAnimalCompanion(c)) return false;
-      return resolveNpcTier(c) !== "minor";
+      if (!c || c.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) return false;
+      if (!includeAllTracked && (isAnimalCompanion(c) || resolveNpcTier(c) === "minor")) return false;
+      return true;
     })
     .sort((a, b) => {
-      const ta = resolveNpcTier(npcs[a]) === "core" ? 0 : 1;
-      const tb = resolveNpcTier(npcs[b]) === "core" ? 0 : 1;
-      return ta - tb;
-    })
-    .slice(0, 8);
+      const ta = tierRank(npcs[a]);
+      const tb = tierRank(npcs[b]);
+      if (ta !== tb) return ta - tb;
+      const fa = Number.isSafeInteger(Number(npcs[a]?.lastUpdatedFloor)) ? Number(npcs[a].lastUpdatedFloor) : -1;
+      const fb = Number.isSafeInteger(Number(npcs[b]?.lastUpdatedFloor)) ? Number(npcs[b].lastUpdatedFloor) : -1;
+      return fa - fb;
+    });
+  const cap = Number(maxCandidates);
+  if (Number.isFinite(cap) && cap > 0) return list.slice(0, Math.round(cap));
+  return includeAllTracked ? list.slice(0, 20) : list.slice(0, 8);
 }
 
 /**
@@ -6094,26 +6529,37 @@ export async function runBackstageArbiter(
     timeGapMin = null,
     explicitTimeGap = false,
     playerName = "",
-    gmContextBlock = ""
+    gmContextBlock = "",
+    minCandidates = 2,
+    includeAllTracked = false,
+    maxCandidates = 8,
+    diagnosticKind = "arbiter"
   } = {}
 ) {
   const npcs = chatState?.npcs || {};
   const world = chatState?.world || {};
   const safeFloor = Number.isFinite(Number(floorId)) ? Number(floorId) : 0;
+  const safeMin = Math.max(1, Number(minCandidates) || 2);
+  const diagKind = String(diagnosticKind || "arbiter").trim() || "arbiter";
 
-  let offstageCandidates = selectArbiterOffstageCandidates(chatState, inSceneNames);
+  let offstageCandidates = selectArbiterOffstageCandidates(chatState, inSceneNames, {
+    includeAllTracked: Boolean(includeAllTracked),
+    maxCandidates
+  });
   if (Array.isArray(allowedNames)) {
     const allowedSet = new Set(allowedNames);
     offstageCandidates = offstageCandidates.filter((n) => allowedSet.has(n));
   }
 
-  if (offstageCandidates.length < 2) {
+  if (offstageCandidates.length < safeMin) {
     return {
       ok: false,
       skipped: true,
-      reason: "至少需要 2 名离场的核心/常驻 NPC 才能开展幕后群像推演"
+      reason: safeMin <= 1 ? "当前没有需要推进的离场角色" : "至少需要 2 名离场的核心/常驻 NPC 才能开展幕后群像推演"
     };
   }
+  const isSingleMode = offstageCandidates.length === 1;
+  const animalCandidates = offstageCandidates.filter((n) => isAnimalCompanion(npcs[n]));
 
   const enabledDetailFields = getEnabledDetailFields(settings);
   const enabledDetailSet = new Set(enabledDetailFields);
@@ -6178,7 +6624,7 @@ export async function runBackstageArbiter(
 3. 动态大事钟（当前可用槽位：${activeDyn}/${maxDyn}，宁缺毋滥）：
    - 只有当某角色真正敲定了一项带明确天数期限、将牵动全局或多人生活的大动作（且有空闲槽位）时，才在 "新命运钟" 挂 1 条 {"scope":"world","origin":"dynamic","npc":"发起者","location":"地点","title":"...","deadlineDays":3}。
    - 若某已有活跃动态世界钟被暗中化解或取消，列入 "解除命运钟"。
-4. 只输出严格 JSON（首个字符 {，末个字符 }，禁止 Markdown 代码围栏及思考标签），仅返回本幕真正有实质推进的 2~4 名角色：
+4. 只输出严格 JSON（首个字符 {，末个字符 }，禁止 Markdown 代码围栏及思考标签），${isSingleMode ? `请推进下方这 1 名离场角色此刻的实质动态（勿强行编造多人交集）` : "仅返回本幕真正有实质推进的 2~4 名角色"}：
 {
   "推演摘要": "1句话客观概括本幕幕后发生了什么",
   "角色变动": {
@@ -6219,6 +6665,10 @@ export async function runBackstageArbiter(
   const arbiterDirectiveBlock = directiveOffstageLines.length
     ? `【玩家隐性嘱咐 · 最高优先联动填卡】以下离场角色收到了玩家的直接要求，本轮推演请优先顺此方向自然偏移，并联动更新其心事/状态/打算/目标（涉及性格偏移可在保留原背景基础上返回微调后的「身份锚点」）：\n${directiveOffstageLines.join("\n")}`
     : "";
+  const arbiterEvolvedBlock = formatEvolvedTraitsBlock(chatState, { targetNames: offstageCandidates });
+  const arbiterAnimalBlock = animalCandidates.length
+    ? `【动物伙伴本能约束（${animalCandidates.join("、")}）】以上为不会说人话的动物伙伴：严禁编写人类生意算计、长篇台词、人类传闻或说人话，只写动物式的扑蹭、巡逻、嗅探、捡小物件、炸毛或护主本能。`
+    : "";
   const userPayload = stripEjsTemplates(
     [
       chatState.storyTime ? `【当前剧情时间】${chatState.storyTime}` : "",
@@ -6234,10 +6684,14 @@ export async function runBackstageArbiter(
       activeArcsText ? `【进行中的幕后支线】\n${activeArcsText}` : "",
       Object.keys(knowsByNpc).length ? `【各角色真实已知情报（严禁越界）】\n${JSON.stringify(knowsByNpc)}` : "",
       playerRoleLine,
+      arbiterAnimalBlock,
+      arbiterEvolvedBlock,
       editedTruthAnchor,
       arbiterDirectiveBlock,
       `【离场角色档案（共 ${offstageCandidates.length} 人）】\n${JSON.stringify(compactCards)}`,
-      "请贴合档案原本的世界观与画风，客观推演一幕打破观望的离场角色动态，直接输出纯 JSON："
+      isSingleMode
+        ? "请贴合档案原本的世界观与画风，客观推进该离场角色此刻的实质动态，直接输出纯 JSON："
+        : "请贴合档案原本的世界观与画风，客观推演一幕打破观望的离场角色动态，直接输出纯 JSON："
     ]
       .filter(Boolean)
       .join("\n\n")
@@ -6285,7 +6739,7 @@ export async function runBackstageArbiter(
       return { ok: false, aborted: true, skipped: true, reason: "已手动终止本次更新" };
     }
     lastRes = await callSubApi(host, settings, messages, {
-      kind: attempt === 1 ? "arbiter" : "arbiter-retry",
+      kind: attempt === 1 ? diagKind : `${diagKind}-retry`,
       budget,
       signal,
       bypassBudget: Boolean(bypassBudget),
@@ -6306,7 +6760,7 @@ export async function runBackstageArbiter(
       const rawPreview = String(lastRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
       const detail = `${lastParseErr}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`;
       recordDiagnostic({
-        kind: "arbiter",
+        kind: diagKind,
         status: "error",
         tokens: totalTokens,
         model: settings.api?.model || "",
@@ -6329,7 +6783,8 @@ export async function runBackstageArbiter(
     if (!formal || !npcs[formal] || isDeceased(chatState, formal)) continue;
     const card = npcs[formal];
     const hadDirective = Boolean(String(card.playerDirective || "").trim());
-    if (hadDirective && typeof val["身份锚点"] === "string" && val["身份锚点"].trim().length >= 6) {
+    const hasFormedHabit = Array.isArray(card.habits) && card.habits.some((h) => h && h.stage === "formed");
+    if ((hadDirective || hasFormedHabit) && typeof val["身份锚点"] === "string" && val["身份锚点"].trim().length >= 6) {
       const nextAnc = val["身份锚点"].trim();
       const minLen = Math.min(8, Math.floor((card["身份锚点"] || "").length * 0.5));
       if (nextAnc.length >= minLen) card["身份锚点"] = nextAnc;
@@ -6375,7 +6830,8 @@ export async function runBackstageArbiter(
       if (!rawIx || typeof rawIx !== "object") continue;
       const parts = (Array.isArray(rawIx["参与"]) ? rawIx["参与"] : [])
         .map((n) => (npcs[n] ? n : Object.keys(npcs).find((k) => npcs[k]?.aliases?.includes(n)) || ""))
-        .filter((n) => n && !isDeceased(chatState, n));
+        .filter((n) => n && !isDeceased(chatState, n) && !isAnimalCompanion(npcs[n]));
+      if (parts.length < 2) continue;
       const ix = upsertNpcInteraction(chatState, {
         kind: rawIx["类型"] || rawIx.kind || "",
         npcs: parts,

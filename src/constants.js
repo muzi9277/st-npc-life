@@ -1,4 +1,4 @@
-export const VERSION = "4.6.6";
+export const VERSION = "4.6.7";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -30,6 +30,9 @@ export const MAX_ARCS = 20;
 export const MAX_RELATIONS = 30;
 export const MAX_SUBJECTIVE_NOTES = 4;
 export const MAX_NPC_CIRCLES = 2;
+export const MAX_NPC_HABITS = 3;
+export const HABIT_STAGES = ["seed", "forming", "formed"];
+export const HABIT_SOURCES = ["worldbook", "prose", "panel"];
 
 export const WORLD_FLAVOR_DEFS = [
   {
@@ -260,6 +263,7 @@ export function createDefaultSettings() {
       autoCreateClocksFromProse: true,
       maxDynamicWorldClocks: 1, // 0..5 active dynamic world clocks; main clocks remain unlimited
       arbiterMode: "off", // "off" | "auto" | "slow"
+      serialDualPotIsolation: false, // Experimental serial dual-pot: pot 1 on-stage w/ prose, 1s gap, pot 2 off-stage 0-prose
       godView: false,
       autoScanWorldbook: false,
       worldFlavors: [], // 0..2 keys from WORLD_FLAVOR_DEFS (empty = auto-follow prose)
@@ -334,6 +338,7 @@ export function createEmptyChatState() {
         blockedNpcs: [],
         cooldowns: {},
         inSceneStreak: {},
+        naturalLeaveDeferUntil: {},
         lastInScene: [],
         lastInSceneFloor: -1,
         secretRepeat: {},
@@ -376,6 +381,7 @@ export function createBlankNpcCard(overrides = {}) {
     未完成事项: [],
     主观小记: [],
     圈子: [],
+    habits: [],
     "衣物/随身物": "",
     "伤势/体力": "",
     ...overrides
