@@ -4,8 +4,9 @@ import {
   ECHO_STAGES,
   HABIT_SOURCES,
   HABIT_STAGES,
-  ISOLATED_MODES,
+  INTIMACY_PACES,
   KEYS,
+  MASK_VISIBILITIES,
   MAX_ARCS,
   MAX_FLOOR_ROLL_VERSIONS,
   MAX_FLOOR_SNAPSHOTS,
@@ -20,6 +21,7 @@ import {
   NPC_TIERS,
   REASONING_EFFORT_LEVELS,
   STAGE_INJECT_PACES,
+  TRAIT_EVOLUTION_PACES,
   WB_PRESETS,
   WORLD_EVENT_PACES,
   WORLD_EVENT_STAGES,
@@ -31,6 +33,7 @@ import {
 } from "./constants.js";
 import { normalizeAliases } from "./text.js";
 import { sanitizeRelProfile } from "./relationship.js";
+import { normalizePrivateMask, normalizeRelationalStance, normalizeScenePressure } from "./maskModulator.js";
 
 function deepClone(obj) {
   return JSON.parse(JSON.stringify(obj));
@@ -57,6 +60,8 @@ export function sanitizeApiProfile(raw = {}, fallbackIdx = 0) {
   const temp = Number(src.temperature);
   const maxTok = Number(src.maxTokens);
   const timeout = Number(src.timeoutSec);
+  const rawRetry = toFiniteNumber(src.apiRetryCount);
+  const apiRetryCount = Number.isFinite(rawRetry) ? Math.max(0, Math.min(3, Math.round(rawRetry))) : 1;
   const rawEffort = String(src.reasoningEffort || "default").trim().toLowerCase();
   const reasoningEffort = REASONING_EFFORT_LEVELS.includes(rawEffort) ? rawEffort : "default";
   return {
@@ -71,7 +76,8 @@ export function sanitizeApiProfile(raw = {}, fallbackIdx = 0) {
     reasoningEffort,
     extraBody: String(src.extraBody || "").trim(),
     maxTokens: Number.isFinite(maxTok) && maxTok > 0 ? Math.round(maxTok) : 4096,
-    timeoutSec: Number.isFinite(timeout) ? Math.max(15, Math.min(300, Math.round(timeout))) : 180
+    timeoutSec: Number.isFinite(timeout) ? Math.max(15, Math.min(300, Math.round(timeout))) : 180,
+    apiRetryCount
   };
 }
 
@@ -108,15 +114,13 @@ function mergeSettings(raw) {
   const activeApiProfileId = profiles.some((p) => p.id === activeId) ? activeId : "";
   const rawApiEffort = String(raw.api?.reasoningEffort || "default").trim().toLowerCase();
   const validApiEffort = REASONING_EFFORT_LEVELS.includes(rawApiEffort) ? rawApiEffort : "default";
-  const validIsolatedMode = ISOLATED_MODES.includes(lwRaw.isolatedMode)
-    ? lwRaw.isolatedMode
-    : lwRaw.isolatedNpcCalls === true
-      ? "all"
-      : "off";
-  const rawIsolatedMax = toFiniteNumber(lwRaw.isolatedMaxNpcs);
-  const isolatedMaxNpcs = Number.isFinite(rawIsolatedMax)
-    ? Math.max(1, Math.min(10, Math.round(rawIsolatedMax)))
-    : base.livingWorld.isolatedMaxNpcs;
+  const legacyIsolatedOn =
+    lwRaw.isolatedNpcCalls === true ||
+    (typeof lwRaw.isolatedMode === "string" && lwRaw.isolatedMode !== "off");
+  const serialDualPotIsolation =
+    typeof lwRaw.serialDualPotIsolation === "boolean"
+      ? lwRaw.serialDualPotIsolation
+      : legacyIsolatedOn;
   const validFlavorSet = new Set(WORLD_FLAVOR_DEFS.map((f) => f.key));
   const worldFlavors = Array.isArray(lwRaw.worldFlavors)
     ? Array.from(new Set(lwRaw.worldFlavors.map((x) => String(x || "").trim()).filter((x) => validFlavorSet.has(x)))).slice(0, 2)
@@ -138,7 +142,44 @@ function mergeSettings(raw) {
   const rawApiTemp = toFiniteNumber(raw.api?.temperature);
   const rawApiMaxTok = toFiniteNumber(raw.api?.maxTokens);
   const rawApiTimeout = toFiniteNumber(raw.api?.timeoutSec);
+  const rawApiRetry = toFiniteNumber(raw.api?.apiRetryCount);
+  const apiRetryCount = Number.isFinite(rawApiRetry) ? Math.max(0, Math.min(3, Math.round(rawApiRetry))) : 1;
   const rawMaxNpcs = toFiniteNumber(raw.cost?.maxNpcsPerUpdate);
+
+  const mergedLivingWorld = {
+    ...base.livingWorld,
+    ...lwRaw,
+    enabled: lwRaw.enabled !== false,
+    worldTrendsEnabled: lwRaw.worldTrendsEnabled !== false && lwRaw.worldEventsEnabled !== false,
+    worldEventPace: validEventPace,
+    maxActiveWorldEvents,
+    stageInjectEnabled: lwRaw.stageInjectEnabled !== false && validStagePace !== "off",
+    stageInjectPace: validStagePace,
+    stageInjectDepth,
+    stageInjectRole,
+    npcInteractionsEnabled: lwRaw.npcInteractionsEnabled !== false,
+    arcIntensity: validArcIntensity,
+    encounterFrequency: validFreq,
+    worldFriction: validFriction,
+    playerRole: validPlayerRole,
+    proseSurfacingEnabled: lwRaw.proseSurfacingEnabled !== false,
+    arbiterMode: validArbiterMode,
+    serialDualPotIsolation,
+    maxDynamicWorldClocks,
+    worldFlavors,
+    breezeEnabled: lwRaw.breezeEnabled !== false,
+    subjectiveMemoryEnabled: lwRaw.subjectiveMemoryEnabled !== false,
+    naturalLeaveEnabled: lwRaw.naturalLeaveEnabled !== false,
+    echoesEnabled: lwRaw.echoesEnabled !== false,
+    detailStatusFields: lwRaw.detailStatusFields === true,
+    traitEvolutionPace: TRAIT_EVOLUTION_PACES.includes(lwRaw.traitEvolutionPace) ? lwRaw.traitEvolutionPace : "standard",
+    privateFacetEnabled: lwRaw.privateFacetEnabled !== false,
+    intimacyPace: INTIMACY_PACES.includes(lwRaw.intimacyPace) ? lwRaw.intimacyPace : "normal"
+  };
+  delete mergedLivingWorld.worldEventsEnabled;
+  delete mergedLivingWorld.isolatedMode;
+  delete mergedLivingWorld.isolatedNpcCalls;
+  delete mergedLivingWorld.isolatedMaxNpcs;
 
   return {
     ...base,
@@ -154,6 +195,7 @@ function mergeSettings(raw) {
       temperature: Number.isFinite(rawApiTemp) ? Math.max(0, Math.min(2, rawApiTemp)) : base.api.temperature,
       maxTokens: Number.isFinite(rawApiMaxTok) && rawApiMaxTok > 0 ? Math.round(rawApiMaxTok) : base.api.maxTokens,
       timeoutSec: Number.isFinite(rawApiTimeout) ? Math.max(15, Math.min(300, Math.round(rawApiTimeout))) : base.api.timeoutSec,
+      apiRetryCount,
       sendTemperature: raw.api?.sendTemperature !== false,
       reasoningEffort: validApiEffort,
       extraBody: String(raw.api?.extraBody || "").trim()
@@ -169,37 +211,7 @@ function mergeSettings(raw) {
         ? raw.worldbook.customFields
         : [...WB_PRESETS.full]
     },
-    livingWorld: {
-      ...base.livingWorld,
-      ...lwRaw,
-      enabled: lwRaw.enabled !== false,
-      worldTrendsEnabled: lwRaw.worldTrendsEnabled !== false,
-      worldEventsEnabled: lwRaw.worldEventsEnabled !== false,
-      worldEventPace: validEventPace,
-      maxActiveWorldEvents,
-      stageInjectEnabled: lwRaw.stageInjectEnabled !== false && validStagePace !== "off",
-      stageInjectPace: validStagePace,
-      stageInjectDepth,
-      stageInjectRole,
-      npcInteractionsEnabled: lwRaw.npcInteractionsEnabled !== false,
-      arcIntensity: validArcIntensity,
-      encounterFrequency: validFreq,
-      worldFriction: validFriction,
-      playerRole: validPlayerRole,
-      proseSurfacingEnabled: lwRaw.proseSurfacingEnabled !== false,
-      arbiterMode: validArbiterMode,
-      serialDualPotIsolation: lwRaw.serialDualPotIsolation === true,
-      maxDynamicWorldClocks,
-      isolatedMode: validIsolatedMode,
-      isolatedNpcCalls: validIsolatedMode !== "off",
-      isolatedMaxNpcs,
-      worldFlavors,
-      breezeEnabled: lwRaw.breezeEnabled !== false,
-      subjectiveMemoryEnabled: lwRaw.subjectiveMemoryEnabled !== false,
-      naturalLeaveEnabled: lwRaw.naturalLeaveEnabled !== false,
-      echoesEnabled: lwRaw.echoesEnabled !== false,
-      detailStatusFields: lwRaw.detailStatusFields === true
-    },
+    livingWorld: mergedLivingWorld,
     cost: {
       ...base.cost,
       ...(raw.cost || {}),
@@ -290,6 +302,7 @@ export function normalizeNpcHabits(rawList, { floor = -1 } = {}) {
     let source = "prose";
     let stage = "";
     let hits = 0;
+    let progress = -1;
     let lastHitFloor = -999;
     let lastHitSceneFloor = -999;
     let locked = false;
@@ -305,6 +318,8 @@ export function normalizeNpcHabits(rawList, { floor = -1 } = {}) {
       const rawStage = String(item.stage || item["阶段"] || "").trim().toLowerCase();
       stage = HABIT_STAGES.includes(rawStage) ? rawStage : "";
       hits = Math.max(0, Math.round(toFiniteNumber(item.hits) || 0));
+      const rawProg = toFiniteNumber(item.progress);
+      progress = Number.isFinite(rawProg) ? Math.max(0, Math.min(100, Math.round(rawProg))) : -1;
       const lf = toSafeInt(item.lastHitFloor);
       lastHitFloor = Number.isSafeInteger(lf) ? lf : safeFloor >= 0 ? safeFloor : -999;
       const lsf = toSafeInt(item.lastHitSceneFloor);
@@ -320,20 +335,30 @@ export function normalizeNpcHabits(rawList, { floor = -1 } = {}) {
     } else if (source === "worldbook" && !stage) {
       stage = "formed";
     } else if (!HABIT_STAGES.includes(stage)) {
-      stage = hits >= 2 ? "forming" : "seed";
+      stage = progress >= 50 ? "wavering" : hits >= 2 ? "forming" : "seed";
     }
+    const resolvedProgress =
+      progress >= 0
+        ? stage === "formed" ? 100 : progress
+        : stage === "formed"
+          ? 100
+          : stage === "wavering"
+            ? 55
+            : Math.min(49, hits * 18);
     const sig = label.toLowerCase();
     if (byLabel.has(sig)) {
       const idx = byLabel.get(sig);
       const prev = out[idx];
-      const rank = { seed: 1, forming: 2, formed: 3 };
+      const rank = { seed: 1, forming: 2, wavering: 3, formed: 4 };
       if (locked || prev.locked) {
         prev.locked = true;
         prev.stage = "formed";
+        prev.progress = 100;
       } else if ((rank[stage] || 1) > (rank[prev.stage] || 1)) {
         prev.stage = stage;
       }
       prev.hits = Math.max(prev.hits, hits);
+      prev.progress = Math.max(prev.progress || 0, resolvedProgress);
       if (lastHitFloor > prev.lastHitFloor) prev.lastHitFloor = lastHitFloor;
       if (lastHitSceneFloor > prev.lastHitSceneFloor) prev.lastHitSceneFloor = lastHitSceneFloor;
       if (!prev.trigger && trigger) prev.trigger = trigger;
@@ -346,6 +371,7 @@ export function normalizeNpcHabits(rawList, { floor = -1 } = {}) {
       trigger,
       stage,
       hits: Math.max(stage === "formed" && hits === 0 ? 1 : 0, hits),
+      progress: resolvedProgress,
       lastHitFloor,
       lastHitSceneFloor,
       source,
@@ -430,12 +456,18 @@ export function sanitizeNpcCard(name, raw = {}) {
   card["主观小记"] = normalizeSubjectiveNotes(src["主观小记"]);
   card["圈子"] = normalizeNpcCircles(src["圈子"]);
   card.habits = normalizeNpcHabits(src.habits);
+  card.scenePressure = normalizeScenePressure(src.scenePressure);
+  card.relationalStance = normalizeRelationalStance(src.relationalStance);
+  card.privateMask = src.privateMask && typeof src.privateMask === "object" ? normalizePrivateMask(src.privateMask) : null;
   if (typeof src.stanceShiftHint === "string" && src.stanceShiftHint.trim()) {
     card.stanceShiftHint = src.stanceShiftHint.trim().slice(0, 40);
   }
 
   if (src.lastSeenFloor != null && Number.isSafeInteger(Number(src.lastSeenFloor))) {
     card.lastSeenFloor = Number(src.lastSeenFloor);
+  }
+  if (src.lastLeftFloor != null && Number.isSafeInteger(Number(src.lastLeftFloor))) {
+    card.lastLeftFloor = Number(src.lastLeftFloor);
   }
   if (typeof src.lastSeenTime === "string" && src.lastSeenTime.trim()) {
     card.lastSeenTime = src.lastSeenTime.trim();
@@ -549,13 +581,8 @@ export function loadSettings(host) {
 
     if (typeof nl.enabled === "boolean") settings.enabled = nl.enabled;
     if (typeof nl.compactPrompt === "boolean") settings.compactPrompt = nl.compactPrompt;
-    if (typeof nl.isolatedNpcCalls === "boolean") {
-      settings.livingWorld.isolatedNpcCalls = nl.isolatedNpcCalls;
-      if (nl.isolatedNpcCalls) settings.livingWorld.isolatedMode = "all";
-    }
-    const legacyIsoMax = toFiniteNumber(nl.isolatedMaxNpcs);
-    if (Number.isFinite(legacyIsoMax)) {
-      settings.livingWorld.isolatedMaxNpcs = Math.max(1, Math.min(10, Math.round(legacyIsoMax)));
+    if (nl.isolatedNpcCalls === true) {
+      settings.livingWorld.serialDualPotIsolation = true;
     }
     if (typeof nl.fateClocks === "boolean") settings.livingWorld.fateClocks = nl.fateClocks;
     if (typeof nl.godView === "boolean") settings.livingWorld.godView = nl.godView;
@@ -815,8 +842,7 @@ export function normalizeChatState(raw) {
     npcs,
     world: {
       ledger: {
-        knows: Array.isArray(w.ledger?.knows) ? w.ledger.knows : [],
-        events: Array.isArray(w.ledger?.events) ? w.ledger.events : []
+        knows: Array.isArray(w.ledger?.knows) ? w.ledger.knows : []
       },
       rumors: Array.isArray(w.rumors) ? w.rumors.filter((r) => r && typeof r === "object") : [],
       queue: Array.isArray(w.queue) ? w.queue : [],
@@ -880,7 +906,9 @@ export function normalizeChatState(raw) {
               ...c,
               scope: c.scope === "world" || c.outcome === "world_event" ? "world" : "npc",
               origin: c.origin === "dynamic" ? "dynamic" : "main",
-              faction: ["正义", "中立", "反派"].includes(c.faction) ? c.faction : ""
+              faction: ["正义", "中立", "反派"].includes(c.faction) ? c.faction : "",
+              triggeredFloor: Number.isSafeInteger(toSafeInt(c.triggeredFloor)) ? toSafeInt(c.triggeredFloor) : -1,
+              revealedFloor: Number.isSafeInteger(toSafeInt(c.revealedFloor)) ? toSafeInt(c.revealedFloor) : -1
             }))
         : [],
       echoes: Array.isArray(w.echoes)
@@ -1005,9 +1033,11 @@ export function normalizeChatState(raw) {
       })(),
       sceneState: (() => {
         const ss = w.sceneState && typeof w.sceneState === "object" ? w.sceneState : {};
+        const vis = String(ss.visibility || "").trim().toLowerCase();
         return {
           mode: ["open", "crowded", "intimate_or_sleep", "high_tension"].includes(ss.mode) ? ss.mode : "",
           doorLocked: Boolean(ss.doorLocked),
+          visibility: MASK_VISIBILITIES.includes(vis) ? vis : "",
           floor: Number.isSafeInteger(toSafeInt(ss.floor)) ? toSafeInt(ss.floor) : -1,
           raw: String(ss.raw || "").trim().slice(0, 24)
         };
@@ -1045,7 +1075,6 @@ export function loadChatState(host) {
       if (Array.isArray(wd.clockScanHashes)) state.world.clockScanHashes = [...wd.clockScanHashes];
       if (wd.lastStoryDate) state.world.lastStoryDate = String(wd.lastStoryDate);
       if (Array.isArray(wd.ledger?.knows)) state.world.ledger.knows = deepClone(wd.ledger.knows);
-      if (Array.isArray(wd.ledger?.events)) state.world.ledger.events = deepClone(wd.ledger.events);
       if (Array.isArray(wd.rumors)) state.world.rumors = deepClone(wd.rumors);
       if (Array.isArray(wd.queue)) state.world.queue = deepClone(wd.queue);
     }

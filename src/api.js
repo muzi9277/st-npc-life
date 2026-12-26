@@ -172,23 +172,24 @@ function isAutoRetryableFailure(err, opts = {}) {
   if (err.isUserAbort || err.isTimeout || err.name === "AbortError") return false;
   const status = Number(err.status);
   if (status === 401 || status === 403 || status === 404 || status === 422) return false;
+  if (status === 429 && opts?.noRetry429) return false;
   const msg = String(err.message || err);
   if (isMaxTokensConflict(msg) || isMaxTokensRangeErr(msg) || isReasoningParamErr(msg)) return false;
   if (/未配置|缺少副 API|附加请求体参数|网页 HTML|reasoning_content|failed to fetch|networkerror|load failed|cors/i.test(msg)) {
     return false;
   }
-  if (status === 400) return true;
+  if (status === 400 || status === 429) return true;
   if (status >= 500 && status <= 599) return true;
   if (/副 API (?:转发)?返回(?:内容)?为空/.test(msg)) return true;
   if (!Number.isFinite(status) || status === 0) {
-    if (/\b(400|500|502|503|504)\b|prohibited_content|sensitive words|inappropriate content/i.test(msg)) {
+    if (/\b(400|429|500|502|503|504)\b|prohibited_content|sensitive words|inappropriate content|econnreset|socket hang up/i.test(msg)) {
       return true;
     }
   }
   return false;
 }
 
-function sleepWithAbort(ms, signal = null) {
+export function sleepWithAbort(ms, signal = null) {
   return new Promise((resolve, reject) => {
     const abortNow = () => {
       const err = new Error("已手动终止本次更新");
@@ -334,8 +335,12 @@ async function fetchViaStBackendOnce(host, api, messages, maxTokens, signal, opt
     body.max_tokens = Math.round(Number(maxTokens));
   }
   const reasoningExtra = buildReasoningPayload(api, opts.reasoningVariant || "primary");
-  if (reasoningExtra.reasoning_effort) {
-    body.reasoning_effort = reasoningExtra.reasoning_effort;
+  if (reasoningExtra && typeof reasoningExtra === "object") {
+    Object.assign(body, reasoningExtra);
+  }
+  const extra = parseExtraBodyJson(api.extraBody);
+  if (extra) {
+    Object.assign(body, extra);
   }
 
   const res = await fetch("/api/backends/chat-completions/generate", {
@@ -518,85 +523,76 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     }
   };
 
-  const execWith429Retry = async (mt, reasoningVariant = "primary") => {
-    try {
-      return await execOnce(mt, reasoningVariant);
-    } catch (err) {
-      if (err?.isUserAbort || externalSignal?.aborted) throw err;
-      if (err?.status === 429 && !opts.noRetry429) {
-        await new Promise((r) => setTimeout(r, 1200));
-        if (externalSignal?.aborted) {
-          const abortErr = new Error("已手动终止本次更新");
-          abortErr.name = "AbortError";
-          abortErr.isUserAbort = true;
-          throw abortErr;
-        }
-        return await execOnce(mt, reasoningVariant);
-      }
-      throw err;
-    }
-  };
-
   const runWithParamFallbacks = async () => {
     try {
-      return await execWith429Retry(maxTokens, "primary");
+      return await execOnce(maxTokens, "primary");
     } catch (err) {
       if (err?.isUserAbort || externalSignal?.aborted) throw err;
       const msg = String(err?.message || err);
       if (isMaxTokensConflict(msg)) {
-        return await execWith429Retry(null, "primary");
+        return await execOnce(null, "primary");
       }
       if (isMaxTokensRangeErr(msg) && maxTokens != null) {
         try {
-          return await execWith429Retry(null, "primary");
+          return await execOnce(null, "primary");
         } catch (omitErr) {
           if (maxTokens > 8192) {
-            return await execWith429Retry(8192, "primary");
+            return await execOnce(8192, "primary");
           }
           throw omitErr;
         }
       }
       if (
-        api.direct !== false &&
         api.reasoningEffort &&
         api.reasoningEffort !== "default" &&
         isReasoningParamErr(msg)
       ) {
         if (api.reasoningEffort === "off") {
           try {
-            return await execWith429Retry(maxTokens, "alt_off");
+            return await execOnce(maxTokens, "alt_off");
           } catch (altErr) {
             if (isReasoningParamErr(altErr?.message || altErr)) {
-              return await execWith429Retry(maxTokens, "strip");
+              return await execOnce(maxTokens, "strip");
             }
             throw altErr;
           }
         }
-        return await execWith429Retry(maxTokens, "strip");
+        return await execOnce(maxTokens, "strip");
       }
       throw err;
     }
   };
 
-  let didAutoRetry = false;
+  const rawCfgRetry = opts.retryCount != null ? Number(opts.retryCount) : Number(api?.apiRetryCount);
+  const maxRetries =
+    opts.noRetry === true || opts.kind === "test"
+      ? 0
+      : Number.isFinite(rawCfgRetry)
+        ? Math.max(0, Math.min(3, Math.round(rawCfgRetry)))
+        : 1;
+  const delayMs = Number.isFinite(Number(opts.retryDelayMs))
+    ? Math.max(0, Number(opts.retryDelayMs))
+    : 1200;
+
+  let retryUsed = 0;
   try {
     let result;
-    try {
-      result = await runWithParamFallbacks();
-    } catch (firstErr) {
-      if (
-        firstErr?.isUserAbort ||
-        externalSignal?.aborted ||
-        !isAutoRetryableFailure(firstErr, opts)
-      ) {
-        throw firstErr;
+    for (;;) {
+      try {
+        result = await runWithParamFallbacks();
+        break;
+      } catch (err) {
+        if (
+          retryUsed >= maxRetries ||
+          err?.isUserAbort ||
+          externalSignal?.aborted ||
+          !isAutoRetryableFailure(err, opts)
+        ) {
+          throw err;
+        }
+        await sleepWithAbort(delayMs, externalSignal);
+        retryUsed += 1;
       }
-      const delayMs = Number.isFinite(Number(opts.retryDelayMs))
-        ? Math.max(0, Number(opts.retryDelayMs))
-        : 1200;
-      await sleepWithAbort(delayMs, externalSignal);
-      didAutoRetry = true;
-      result = await runWithParamFallbacks();
     }
 
     const text = result.text;
@@ -616,9 +612,9 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       replyChars: opts.replyChars || 0,
       model: api.model,
       route,
-      detail: didAutoRetry ? `${baseDetail}（失败自动重试 1 次后成功）` : baseDetail
+      detail: retryUsed > 0 ? `${baseDetail}（失败自动重试 ${retryUsed} 次后成功）` : baseDetail
     });
-    return { ok: true, text, truncated, reasoningOnly, tokens, durationMs, route, retried: didAutoRetry };
+    return { ok: true, text, truncated, reasoningOnly, tokens, durationMs, route, retried: retryUsed > 0, retryCount: retryUsed };
   } catch (err) {
     const durationMs = Date.now() - started;
     if (err?.isUserAbort || externalSignal?.aborted) {
@@ -655,8 +651,8 @@ export async function callSubApi(host, settings, messages, opts = {}) {
     if (api.direct !== false && /failed to fetch|networkerror|load failed|cors/i.test(reason)) {
       reason += "（疑似浏览器跨域 CORS 拦截，请在「接口」关闭「浏览器直连」改走酒馆转发）";
     }
-    if (didAutoRetry) {
-      reason += "（已自动重试 1 次仍失败）";
+    if (retryUsed > 0) {
+      reason += `（已自动重试 ${retryUsed} 次仍失败）`;
     }
     recordDiagnostic({
       kind,
@@ -670,7 +666,7 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       route,
       detail: reason
     });
-    return { ok: false, error: reason, tokens, durationMs, route, retried: didAutoRetry };
+    return { ok: false, error: reason, tokens, durationMs, route, retried: retryUsed > 0, retryCount: retryUsed };
   }
 }
 
@@ -858,6 +854,16 @@ export function parseJsonRobust(raw) {
     }
   }
   text = text.trim();
+
+  // Reject unclosed opening CoT/thinking tags so JSON fragments inside truncated thoughts are never parsed!
+  const JSON_COT_OPEN_RE = new RegExp(`<\\s*(?:${JSON_COT_TAGS})(?=[\\s>/])[^>]*>`, "i");
+  if (JSON_COT_OPEN_RE.test(text)) {
+    return {
+      ok: false,
+      error: "思考过程被截断，未输出正文 JSON（请调大最大输出 Token 或关闭深度思考）",
+      truncatedThinking: true
+    };
+  }
 
   // Scan ALL closed fenced blocks and prefer the last valid JSON-like fence
   const closedFences = [...text.matchAll(/```([^\n`]*)\s*([\s\S]*?)```/gi)];

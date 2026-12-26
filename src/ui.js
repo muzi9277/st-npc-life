@@ -43,6 +43,12 @@ import {
   upsertWorldTrend
 } from "./livingWorld.js";
 import { describeRelationshipNuance } from "./relationship.js";
+import {
+  getActiveMaskCapsules,
+  getArousalTier,
+  getTraitEvolutionPaceConfig,
+  normalizePrivateMask
+} from "./maskModulator.js";
 import { fastHash, normalizeAliases } from "./text.js";
 import { getActiveWorldbookFields, syncWorldbook } from "./worldbook.js";
 import { applyPluginUpdate, checkPluginUpdate } from "./host.js";
@@ -1625,6 +1631,55 @@ export function mountUi(host, engine) {
               ${getEnabledDetailFields(settings).length === 0 ? `<div class="nl4-span-2 nl4-muted" style="font-size:11.5px">💡 细碎状态栏（作息 / 衣着 / 伤势）当前未开后台自动采写；如需随正文自动更新，请在「设置 → 送入正文的档案详略 → 自定义勾选列」勾上对应项。</div>` : ""}
               <label>衣着/随身物<input class="nl4-input" data-edit="衣物/随身物" value="${esc(card["衣物/随身物"])}"></label>
               <label>伤势/体力<input class="nl4-input" data-edit="伤势/体力" value="${esc(card["伤势/体力"])}"></label>
+              ${(() => {
+                const pm = normalizePrivateMask(card.privateMask);
+                const paceCfg = getTraitEvolutionPaceConfig(settings.livingWorld?.traitEvolutionPace || "standard");
+                const arInfo = getArousalTier(pm.arousal);
+                const gateLabel = pm.inhibitionGate === "open" ? "无刹车" : pm.inhibitionGate === "blindspot" ? "人前盲区" : "仅独处";
+                const gateTarget =
+                  pm.inhibitionGate === "open"
+                    ? "已完全放开"
+                    : pm.inhibitionGate === "blindspot"
+                      ? `${pm.boldness}/${paceCfg.toOpen}`
+                      : `${pm.boldness}/${paceCfg.toBlindspot}`;
+                const summaryHint = [pm.facet ? "已设暗面" : "", gateLabel, arInfo.tier > 0 ? arInfo.uiLabel : ""].filter(Boolean).join(" · ");
+                const barLevel = arInfo.tier === 0 ? 0 : arInfo.tier === 3 ? 3 : 2;
+                return `<details class="nl4-span-2 nl4-mask-drawer" data-details-id="npc-mask-drawer">
+                  <summary>🎭 表里反差与暗面 <span class="nl4-muted" style="font-size:11px;font-weight:400">${esc(summaryHint)}</span></summary>
+                  <div class="nl4-mask-drawer-body">
+                    <label style="display:block">里人格 / 隐秘暗面 ${pm.locked ? '<span class="nl4-badge">🔒 已锁定</span>' : ""}
+                      <input class="nl4-input" data-edit="privateFacet" value="${esc(pm.facet)}" maxlength="60" placeholder="留空由副 API 自动提炼，手填则锁定">
+                    </label>
+                    <div class="nl4-mask-row">
+                      <span class="nl4-muted" style="font-size:12px">社交刹车门槛</span>
+                      <div class="nl4-seg-group" role="group" aria-label="社交刹车门槛">
+                        ${[
+                          ["private", "仅独处"],
+                          ["blindspot", "人前盲区"],
+                          ["open", "无刹车"]
+                        ]
+                          .map(
+                            ([k, lbl]) =>
+                              `<button type="button" class="nl4-seg-btn ${pm.inhibitionGate === k ? "active" : ""}" data-act="set-mask-gate" data-npc="${esc(name)}" data-gate="${k}">${lbl}</button>`
+                          )
+                          .join("")}
+                      </div>
+                    </div>
+                    <div class="nl4-mask-row">
+                      <span class="nl4-muted" style="font-size:12px">当前张力：<b>${esc(arInfo.uiLabel)}</b></span>
+                      <div class="nl4-row-gap" style="align-items:center">
+                        <div class="nl4-arousal-bars" aria-label="张力阶段">
+                          <span class="${barLevel >= 1 ? "on" : ""}"></span>
+                          <span class="${barLevel >= 2 ? "on" : ""}"></span>
+                          <span class="${barLevel >= 3 ? "on critical" : ""}"></span>
+                        </div>
+                        <button type="button" class="nl4-btn nl4-btn-sm" data-act="reset-mask-calm" data-npc="${esc(name)}">重置冷静</button>
+                      </div>
+                    </div>
+                    <div class="nl4-muted" style="font-size:11px">越界胆量：${esc(gateTarget)}${pm.cooldown > 0 ? ` · 冷却剩余 ${pm.cooldown} 轮` : ""}</div>
+                  </div>
+                </details>`;
+              })()}
               <div class="nl4-span-2 nl4-promise-editor">
                 <div class="nl4-card-head" style="margin-bottom:6px">
                   <span class="nl4-muted" style="font-size:12px">未完成事项 / 约定（可增改删）</span>
@@ -1682,6 +1737,17 @@ export function mountUi(host, engine) {
             </div>
 
             ${deathBannerHtml}
+            ${(() => {
+              const capsules = getActiveMaskCapsules(card, settings);
+              if (!capsules.length) return "";
+              return `<div class="nl4-mask-capsules" aria-label="动态面具状态">
+                ${capsules
+                  .map(
+                    (cap) => `<span class="nl4-mask-pill nl4-mask-${esc(cap.tone)}">${esc(cap.label)}<button type="button" class="nl4-mask-x" data-act="clear-mask" data-npc="${esc(name)}" data-kind="${esc(cap.kind)}" title="手动清除此状态" aria-label="清除${esc(cap.label)}">×</button></span>`
+                  )
+                  .join("")}
+              </div>`;
+            })()}
 
             <div class="nl4-stance-bar" title="点选锁定该角色对主角的真实立场（戒备/敌对将在 Depth 1 强制防洗白）">
               <span class="nl4-muted">立场：</span>
@@ -1770,6 +1836,7 @@ export function mountUi(host, engine) {
               const stageMeta = {
                 seed: { icon: "🌱", label: "萌芽" },
                 forming: { icon: "🌀", label: "养成中" },
+                wavering: { icon: "🌗", label: "动摇中" },
                 formed: { icon: "🔒", label: "已成型" }
               };
               const srcLabel = { worldbook: "世界书", prose: "剧情养成", panel: "手动定型" };
@@ -1779,8 +1846,14 @@ export function mountUi(host, engine) {
                       const sm = stageMeta[h.stage] || stageMeta.seed;
                       const src = srcLabel[h.source] || "剧情养成";
                       const canLock = !(h.stage === "formed" && h.locked);
+                      const badgeCls =
+                        h.stage === "formed"
+                          ? "nl4-ix-trade"
+                          : h.stage === "wavering"
+                            ? "nl4-badge-wavering"
+                            : "";
                       return `<div class="nl4-habit-row">
-                        <span class="nl4-badge ${h.stage === "formed" ? "nl4-ix-trade" : ""}">${sm.icon} ${sm.label}</span>
+                        <span class="nl4-badge ${badgeCls}">${sm.icon} ${sm.label}</span>
                         <span class="nl4-habit-label">${esc(h.label)}${h.trigger ? ` <span class="nl4-muted">（${esc(h.trigger)}）</span>` : ""}</span>
                         <span class="nl4-muted nl4-habit-meta">${esc(src)}${h.source === "prose" && h.stage !== "formed" ? ` · ${h.hits || 0}次` : ""}</span>
                         <span class="nl4-habit-acts">
@@ -2025,7 +2098,7 @@ export function mountUi(host, engine) {
           ).join("")}
         </div>
         <div class="nl4-setting-list" style="margin-top:8px">
-          ${renderToggleRow({ title: "自动创造与推演活世界事件", desc: "0 额外请求：世界会顺水衍生或远方自生事态并分阶段演进与收尾（默认开）", attrs: 'data-lw="worldEventsEnabled"', checked: lw.worldEventsEnabled !== false })}
+          ${renderToggleRow({ title: "自动创造与推演活世界事件", desc: "0 额外请求：世界会顺水衍生或远方自生事态并分阶段演进与收尾（与设置页联动，默认开）", attrs: 'data-lw="worldTrendsEnabled"', checked: lw.worldTrendsEnabled !== false })}
           ${renderToggleRow({ title: "延时因果与心底旧印（默认盲盒防剧透）", desc: "0 额外请求：记录大事伏笔并沉睡数轮，撞绳才唤醒演进（支持加深/走偏/治愈；未显露前默认藏起来防剧透）", attrs: 'data-lw="echoesEnabled"', checked: lw.echoesEnabled !== false })}
           ${renderControlRow({
             title: "活世界事件推演节奏",
@@ -2650,6 +2723,16 @@ export function mountUi(host, engine) {
               </select>`
             })}
             ${renderControlRow({ title: "请求超时秒数", desc: "超过设定秒数自动中止，避免后台卡死（15~300 秒，默认 180 秒）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="15" max="300" data-api="timeoutSec" value="${esc(api.timeoutSec)}">` })}
+            ${renderControlRow({
+              title: "失败自动重试次数",
+              desc: "遇到网络波动、429/5xx、400 偶发误杀或 JSON 截断时自动重试（点「停止更新」立即中止；401/403 鉴权错误不重试）",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-api="apiRetryCount">
+                <option value="0" ${Number(api.apiRetryCount ?? 1) === 0 ? "selected" : ""}>不重试 (0)</option>
+                <option value="1" ${Number(api.apiRetryCount ?? 1) === 1 ? "selected" : ""}>1 次（默认）</option>
+                <option value="2" ${Number(api.apiRetryCount ?? 1) === 2 ? "selected" : ""}>2 次</option>
+                <option value="3" ${Number(api.apiRetryCount ?? 1) === 3 ? "selected" : ""}>3 次</option>
+              </select>`
+            })}
             ${renderToggleRow({ title: "浏览器直连副 API（推荐）", desc: "开启后直接请求上述端点（绝不经过酒馆主接口）；若遇跨域 CORS 拦截再关闭改走酒馆转发，且需新版酒馆助手支持 custom_api（旧版可能静默走主接口）", attrs: 'data-api="direct"', checked: api.direct !== false })}
           </div>
           <details style="margin-top:8px" data-details-id="api-compat">
@@ -2657,7 +2740,7 @@ export function mountUi(host, engine) {
             <div class="nl4-setting-list" style="margin-top:8px">
               ${renderToggleRow({ title: "发送温度参数（temperature）", desc: "遇推理模型或特殊中转站一发 temperature 就报 400 时可关闭", attrs: 'data-api="sendTemperature"', checked: api.sendTemperature !== false })}
             </div>
-            <label style="display:block;margin-top:8px">附加请求体 JSON 参数（仅浏览器直连生效，合并进请求 Body；留空照旧）
+            <label style="display:block;margin-top:8px">附加请求体 JSON 参数（直连与酒馆转发均合并进请求 Body；留空照旧）
               <textarea class="nl4-textarea" id="nl4-api-extra-body" rows="2" data-api="extraBody" placeholder='例如：{"enable_thinking":false}'>${esc(api.extraBody || "")}</textarea>
             </label>
             <div class="nl4-row-gap" style="margin-top:6px">
@@ -2982,21 +3065,48 @@ export function mountUi(host, engine) {
                 ${renderToggleRow({ title: "正文危机自动挂命运钟（0 额外请求）", desc: "正文出现限时危机或全局倒计时时由主更新顺带收录", attrs: 'data-lw="autoCreateClocksFromProse"', checked: lw.autoCreateClocksFromProse !== false })}
                 ${renderControlRow({ title: "动态大事钟同时活跃上限", desc: "世界书/手动主线倒计时不限数；此项限制角色自主产出的动态大事钟上限", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw="maxDynamicWorldClocks" value="${esc(lw.maxDynamicWorldClocks ?? 1)}">` })}
                 ${renderToggleRow({ title: "自动增量扫描世界书危机", desc: "增量提取世界书里的潜伏命运钟（默认关，可去活世界页手动扫）", attrs: 'data-lw="autoScanWorldbook"', checked: lw.autoScanWorldbook })}
-                <details style="margin-top:6px" data-details-id="settings-isolated-legacy">
-                  <summary class="nl4-muted" style="cursor:pointer">🧪 旧版实验项：按角色隔离侧写（已由上方群像推演替代，默认关）</summary>
-                  <div class="nl4-setting-list" style="margin-top:6px">
-                    ${renderControlRow({
-                      title: "按角色隔离侧写（旧版防全知）",
-                      desc: "每轮按单个角色隔离上下文独立请求副 API（开启会增加请求次数）",
-                      controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="isolatedMode">
-                        <option value="off" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "off" ? "selected" : ""}>关闭隔离侧写（默认 · 省请求）</option>
-                        <option value="core" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "core" ? "selected" : ""}>仅 ⭐ 核心角色隔离侧写</option>
-                        <option value="all" ${(lw.isolatedMode || (lw.isolatedNpcCalls ? "all" : "off")) === "all" ? "selected" : ""}>全部角色隔离侧写（上限 10 人）</option>
-                      </select>`
-                    })}
-                    ${renderControlRow({ title: "隔离侧写单轮人数上限", desc: "限制开启隔离侧写时每轮最多更新多少个角色（1~10 人）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="1" max="10" data-lw="isolatedMaxNpcs" value="${esc(lw.isolatedMaxNpcs)}">` })}
-                  </div>
-                </details>
+                ${renderControlRow({
+                  title: "性格与心防演化节奏",
+                  desc: "调节习惯演化速度与社交刹车松动门槛",
+                  controlHtml: `<div class="nl4-seg-group" role="group" aria-label="性格与心防演化节奏">
+                    ${[
+                      ["slow", "慢热"],
+                      ["standard", "标准"],
+                      ["fast", "极速"]
+                    ]
+                      .map(
+                        ([k, lbl]) =>
+                          `<button type="button" class="nl4-seg-btn ${(lw.traitEvolutionPace || "standard") === k ? "active" : ""}" data-act="set-lw-seg" data-lw-key="traitEvolutionPace" data-val="${k}">${lbl}</button>`
+                      )
+                      .join("")}
+                  </div>`
+                })}
+                ${renderToggleRow({
+                  title: "启用隐秘暗面与主动亲密",
+                  desc: "默认开启：支持里人格暗面、私密/盲区社交刹车与张力自然升温",
+                  attrs: 'data-lw="privateFacetEnabled"',
+                  checked: lw.privateFacetEnabled !== false
+                })}
+                ${
+                  lw.privateFacetEnabled !== false
+                    ? renderControlRow({
+                        title: "张力推进频率",
+                        desc: "控制暧昧/亲密信号累积张力的倍率（克制 0.7× · 正常 1.0× · 积极 1.4×）",
+                        controlHtml: `<div class="nl4-seg-group" role="group" aria-label="张力推进频率">
+                          ${[
+                            ["restrained", "克制"],
+                            ["normal", "正常"],
+                            ["active", "积极"]
+                          ]
+                            .map(
+                              ([k, lbl]) =>
+                                `<button type="button" class="nl4-seg-btn ${(lw.intimacyPace || "normal") === k ? "active" : ""}" data-act="set-lw-seg" data-lw-key="intimacyPace" data-val="${k}">${lbl}</button>`
+                            )
+                            .join("")}
+                        </div>`
+                      })
+                    : ""
+                }
               </div>
             </details>
 
@@ -3496,10 +3606,21 @@ export function mountUi(host, engine) {
           floor: st.lastProcessedFloor || 0
         });
       }
+      const nextFacetRaw = fields.privateFacet;
+      delete fields.privateFacet;
       if (fields.tier && fields.tier !== prevTier) {
         fields.tierLocked = true;
       }
       await engine.updateNpc(oldName, fields);
+      if (nextFacetRaw !== undefined) {
+        const cleanFacet = String(nextFacetRaw || "").trim().slice(0, 60);
+        const prevPm = normalizePrivateMask(prevCard?.privateMask);
+        if (cleanFacet !== prevPm.facet || (Boolean(cleanFacet) !== prevPm.locked && cleanFacet)) {
+          await engine.updateNpcPrivateMask(oldName, { facet: cleanFacet, locked: Boolean(cleanFacet) });
+        } else if (!cleanFacet && prevPm.locked) {
+          await engine.updateNpcPrivateMask(oldName, { facet: "", locked: false });
+        }
+      }
       if (newName !== oldName) await engine.renameNpc(oldName, newName);
       selectedNpc = newName;
       editingNpc = null;
@@ -3586,6 +3707,39 @@ export function mountUi(host, engine) {
       const habitId = actBtn.dataset.id || "";
       const ok = await engine.deleteNpcHabit(targetNpc, habitId);
       if (ok) notify("info", `已删除习惯特质（已同步快照防复活）`);
+      return;
+    }
+    if (act === "clear-mask") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const kind = actBtn.dataset.kind || "";
+      const ok = await engine.clearNpcMaskState(targetNpc, kind);
+      if (ok) notify("info", `已清除「${targetNpc}」的调制状态`);
+      return;
+    }
+    if (act === "set-mask-gate") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const gate = actBtn.dataset.gate || "private";
+      await engine.updateNpcPrivateMask(targetNpc, { inhibitionGate: gate, prevGateBeforeDrop: "" });
+      const label = gate === "open" ? "无刹车" : gate === "blindspot" ? "人前盲区" : "仅独处";
+      notify("info", `已将「${targetNpc}」社交刹车设为：${label}`);
+      return;
+    }
+    if (act === "reset-mask-calm") {
+      const targetNpc = actBtn.dataset.npc || "";
+      await engine.clearNpcMaskState(targetNpc, "arousal");
+      notify("info", `已将「${targetNpc}」重置为平静状态`);
+      return;
+    }
+    if (act === "set-lw-seg") {
+      const lwKey = actBtn.dataset.lwKey || "";
+      const val = actBtn.dataset.val || "";
+      if (lwKey && val) {
+        engine.updateSettings((s) => {
+          s.livingWorld[lwKey] = val;
+          return s;
+        });
+        await engine.persistState(null, false).catch(() => {});
+      }
       return;
     }
     if (act === "revive-npc") {
@@ -4476,9 +4630,6 @@ export function mountUi(host, engine) {
             }
             s.worldbook.customFields = Array.from(cur);
           }
-        } else if (k === "isolatedMode") {
-          s.livingWorld.isolatedMode = el.value;
-          s.livingWorld.isolatedNpcCalls = el.value !== "off";
         } else if (k === "stageInjectPace") {
           s.livingWorld.stageInjectPace = el.value;
           s.livingWorld.stageInjectEnabled = el.value !== "off";
@@ -4490,7 +4641,7 @@ export function mountUi(host, engine) {
         return s;
       };
       if (el.type === "checkbox") {
-        if (k === "godView" || k === "stageInjectEnabled") {
+        if (k === "godView" || k === "stageInjectEnabled" || k === "privateFacetEnabled") {
           engine.updateSettings(fn);
           scheduleDeferredPersist(false);
         } else {
@@ -4515,7 +4666,10 @@ export function mountUi(host, engine) {
         if (textModelInput) textModelInput.value = el.value;
       }
       updateSettingsSilently((s) => {
-        if (el.type === "checkbox") s.api[k] = el.checked;
+        if (k === "apiRetryCount") {
+          const rv = Number(el.value);
+          s.api.apiRetryCount = Number.isFinite(rv) ? Math.max(0, Math.min(3, Math.round(rv))) : 1;
+        } else if (el.type === "checkbox") s.api[k] = el.checked;
         else if (el.type === "number") s.api[k] = Number(el.value);
         else s.api[k] = el.value.trim();
         return s;

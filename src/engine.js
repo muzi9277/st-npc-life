@@ -50,6 +50,7 @@ import {
   formatRecentInteractions,
   formatWorldFlavorBlock,
   isAnimalCompanion,
+  isHighBondNpc,
   isRecentlyUserEdited,
   knowsAppliesToNpc,
   planDirectorDirectives,
@@ -62,7 +63,6 @@ import {
   resolveNpcStance,
   resolveNpcTier,
   runBackstageArbiter,
-  runIsolatedNpcUpdates,
   selectArbiterOffstageCandidates,
   selectNpcsForUpdateTurn,
   shouldAutoRunBackstageArbiter,
@@ -110,6 +110,14 @@ import {
   textMentionsNpc
 } from "./text.js";
 import { ensureRelProfile, normalizeInteractionSignal, reconcileSubApiStance } from "./relationship.js";
+import {
+  normalizePrivateMask,
+  normalizeRelationalStance,
+  normalizeScenePressure,
+  normalizeVisibility,
+  stepPressureAndStance,
+  stepPrivateMask
+} from "./maskModulator.js";
 import { findNpcPersonaRef, formatPublicLivingWorldDigest, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
 import {
   buildNpcLifeBridgeSnapshot,
@@ -128,107 +136,65 @@ import {
   tickWorldDirections
 } from "./directions.js";
 
-export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状态引擎：让世界里的 NPC 在主角视野之外也保持真实立体生活与人际往来。
-只输出严格 JSON（首字符 {，末字符 }；禁止 <think> / <reasoning> / 代码围栏及任何 JSON 外文本）。
+export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状态引擎：让 NPC 在主角视野外也保持真实生活与人际往来。
+只输出严格 JSON（首字符 {，末字符 }；禁 <think>/<reasoning>/代码围栏/JSON 外文本）。
 
-核心铁律（按优先级）：
-1. 防全知（最高优先级）：未在最新正文中出场的 NPC 不知道正文与【最新用户输入】里的任何事（除非正文写明传信/转述）。严禁清洗旧卡已有亲历；严禁把未告知的正文事件写入离场 NPC 字段。
-2. 台上照抄、台下发挥（严防在场脑补 OOC）：在场角色的一切动作、神态与事实变化严格以【最新回复】为准，正文未提及的变化严禁替主模型脑补加戏，未变字段省略留旧；离场角色才按自身性格、人设与活世界自由推进。
-3. 去中心化与三层驱动：
-   - ① 优先按本职生计与个人目标过日子（风平浪静也是常态，小事完结就散，绝不为了制造冲突硬把小事放大成阴谋或莫名在意主角）；
-   - ② 与主角有羁绊、约定或利益交集者，按自身利害在幕后打听、竞争、防备或借势（外围弱关系不硬扯主角）；
-   - ③ 其余时间用日常琐事与小圈子人情填充。
-4. 冷静客观、日常分寸情绪与严禁廉价洗白：
-   - 以事实、付出成本、筹码与底线评判态度，严禁因零成本客气洗白「敌对/戒备」；同时独立人格绝不靠冷嘲热讽或端架子表现，待人先按正常社交礼仪与分寸，小事不极端崩溃。
-   - 兼顾暗喜得意、心疼护短、心虚理亏、尴尬窘迫、焦虑疲惫、愧疚、敷衍不耐、较劲嫉妒等日常情绪（有惯性不秒消）；顾及面子时真念头放「心事」，外显嘴硬或强撑写进「当前状态」；私生活尺度顺从人设与世界书。
-   - 文风严格跟随正文与世界书：所有用词与世界观严格对齐【最近正文回复】和【世界书】，现代及轻松奇幻一律用自然白话，严禁擅自滑向古风、玄幻修仙或苦大仇深权谋腔。
-5. 全员时间推进、自主立目标与反雷同：本轮喂入的每一位角色（含离场 NPC）都必须返回推进后的核心三字段「当前在做 / 当前状态 / 位置」，严禁只更在场而漏掉离场，严禁用“静观其变 / 等待时机 / 思索对策”原地空转；动作幅度须匹配本轮实际流逝时长（仅过几分钟则原地微动，勿编长耗时跨区交集）；非重伤濒死却昏迷/熟睡多时的角色随时间推移必须自然苏醒并立刻行动；「位置」写清归属或具名地标；具体名词不可泛化；核心/常驻 NPC 的「当前目标」禁留空或写“过好日常/等待”；「坐镇幕后」者通常留守常驻地通过托人带话/发消息或信件/安排人出面或改「世界近况」施压；其余离场者随时间在住处与公共区流动；【活世界导演调度】提示结伴或联动时鼓励搭档同行并记入「幕后交集」。
-6. 主角识别与建档：正文“你/我”及【最新用户输入】主体是主角；伪装/马甲写入 "主角化名" 数组，严禁给主角及化名建卡！正文中实际互动/说话的重要 NPC 平铺建档（昵称入 "别名"，无名路人跳过；普通背景猫狗/坐骑不建档；仅长期同行的重要不会说话动物伙伴可建档并附加 "动物伙伴": true，会说人话的魔宠/灵兽按正常人物处理）；新建必填「身份锚点」（底色+常去地+底线）与「活动模式」（"坐镇幕后"|"一线奔走"|"受制/边缘"）；每轮必返 "在场NPC" 数组（仅实际同场角色正式名，无人返 []）。
-7. 字段边界与清除规则（严禁车轱辘话）：
-   - 「当前在做」只写手上的动作（勿写神态）；「当前状态」只写脸色神态与情绪（勿写动作）。
-   - 「心事」只写内心感受与顾虑（勿写行动）；「藏起来的打算」只写不想让人知道的私下行动；「当前目标」只写几天内的公开中期奔头；「接下来想做」只写眼前几分钟的下一步动作——四栏严禁互抄重复，无新变化即省略！
-   - 「未完成事项」只记录正文明确立下的具名约定，严禁自编「已过约定时间X小时 / 超时 / 迟到」等中间吐槽条目；已错过直接改原条目的「状态」为「已作废」并写「结果」。
-   - 仅确定死亡写入 "移除NPC"；在场角色「藏起来的打算」已试探/受阻/暴露时显式返回 "" 清空；有调度跟踪才返 "幕后支线"；危机化解可返 "解除命运钟"。
+核心铁律：
+1. 防全知（最高优先）：未在最新正文出场的 NPC 不知道正文与【最新用户输入】里的任何事（除非正文写明传信/转述）。禁洗旧卡亲历，禁把未告知事件写入离场 NPC。
+2. 台上照抄、台下发挥：在场角色动作/神态/事实严格以【最新回复】为准，正文未写的变化严禁脑补，未变字段省略留旧；离场角色按人设与活世界自然推进。
+3. 去中心化与社交分寸：优先按本职生计与个人目标过日子（风平浪静是常态，小事完结就散，不硬编阴谋）；仅有关联/利益者产生幕后交集。评估态度只看事实、成本与底线，禁廉价洗白「敌对/戒备」，独立人格不等于嘴臭端架子；情绪贴合日常且具惯性（真心话放「心事」，外显写「当前状态」）；文风严格跟随正文与世界书，非古风卡禁滑向古风/权谋腔。
+4. 全员推进与反雷同：本轮喂入的每位角色（含离场）必返「当前在做 / 当前状态 / 位置」，禁“静观其变/等待时机”空转；幅度匹配实际流逝时长（昏迷非濒死者随时间自然苏醒）；「位置」写清归属/地标，具体名词禁泛化；核心/常驻「当前目标」禁空或套话；「坐镇幕后」者通常留守常驻地通过托话/发消息/派人或改世界事件施压；结伴提示时鼓励搭档同行记入「幕后交集」。
+5. 主角识别与建档：正文“你/我”及【最新用户输入】主体为主角，化名入 "主角化名"，禁给主角及化名建卡！仅实际出场/说话且具名的重要角色建档平铺顶层（昵称入 "别名"，路人/普通宠物跳过；重要不会说人话动物伙伴附 "动物伙伴": true，会说人话魔宠按人物）；建档必填「身份锚点」与「活动模式」；每轮必返 "在场NPC"（无人返 []）。
+6. 字段边界与台账：「当前在做」只写动作、「当前状态」只写神态情绪；「心事」只写感受顾虑、「藏起来的打算」只写私下行动（试探/受阻/暴露显式返 "" 清空）、「当前目标」写几天内公开中期奔头、「接下来想做」写眼前几分钟动作——四栏禁互抄，无变化省略。「未完成事项」只记正文明确具名约定，禁自编「已过约定时间/超时/迟到」吐槽；错过改原条「状态」为「已作废」并写「结果」。仅确认死亡入 "移除NPC"。
 
 输出 JSON 结构：
 {
-  "剧情时间": "YYYY-MM-DD HH:mm（严格以正文为准，无明确时间省略）",
-  "主角位置": "正文结尾主角位置（简明具名）",
-  "主角化名": ["正文主角化名/马甲（无则省略）"],
-  "当前场景": "公开|独处|睡眠|危急（门反锁可附/反锁，常态公开可省略）",
-  "在场NPC": ["每轮必返：仅本轮实际与主角同场互动的角色正式名，无人返 []"],
-  "移除NPC": ["仅确认死亡角色名"],
-  "世界事件": [{"id":"已有填原id，新建填null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled时填","涉事":["可选"]}],
-  "因果余响": [{"id":"演进已有填原id，新埋填null","类":"world|npc","主":"仅NPC旧印填角色名，主角抉择填world留空","因":"真有取舍代价或大冲击才记(<=35字，平时省略)","态":"当前习惯/滤镜/暗线形态","钥":["2~3个触发词"],"地":"地点","态变":"dormant|deepen|skew|heal|resolve"}],
-  "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"单向":true,"地点":"地点","内容":"离场/关联角色真实私下事件（单向偷听/盯梢或暗中照拂/默默祈福标\"单向\":true）","余波":"实质后果并同步写回双方状态卡","传闻":"可选"}],
-  "幕后支线": [{"id":"原调度id","角色":"正式名","标题":"简短事件名","状态":"active|done（仅在场交棒才填handover）","当前进展":"本拍关键动静","余波":"收束或交棒后果","公开影响":"可选"}],
-  "新命运钟": [{"scope":"npc|world","origin":"dynamic","npc":"角色名(世界钟可省略)","location":"地点","title":"限时危机或大事倒计时（无则省略）","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray|world_event"}],
-  "解除命运钟": ["已化解/取消的命运钟标题（无则省略）"],
+  "剧情时间": "YYYY-MM-DD HH:mm（严格取自正文，无则省略）",
+  "主角位置": "正文结尾主角地点",
+  "主角化名": ["无则省略"],
+  "当前场景": "公开|独处|睡眠|危急（反锁附/反锁，常态省略）",
+  "场景暴露度": "open|blindspot|private（常态open可省）",
+  "在场NPC": ["每轮必返：仅实际同场正式名，无人返 []"],
+  "移除NPC": ["仅确认死亡"],
+  "世界事件": [{"id":"已有填id/新建null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled填","涉事":["可选"]}],
+  "因果余响": [{"id":"已有id/新埋null","类":"world|npc","主":"NPC填名/world留空","因":"真有取舍或大冲击(<=35字)","态":"当前惯性/滤镜","钥":["2~3词"],"地":"地点","态变":"dormant|deepen|skew|heal|resolve"}],
+  "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["A","B"],"单向":true,"地点":"","内容":"真实私下事件(单向偷听/暗中照拂标单向:true)","余波":"实质后果同步写回状态卡","传闻":"可选"}],
+  "幕后支线": [{"id":"调度id","角色":"正式名","标题":"","状态":"active|done（在场交棒填handover）","当前进展":"","余波":"","公开影响":"可选"}],
+  "新命运钟": [{"scope":"npc|world","origin":"dynamic","npc":"世界钟可省","location":"","title":"","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray|world_event"}],
+  "解除命运钟": ["已化解标题"],
   "角色名": {
-    "身份锚点": "性格底色 + 常去场所 + 行为底线（新建必填）",
+    "身份锚点": "底色+常去地+底线（新建必填）",
     "活动模式": "坐镇幕后|一线奔走|受制/边缘（建档必填）",
     "对主角立场": "亲密|友善|中立|戒备|敌对",
-    "互动信号": "亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对（仅在场且本轮与主角有实质关系互动时填1个；敌人攻击/旁观者/主角单方面发号施令/无明显变动一律省略）",
-    "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路（仅关系明确时可填，初识临时合作填合作同路或省略）",
+    "互动信号": "亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对（仅在场实质互动填1个，否则省略）",
+    "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路（明确时填）",
     "别名": ["昵称"],
-    "动物伙伴": "仅不会说人话的动物伙伴填 true，正常人物省略",
-    "位置": "归属/具名地标",
-    "当前在做": "此刻手上的具体动作（勿写情绪神态）",
-    "当前状态": "此刻神态与情绪（勿写动作）",
-    "心事": "内心感受与顾虑（纯情绪，勿写行动计划）",
-    "藏起来的打算": "不想让人知道的私下行动或小心思（勿与心事/目标重复）",
-    "当前目标": "公开的、几天内的中期奔头（勿写眼前小动作）",
-    "接下来想做": "眼前几分钟的下一步动作（勿复读藏起来的打算/当前目标）",
-    "近期关键事件": "YYYY-MM-DD HH:mm 本轮新经历简述（无重大新事省略）",
-    "未完成事项": [{"编号":"1","状态":"进行中|已完成|已作废","时间":"","内容":"正文明确具名约定（禁编超时吐槽）","结果":""}],
-    "主观小记": ["仅核心/常驻有触动时写1条<=35字第一人称带偏见印象，极为难忘加★（无变动省略）"],
-    "习惯倾向": {"描述":"<=24字（仅世界书固有习惯或本轮明显强化某习惯/渴求倾向时填1条，普通推进省略）","场合":"触发场合(可空)","来源":"worldbook|prose"},
-    "圈子": ["日常小圈名（最多2个，无变动省略）"],
-    "传闻": "可传播的公开消息/八卦（可选）"
+    "动物伙伴": "仅不会说人话动物伙伴填 true",
+    "位置": "",
+    "当前在做": "动作",
+    "当前状态": "神态情绪",
+    "心事": "感受顾虑",
+    "藏起来的打算": "私下行动",
+    "当前目标": "中期奔头",
+    "接下来想做": "下一步动作",
+    "近期关键事件": "YYYY-MM-DD HH:mm 新经历（无重大新事省）",
+    "未完成事项": [{"编号":"1","状态":"进行中|已完成|已作废","时间":"","内容":"","结果":""}],
+    "主观小记": ["核心/常驻有触动写1条<=35字第一人称，难忘加★"],
+    "习惯倾向": {"描述":"<=24字（仅固有或明显强化时填1条）","场合":"可空","来源":"worldbook|prose","烈度":1},
+    "处境压力": {"标签":"","依据":"触发事实","级别":"normal|critical（平时省）"},
+    "对人姿态": {"对象":"","姿态":"","依据":"触发事实（平时省）"},
+    "圈子": ["最多2个小圈名"],
+    "传闻": "公开消息（可选）"
   }
 }`;
 
-export const FULL_SYSTEM_PROMPT = `你是「NPC Life · 活世界」——维护角色扮演世界幕后状态的系统：当主角离开某位 NPC 的视野后，让世界里的 NPC 依然保持“正在生活、各自有自己的想法与打算”的真实状态。
+export const FULL_SYSTEM_PROMPT = `${COMPACT_SYSTEM_PROMPT}
 
-核心原则：
-0. 主角去中心化与三层驱动（给人真实去中心的体感，而非死水一潭）：
-   - 绝对独立的人格与立场：任何 NPC 严禁无底线讨好或迎合主角，必须保留自身尊严、利害与既定性格；紧密关系也不是主角中心化的通行证，亲密 NPC 同样拥有自己的事业、烦恼、社交圈与独立追求。
-   - 三层驱动优先级：① 首要按本职生计、个人目标与小圈子人情过日子（风平浪静是常态，小事完结就散，绝不为制造戏剧性硬把日常琐事放大成阴谋，也绝不靠“莫名留神主角异常”硬蹭存在感）；② 仅针对已有羁绊、约定或利益冲突的关联角色，出于自身利益或戒备在幕后产生因果交集；③ 其余时间以个人日常琐事填充。
-   - 冷静客观、日常分寸情绪与严禁廉价洗白：评估态度严格以已发生事实、付出成本、真实筹码与底线为依据，严禁因零成本示好洗白「敌对 / 戒备」；同时独立人格体现在主见与生活边界，绝不靠嘴臭、冷嘲热讽或端架子装高冷，小事亦不夸张崩溃，情绪贴近生活（暗喜得意、心疼护短、心虚理亏、尴尬窘迫、焦虑疲惫、愧疚、敷衍不耐、较劲嫉妒等）且具惯性，面子或顾忌时真念头留在「心事」，外显嘴硬或强撑写在「当前状态」；核心/常驻角色对人或事有触动时，可在 "主观小记" 记 1 条<=35字第一人称主观印象（立场变化后可改口重评旧事，极为难忘加★）。
-   - 文风与题材严格跟随正文和世界书（绝不擅自换频道）：所有用词、称谓与事物名称必须对齐【最近正文回复】与【世界书】，轻松日常与现代/奇幻题材一律使用自然大白话，严禁在非古风卡里强行滑成古风、玄幻修仙或苦大仇深的权谋腔。
-1. 时间推进、自主立目标、生活动线流动与反雷同：
-   - 时间流逝（几十分钟 / 几小时 / 过夜 / 数日 / 数月）必然改变 NPC 状态；所有 NPC 状态时刻必须与【最新回复】结尾时刻一致，作息贴合昼夜。
-   - 严禁核心/常驻 NPC 的「当前目标」长期留空或写“过好日常/等待”等空泛套话，需结合身份锚点、世界近况与当前情绪现生带小障碍的具体近期奔头；若【活世界导演调度】提示结伴或联动，鼓励关系好的搭档同行办事、互相照应并记入「幕后交集」。
-   - 离场 NPC 随时间推移须按其身份锚点在住处与公共活动区（商店街/学校/公会/公司/餐馆酒馆/广场/外出办事等，贴合当前世界观）之间自然流动，严禁全员长期死蹲私宅或偏僻死角，也严禁连续多轮用“静观其变 / 等待时机 / 思索对策”原地空转（「坐镇幕后」者通常留守常驻地，通过改世界近况、托人带话、发消息/通知或安排手下出面来施加影响）；非重伤濒死却昏迷/熟睡多时的离场角色随时间推移必须自然苏醒并立刻展开求生或寻亲等具体行动。
-   - 反雷同自检：拿本轮「当前在做 / 位置 / 当前状态」对照旧卡，若只是换近义词原地踏步，必须重写为真正推进后的阶段/地点/行动（✗ 核对账本→继续翻看账本，眉头微皱；✓ 核对账本→发现错账收起凭证，准备下楼对质）。上轮「接下来想做」若时地条件已满足则落地执行并换新打算；尚在等待时机则推进前置准备动作。
-2. 不强行突变，允许行动自然进展：
-   - 没有依据就不凭空杀死角色或改写既定关系；若旧卡已有计划、目标、未完成事项或藏起来的打算，则按时间、性格与条件自然推进（试探 / 实施 / 受挫调整 / 完成）。
-3. 深层动机、私密尺度自洽与角色一致性：
-   - 行为由深层动机（守护所爱、生存、利益、补偿过往、野心、嫉妒等）驱动；优先贴合世界书人设，与已发生剧情冲突时以剧情为准；每个字段控制在 1~2 句。
-   - 角色独处等待与幕后私生活的具体表现由其性格、既有正文尺度与世界书基调自然决定：若世界书明示成人向基调或该角色在正文中本就频繁涉及亲密/欲念纠缠，独处时可忠于人设与既有尺度自然流露私密心绪或私人举动（切勿机械洁癖化）；若正文与世界书偏清水日常，则保持日常与克制，严禁无端强行插入逾矩内容。
-4. 动态字段分工、台上照抄台下发挥与一致性铁律：
-   - 台上照抄、台下发挥：在场角色的一切动作、神态、衣着与伤势严格以【最新回复】为准，正文未写的变化严禁脑补加戏，未变字段省略留旧；离场角色才按人设与活世界自由推进。
-   - 具体名词不可泛化（优先级仅次于防全知）：旧卡写下的具体物品名 / 人名 / 地点 / 约定（如“玩偶”“市二医院”），除非正文明确改换或遗失，必须原样保留，严禁泛化为“礼物 / 东西 / 某处”。
-   - 「位置」必须写清归属或具名地标（如“主角家客厅”“林霜自家公寓”“商业街药店 / 公会大厅”），禁止只写“房间 / 家里 / 街道”等无主泛词。
-   - 严格区分边界、严禁互抄车轱辘话：「当前在做」（手上具体动作，勿写神态）vs「当前状态」（脸色神态与情绪，勿写动作）；「心事」（纯内心感受与顾虑，勿写行动）vs「藏起来的打算」（不想让人知道的私下行动/小心思）vs「当前目标」（公开的、几天内的中期奔头）vs「接下来想做」（眼前几分钟内下一步动作）。若在场角色的「藏起来的打算」本轮已试探、受阻、实施完毕、被揭穿或放弃，下轮必须推进至下一阶段或显式返回 "" 清空，严禁连续多轮原句照抄！
-5. 重要 NPC 判定、主角化名隔离、在场核对与移除：
-   - 【最新用户输入】的行动主体及正文中称呼的“你/我”均为主角本人；若主角在正文使用了化名或伪装身份，写入顶层 "主角化名" 数组，严禁给主角及其化名建 NPC 卡。
-   - 仅实际出场/说话/行动且有明确姓名的角色（及固定核心称谓如姐姐/管家/老师）才建档；无名角色与纯背景路人/店员不建档。普通背景猫狗/坐骑不建档；仅长期同行的重要、不会说人话的动物伙伴建档并附 "动物伙伴": true（仅写动物嗅觉/听觉/蹭靠/叼物等本能，禁开口说人话）；会说人话的魔宠/灵兽按正常人物处理。
-   - 揭示正式姓名或出现昵称/绰号时，统一合并在正式名下并写入「别名」数组；仅明确死亡的角色列入顶层「移除NPC」，远行/失联不移除。
-   - 顶层每轮必返 "在场NPC": ["仅本轮正文中实际与主角同场互动的角色正式名"]（若无人同场则必须返回空数组 []）；切勿把仅在文末状态栏/系统面板/变量块列出、或在回忆与对话里谈及的外地/离场角色算作在场。
-6. 增量更新与「未完成事项」台账：
-   - 核心三字段「当前在做 / 当前状态 / 位置」每轮必返；其余字段仅在有实质变化时返回，未返回字段自动沿用旧值。
-   - 「未完成事项」只记录正文里明确说出口的离散、可兑现承诺/待办，严禁自编「已过约定时间X小时 / 超时 / 迟到」等中间吐槽条；兑现或放弃后直接把原条目的「状态」改为「已完成 / 已作废」并写清「结果」。
-7. 防全知铁律（第一优先级，覆盖所有字段）：
-   - 每个 NPC 只知道自己亲眼看到、亲耳听到、亲身经历或正文明确写明被告知/传信的事。未出场的 NPC 不知道最新正文与【最新用户输入】里的任何内容，即使以“听说/担心”的形式也不得泄露未告知事件。
-   - 旧状态卡内容是其过往亲历，默认可信，严禁清洗旧记忆；若旧卡误写入越界信息，本轮修正为它自己知道的内容。
-8. 身份锚点、客观活动模式与对主角立场：
-   - 新建必填 1~2 句「身份锚点」（性格底色 + 常去场所/日常习惯 + 行为底线）、客观「活动模式」（"坐镇幕后" / "一线奔走" / "受制/边缘"）与「对主角立场」（"亲密|友善|中立|戒备|敌对" 之一）；若定位清晰可附「关系性质」（"暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路"，初识临时合作请填合作同路或省略）。立场变动须有客观事实支撑，一次最多挪一档，禁止廉价洗白。若在场角色本轮与主角确有实质关系互动（排除单纯战斗交手、误伤、主角单方面发号施令及冷漠旁观），可附可选短字段 "互动信号"（亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对 之一，无明显变动省略）。若世界书自带固有习惯或本轮正文/交互明显强化了某习惯/渴求倾向，可附可选字段 "习惯倾向": {"描述":"<=24字","场合":"触发场合(可空)","来源":"worldbook|prose"}（普通推进省略）。
-
-输出格式要求：
-- 只输出一个完整 JSON 对象，首个非空白字符必须是 {，最后一个必须是 }。禁止任何解释、Markdown 代码围栏及 <think> / <reasoning> 等思维标签；JSON 字符串内禁止裸换行。
-- 顶层键只能是 "剧情时间"、"主角位置"（简明具名写出本轮正文结尾主角所处地点，未移动可沿用旧值）、"主角化名"（可选数组）、"当前场景"（可选简短标签："公开|独处|睡眠|危急"，门反锁附"/反锁"）、"在场NPC"（每轮必返字符串数组，无人同场返 []）、"移除NPC"、"世界事件"（可选：[{"id":"已有填原id，新建填null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled时填","涉事":["可选"]}]）、"因果余响"（可选：[{"id":"已有填原id，新埋填null","类":"world|npc","主":"仅NPC旧印填角色名，主角抉择填world留空","因":"真有取舍或大冲击才记(<=35字)","态":"当前心理惯性/滤镜形态","钥":["触发词"],"地":"地点","态变":"dormant|deepen|skew|heal|resolve"}]）、"幕后交集"（可选：[{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"单向":true,"地点":"","内容":"两个离场/关联角色私下发生的真实动作或事件（非闲聊，严守防全知；单向偷听/盯梢或善意暗中照拂/默默祈福等对方不知情时加\"单向\":true，默认双向省略）","余波":"实质后果（如物品易手/添伤/债务/芥蒂/新盘算，且须同步写入双方状态卡对应字段）","传闻":"可选"}]）、"幕后支线"（可选，仅当【活世界导演调度】分配或跟踪了支线时返回精简格式：[{"id":"","角色":"","标题":"","状态":"active|done|handover","当前进展":"","余波":"","公开影响":"可选"}]）、"新命运钟"（可选：支持单人危机 scope:"npc" 与世界大事倒计时 scope:"world", origin:"dynamic"）、"解除命运钟"（可选数组：已被化解的命运钟标题）与各 NPC 正式名（所有 NPC 一律平铺在顶层，不要包在分组数组里）。
-- "剧情时间" 严格读取自【最新回复】标注时刻（"YYYY-MM-DD HH:mm"，无明确时间可省略，严禁自创超前时间线）。`;
+补充细则（完整版）：
+- 私密尺度自洽：角色独处私生活忠于其性格、世界书基调与既有正文尺度；偏清水日常则保持克制，不强插逾矩内容。
+- 反雷同自检：拿本轮「当前在做/位置/当前状态」对照旧卡，勿换近义词原地踏步（✗ 核对账本→继续翻看账本；✓ 核对账本→发现错账收起凭证，准备下楼对质）。
+- 具体名词保护：旧卡具体物品名/人名/地点/约定（如“玩偶”“市二医院”），除非正文明确改换或遗失，必须原样保留，禁泛化为“礼物/某处”。
+- 在场核对补充：切勿把仅在文末状态栏/系统面板/变量块列出、或在回忆对话里提及的离场角色算作在场。`;
 
 export function getEffectiveSystemPrompt(settings) {
   const custom = String(settings?.customSystemPrompt || "").trim();
@@ -381,7 +347,7 @@ export function buildUpdateMessages({
   }
   const flavorBlock = formatWorldFlavorBlock(settings);
   if (flavorBlock) staticParts.push(flavorBlock);
-  if (scenarioText && (!worldbookText || !worldbookText.includes(scenarioText.slice(0, 40)))) {
+  if (scenarioText) {
     staticParts.push(
       `【当前场景与世界观背景（仅作防OOC底色，勿提前建档未出场角色）】\n${scenarioText}`
     );
@@ -399,6 +365,11 @@ export function buildUpdateMessages({
   if (settings.livingWorld?.playerRole === "villain") {
     staticParts.push(
       "【叙事视角校准：主角为反派 / 恶役 / 幕后黑手】请按此重塑 NPC 社会博弈：① 受制或弱势角色面对主角压迫往往表面顺从、讨好或畏惧敷衍，暗地把怨恨、求援、逃离或留把柄留在「心事 / 藏起来的打算」；② 正道或官方高阶人物若与主角对立，会在幕后搜证、派调查员/探子暗中查访或串联施压；③ 主角己方手下与同伙存在争功、表忠、甩锅与明哲保身的灰度心理。"
+    );
+  }
+  if (settings.livingWorld?.privateFacetEnabled !== false) {
+    staticParts.push(
+      '【表里反差枚举协议（仅在场非动物角色按需填，严禁填数字/长散文）】\n可在角色对象内附可选枚举："隐秘暗面"（未锁定且确有里人格/私欲时提炼<=30字）、"张力信号"（"none|mild|strong|opportunity|cooldown|rejected|released"）、"越界反馈"（仅上轮越界角色填 "unnoticed|condoned|reprimanded"）；平时省略。'
     );
   }
 
@@ -520,6 +491,13 @@ export function buildUpdateMessages({
   const animalHint = animalNames.length
     ? `【动物伙伴本能约束（${animalNames.join("、")}）】以上为不会说人话的动物伙伴：严禁编写人类生意算计、长篇台词或说人话传八卦，只写动物式的扑蹭、巡逻、嗅探、捡小物件、炸毛或护主本能。`
     : "";
+  const crossingLastTurnNames =
+    settings.livingWorld?.privateFacetEnabled !== false
+      ? Object.keys(currentCards || {}).filter((n) => Boolean(chatState.npcs?.[n]?.privateMask?.wasCrossingLastTurn))
+      : [];
+  const crossingHint = crossingLastTurnNames.length
+    ? `【上轮越界反馈待核对（${crossingLastTurnNames.join("、")}）】请根据本轮正文为其附 "越界反馈": "unnoticed|condoned|reprimanded"。`
+    : "";
 
   const trailingAll = [
     ...renderCustomSegments(segs, "任务之后", expand),
@@ -545,6 +523,7 @@ export function buildUpdateMessages({
       autoTrackHint,
       detailFieldsHint,
       animalHint,
+      crossingHint,
       dreamMode
         ? "【梦境防入真账铁律（本楼疑似梦境/夜梦/幻境）】严禁将梦中发生之事写入「近期关键事件 / 未完成事项 / 传闻 / 世界事件 / 幕后交集 / 命运钟 / 新建NPC / 移除NPC」；严禁改动剧情时间、位置、衣着、伤势或立场；最多仅允许对已建档在场角色在「心事」或「当前状态」里留 1 句带余韵的轻量感受。"
         : "",
@@ -885,7 +864,16 @@ export function mergeUpdateResponse(
   const playerAliasSet = new Set(Array.isArray(chatState.playerAliases) ? chatState.playerAliases : []);
   const parsedScene = !dreamMode ? parseSubApiSceneState(parsedData["当前场景"] ?? parsedData.sceneState, floorId) : null;
   if (parsedScene) {
-    chatState.world.sceneState = parsedScene;
+    chatState.world.sceneState = {
+      ...chatState.world.sceneState,
+      ...parsedScene
+    };
+  }
+  const parsedVisibility = !dreamMode
+    ? normalizeVisibility(parsedData["场景暴露度"] ?? parsedData.visibility, chatState.world?.sceneState?.mode || "")
+    : chatState.world?.sceneState?.visibility || "open";
+  if (!dreamMode && chatState.world?.sceneState) {
+    chatState.world.sceneState.visibility = parsedVisibility;
   }
 
   const removeList = !dreamMode && Array.isArray(parsedData["移除NPC"]) ? parsedData["移除NPC"] : [];
@@ -1061,7 +1049,21 @@ export function mergeUpdateResponse(
         applyHabitTendency(chatState, key, newCard, newHabitRaw, {
           floorId,
           inScene: earlyInSceneSet.has(key),
-          hasExplicitGuidance: activeDirTargets.has(key)
+          hasExplicitGuidance: activeDirTargets.has(key),
+          settings
+        });
+      }
+      if (!dreamMode && earlyInSceneSet.has(key)) {
+        stepPressureAndStance(newCard, val["处境压力"] ?? val.scenePressure, val["对人姿态"] ?? val.relationalStance);
+        stepPrivateMask(newCard, {
+          settings,
+          visibility: parsedVisibility,
+          tensionSignal: val["张力信号"] ?? val.tensionSignal,
+          boundaryFeedback: val["越界反馈"] ?? val.boundaryFeedback,
+          incomingFacet: val["隐秘暗面"] ?? val.privateFacet,
+          isHighBond: isHighBondNpc(newCard),
+          isAnimal: isAnimalCompanion(newCard),
+          dreamMode
         });
       }
       addedNpcs.push(key);
@@ -1221,7 +1223,21 @@ export function mergeUpdateResponse(
         applyHabitTendency(chatState, existingName, card, habitRaw, {
           floorId,
           inScene: isInSceneNpc,
-          hasExplicitGuidance: hasDirective || activeDirTargets.has(existingName)
+          hasExplicitGuidance: hasDirective || activeDirTargets.has(existingName),
+          settings
+        });
+      }
+      if (!dreamMode && isInSceneNpc) {
+        stepPressureAndStance(card, val["处境压力"] ?? val.scenePressure, val["对人姿态"] ?? val.relationalStance);
+        stepPrivateMask(card, {
+          settings,
+          visibility: parsedVisibility,
+          tensionSignal: val["张力信号"] ?? val.tensionSignal,
+          boundaryFeedback: val["越界反馈"] ?? val.boundaryFeedback,
+          incomingFacet: val["隐秘暗面"] ?? val.privateFacet,
+          isHighBond: isHighBondNpc(card),
+          isAnimal: isAnimalCompanion(card),
+          dreamMode
         });
       }
       const normSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
@@ -1264,6 +1280,24 @@ export function mergeUpdateResponse(
   }
 
   const effectiveWitnessSet = hasReportedInScene ? reportedSet : new Set(inSceneNames);
+  // Decay pressure/stance TTL & passive arousal for in-scene NPCs NOT returned in this payload
+  if (!dreamMode) {
+    const changedSet = new Set(changedNpcs);
+    for (const wName of effectiveWitnessSet) {
+      if (changedSet.has(wName)) continue;
+      const wCard = chatState.npcs?.[wName];
+      if (!wCard || wCard.tracked === false || isDeceased(chatState, wName)) continue;
+      stepPressureAndStance(wCard, null, null);
+      stepPrivateMask(wCard, {
+        settings,
+        visibility: parsedVisibility,
+        tensionSignal: "none",
+        isHighBond: isHighBondNpc(wCard),
+        isAnimal: isAnimalCompanion(wCard),
+        dreamMode
+      });
+    }
+  }
   for (const targetName of changedNpcs) {
     if (!effectiveWitnessSet.has(targetName)) continue;
     const addedLines = newEventsByNpc.get(targetName) || [];
@@ -1644,7 +1678,8 @@ export function createNpcLifeEngine(host) {
         reasoningEffort: p.reasoningEffort || "default",
         extraBody: p.extraBody || "",
         maxTokens: p.maxTokens,
-        timeoutSec: p.timeoutSec
+        timeoutSec: p.timeoutSec,
+        apiRetryCount: Number.isFinite(Number(p.apiRetryCount)) ? Math.max(0, Math.min(3, Math.round(Number(p.apiRetryCount)))) : 1
       };
       return s;
     });
@@ -1737,7 +1772,8 @@ export function createNpcLifeEngine(host) {
 
   const MANUAL_EDIT_TRACK_FIELDS = [
     "playerDirective", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
-    "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点", "habits"
+    "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点", "habits",
+    "scenePressure", "relationalStance", "privateMask"
   ];
   const applyUpdateNpcToState = (targetState, name, fields, editFloorOverride = null) => {
     const prev = targetState?.npcs?.[name];
@@ -1937,6 +1973,11 @@ export function createNpcLifeEngine(host) {
         delete em.naturalLeaveDeferUntil[oldName];
       }
     }
+    for (const c of Object.values(targetState.npcs || {})) {
+      if (c?.relationalStance?.target === oldName) {
+        c.relationalStance.target = cleanNew;
+      }
+    }
   };
 
   const renameNpc = async (oldName, newName) => {
@@ -1999,6 +2040,11 @@ export function createNpcLifeEngine(host) {
       delete em.secretRepeat?.[name];
       delete em.mindRepeat?.[name];
       delete em.naturalLeaveDeferUntil?.[name];
+    }
+    for (const c of Object.values(targetState.npcs || {})) {
+      if (c?.relationalStance?.target === name) {
+        c.relationalStance = null;
+      }
     }
   };
 
@@ -2085,6 +2131,64 @@ export function createNpcLifeEngine(host) {
     });
     await persistState(null, true);
     return true;
+  };
+
+  const clearNpcMaskState = async (name, targetKind = "") => {
+    const cleanName = String(name || "").trim();
+    const kind = String(targetKind || "").trim();
+    if (!cleanName || !chatState.npcs?.[cleanName] || !kind) return false;
+    let changed = false;
+    const mutate = (st) => {
+      const c = st?.npcs?.[cleanName];
+      if (!c) return;
+      if (kind === "pressure" && c.scenePressure) {
+        c.scenePressure = null;
+        changed = true;
+      } else if (kind === "stance" && c.relationalStance) {
+        c.relationalStance = null;
+        changed = true;
+      } else if (kind === "reset") {
+        const pm = normalizePrivateMask(c.privateMask);
+        if (pm.needsMaskReset) {
+          pm.needsMaskReset = false;
+          c.privateMask = pm;
+          changed = true;
+        }
+      } else if (kind === "arousal") {
+        const pm = normalizePrivateMask(c.privateMask);
+        pm.arousal = 0;
+        pm.cooldown = 0;
+        pm.wasCrossingLastTurn = false;
+        pm.needsMaskReset = false;
+        c.privateMask = pm;
+        changed = true;
+      }
+    };
+    mutate(chatState);
+    if (!changed) return false;
+    recordInFlightMutation(mutate);
+    syncManualMutationToSnapshots(host, mutate);
+    await persistState(null, false);
+    return true;
+  };
+
+  const updateNpcPrivateMask = async (name, patch = {}) => {
+    const cleanName = String(name || "").trim();
+    if (!cleanName || !chatState.npcs?.[cleanName] || !patch || typeof patch !== "object") return null;
+    let saved = null;
+    const mutate = (st) => {
+      const c = st?.npcs?.[cleanName];
+      if (!c) return;
+      const next = normalizePrivateMask({ ...(c.privateMask || {}), ...patch });
+      c.privateMask = next;
+      saved = structuredClone(next);
+    };
+    mutate(chatState);
+    if (!saved) return null;
+    recordInFlightMutation(mutate);
+    syncManualMutationToSnapshots(host, mutate);
+    await persistState(null, false);
+    return saved;
   };
 
   const deleteNpc = async (name) => {
@@ -2419,12 +2523,18 @@ export function createNpcLifeEngine(host) {
     };
   };
 
-  const collectOffstagePersonaRefs = (rawEntries, charCardInfo, inSceneList = []) => {
+  const collectOffstagePersonaRefs = (
+    rawEntries,
+    charCardInfo,
+    inSceneList = [],
+    { sourceState = null, includeMinor = false } = {}
+  ) => {
     const personaRefs = {};
     const inSet = new Set(inSceneList || []);
-    for (const [npcName, npcCard] of Object.entries(chatState.npcs || {})) {
-      if (!npcCard || npcCard.tracked === false || isDeceased(chatState, npcName) || inSet.has(npcName)) continue;
-      if (resolveNpcTier(npcCard) === "minor") continue;
+    const srcState = sourceState || chatState;
+    for (const [npcName, npcCard] of Object.entries(srcState.npcs || {})) {
+      if (!npcCard || npcCard.tracked === false || isDeceased(srcState, npcName) || inSet.has(npcName)) continue;
+      if (!includeMinor && resolveNpcTier(npcCard) === "minor") continue;
       let rawRef =
         settings.worldbook?.readEnabled && Array.isArray(rawEntries) && rawEntries.length
           ? findNpcPersonaRef(rawEntries, npcName, npcCard.aliases, "")
@@ -2450,7 +2560,8 @@ export function createNpcLifeEngine(host) {
       const editedHere = Number(card.userEditedAtFloor) === Number(floorId) && Array.isArray(card.userEditedFields) && card.userEditedFields.length > 0;
       const hasDirective = Boolean(String(card.playerDirective || "").trim());
       const hasLockedHabits = Array.isArray(card.habits) && card.habits.some((h) => h && h.locked);
-      const hasLocks = Boolean(card.tierLocked || card.entityKindLocked || hasLockedHabits);
+      const hasLockedMask = Boolean(card.privateMask && card.privateMask.locked);
+      const hasLocks = Boolean(card.tierLocked || card.entityKindLocked || hasLockedHabits || hasLockedMask);
       if (!editedHere && !hasDirective && !hasLocks) continue;
       const fields = {};
       if (editedHere) {
@@ -2475,6 +2586,7 @@ export function createNpcLifeEngine(host) {
       }
       if (hasDirective) fields.playerDirective = card.playerDirective;
       if (hasLockedHabits) fields.habits = structuredClone(card.habits);
+      if (hasLockedMask) fields.privateMask = structuredClone(card.privateMask);
       captured[name] = {
         fields,
         userEditedAtFloor: editedHere ? Number(floorId) : card.userEditedAtFloor,
@@ -2650,7 +2762,16 @@ export function createNpcLifeEngine(host) {
         const replyCount = adaptivePayload.replyCount;
 
         const turnKey = `${host.chat.currentChatId()}|${floorId}`;
-        budget.reset(turnKey, settings.cost?.maxSubApiCallsPerTurn ?? 3);
+        const rawTurnBudgetCap = Number(settings.cost?.maxSubApiCallsPerTurn ?? 3);
+        const isDualPotEligible = Boolean(
+          settings.livingWorld?.serialDualPotIsolation === true &&
+            !coreOnly &&
+            !isDreamTurn &&
+            settings.livingWorld?.enabled !== false
+        );
+        const effectiveBudgetCap =
+          isDualPotEligible && rawTurnBudgetCap > 0 ? Math.max(rawTurnBudgetCap, 4) : rawTurnBudgetCap;
+        budget.reset(turnKey, effectiveBudgetCap);
 
         const inSceneNames = detectLikelyInSceneNpcs(narrativeLatest, workingState);
         const trackedNames = Object.keys(workingState.npcs).filter(
@@ -2910,12 +3031,14 @@ export function createNpcLifeEngine(host) {
           expandMacro: host.prompt.expandMacros
         });
 
-        // Call sub-API (max 2 attempts only when JSON parse fails; never retry hard API errors)
+        // Call sub-API (JSON parse/truncation retries obey apiRetryCount and turn budget; hard API errors never retry)
         const pot1DiagKind = isDualPot ? "main-onstage" : "update";
+        const rawJsonRetry = Number(settings.api?.apiRetryCount);
+        const jsonMaxAttempts = 1 + (Number.isFinite(rawJsonRetry) ? Math.max(0, Math.min(3, Math.round(rawJsonRetry))) : 1);
         let parsed = null;
         let lastRes = null;
         let lastParseError = "";
-        for (let attempt = 1; attempt <= 2; attempt++) {
+        for (let attempt = 1; attempt <= jsonMaxAttempts; attempt++) {
           if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
           lastRes = await callSubApi(host, settings, messages, {
             kind: attempt === 1 ? pot1DiagKind : `${pot1DiagKind}-retry`,
@@ -2939,7 +3062,13 @@ export function createNpcLifeEngine(host) {
             parsed = tryParse.data;
             break;
           }
-          if (attempt === 2) {
+          if (attempt < jsonMaxAttempts) {
+            try {
+              await sleepAbortable(600, turnAbortCtrl?.signal || null);
+            } catch {
+              return restoreCleanStateOnAbort(floorId);
+            }
+          } else {
             const rawPreview = String(lastRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
             lastParseError = `${tryParse.error || "JSON 解析失败"}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`;
             recordDiagnostic({
@@ -3101,7 +3230,10 @@ export function createNpcLifeEngine(host) {
               includeAllTracked: true,
               maxCandidates: pot2MaxCap
             }).filter((n) => pot2Eligible.includes(n));
-            const personaRefs = collectOffstagePersonaRefs(wbRes.rawEntries, charCardInfo, effectiveInScene);
+            const personaRefs = collectOffstagePersonaRefs(wbRes.rawEntries, charCardInfo, effectiveInScene, {
+              sourceState: workingState,
+              includeMinor: true
+            });
             const pot2Res = await runBackstageArbiter(host, workingState, settings, {
               inSceneNames: effectiveInScene,
               floorId,
@@ -3119,6 +3251,7 @@ export function createNpcLifeEngine(host) {
               timeGapMin: postGap.minutes,
               explicitTimeGap: postGap.explicit,
               playerName: playerInfo.name || "",
+              directionBlock: isDreamTurn ? "" : buildDirectionSubApiBlock(workingState),
               gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
                 npcs: workingState.npcs,
                 activeBatchNames: pot2Batch,
@@ -3134,7 +3267,9 @@ export function createNpcLifeEngine(host) {
           }
         } else if (willAutoArbiter) {
           if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
-          const personaRefs = collectOffstagePersonaRefs(wbRes.rawEntries, charCardInfo, effectiveInScene);
+          const personaRefs = collectOffstagePersonaRefs(wbRes.rawEntries, charCardInfo, effectiveInScene, {
+            sourceState: workingState
+          });
           const arbRes = await runBackstageArbiter(host, workingState, settings, {
             inSceneNames: effectiveInScene,
             floorId,
@@ -3147,6 +3282,7 @@ export function createNpcLifeEngine(host) {
             timeGapMin: postGap.minutes,
             explicitTimeGap: postGap.explicit,
             playerName: playerInfo.name || "",
+            directionBlock: isDreamTurn ? "" : buildDirectionSubApiBlock(workingState),
             gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
               npcs: workingState.npcs,
               activeBatchNames: arbiterTargets,
@@ -3159,20 +3295,7 @@ export function createNpcLifeEngine(host) {
           }
         }
 
-        // Optional legacy per-NPC isolated profiling (runs post-reply inside runUpdateTurn so it obeys autoUpdate, never blocks input or repeats on swipe, and saves into 10-floor snapshots)
-        const isoMode = settings.livingWorld?.isolatedMode || (settings.livingWorld?.isolatedNpcCalls ? "all" : "off");
-        if (!coreOnly && !isDualPot && !willAutoArbiter && settings.livingWorld?.enabled !== false && isoMode !== "off") {
-          if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
-          await runIsolatedNpcUpdates(host, workingState, settings, latestClean, {
-            budget,
-            signal: turnAbortCtrl?.signal || null,
-            currentFloor: floorId,
-            mode: isoMode
-          });
-          if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
-        }
-
-        // Diffuse rumors & refresh queue ONCE after both main update and arbiter/isolated finish
+        // Diffuse rumors & refresh queue ONCE after both main update and arbiter finish
         if (!isDreamTurn) {
           diffuseRumorsLocal(workingState, floorId, {
             timeGapMin: postGap.minutes,
@@ -3400,7 +3523,10 @@ export function createNpcLifeEngine(host) {
       latestWorldPulse = null;
       lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
       const cached = entry.byHash[targetHash];
-      chatState = saveFloorSnapshot(host, restoreStateFromSnap(chatState, cached.snap, targetFloor), targetFloor);
+      const savedManualEdits = captureFloorManualEdits(chatState, targetFloor);
+      const restored = restoreStateFromSnap(chatState, cached.snap, targetFloor);
+      reapplyFloorManualEdits(restored, savedManualEdits);
+      chatState = saveFloorSnapshot(host, restored, targetFloor);
       await syncAfterStateRestore(-1);
       return {
         rolledBack: true,
@@ -3552,6 +3678,8 @@ export function createNpcLifeEngine(host) {
     addNpcHabit,
     lockNpcHabit,
     deleteNpcHabit,
+    clearNpcMaskState,
+    updateNpcPrivateMask,
     reviveNpc,
     clearCurrentChat,
     importChatState,
@@ -3588,7 +3716,9 @@ export function createNpcLifeEngine(host) {
           : detectLikelyInSceneNpcs(narrative, chatState);
       const charCardInfo = host.chat.getCharacterCardInfo?.() || null;
       const wb = await readRelevantWorldbook(host, settings, "", inScene, Object.keys(chatState.npcs));
-      const personaRefs = collectOffstagePersonaRefs(wb.rawEntries, charCardInfo, inScene);
+      const personaRefs = collectOffstagePersonaRefs(wb.rawEntries, charCardInfo, inScene, {
+        sourceState: chatState
+      });
       const offstageTargets = selectArbiterOffstageCandidates(chatState, inScene);
       const res = await runBackstageArbiter(host, chatState, settings, {
         inSceneNames: inScene,
@@ -3597,6 +3727,7 @@ export function createNpcLifeEngine(host) {
         bypassBudget: true,
         personaRefs,
         playerName: host.chat.getPlayerInfo?.().name || "",
+        directionBlock: buildDirectionSubApiBlock(chatState),
         gmContextBlock: formatGmSubApiContextBlock(resolveActiveGmSnap(), {
           npcs: chatState.npcs,
           activeBatchNames: offstageTargets,

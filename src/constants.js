@@ -31,8 +31,15 @@ export const MAX_RELATIONS = 30;
 export const MAX_SUBJECTIVE_NOTES = 4;
 export const MAX_NPC_CIRCLES = 2;
 export const MAX_NPC_HABITS = 3;
-export const HABIT_STAGES = ["seed", "forming", "formed"];
+export const HABIT_STAGES = ["seed", "forming", "wavering", "formed"];
 export const HABIT_SOURCES = ["worldbook", "prose", "panel"];
+export const TRAIT_EVOLUTION_PACES = ["slow", "standard", "fast"];
+export const INTIMACY_PACES = ["restrained", "normal", "active"];
+export const INTIMACY_PACE_MULT = { restrained: 0.7, normal: 1.0, active: 1.4 };
+export const MASK_VISIBILITIES = ["open", "blindspot", "private"];
+export const MASK_INHIBITION_GATES = ["private", "blindspot", "open"];
+export const TENSION_SIGNALS = ["none", "mild", "strong", "opportunity", "cooldown", "rejected", "released"];
+export const BOUNDARY_FEEDBACKS = ["unnoticed", "condoned", "reprimanded"];
 
 export const WORLD_FLAVOR_DEFS = [
   {
@@ -122,7 +129,6 @@ export const NPC_ACTIVITY_MODES = ["坐镇幕后", "一线奔走", "受制/边�
 export const ARBITER_MODES = ["off", "auto", "slow"];
 export const CLOCK_FACTIONS = ["正义", "中立", "反派"];
 export const REASONING_EFFORT_LEVELS = ["default", "off", "low", "medium", "high", "max"];
-export const ISOLATED_MODES = ["off", "core", "all"];
 export const WORLD_EVENT_STAGES = ["萌芽", "发酵", "高潮", "尾声"];
 export const WORLD_EVENT_VISIBILITIES = ["暗流", "传闻", "公开"];
 export const WORLD_EVENT_PACES = ["calm", "normal", "lively"];
@@ -217,7 +223,8 @@ export function createDefaultSettings() {
       reasoningEffort: "default",
       extraBody: "",
       maxTokens: 4096,
-      timeoutSec: 180
+      timeoutSec: 180,
+      apiRetryCount: 1
     },
 
     // Prompt & custom segments
@@ -242,7 +249,6 @@ export function createDefaultSettings() {
     livingWorld: {
       enabled: true,
       worldTrendsEnabled: true,
-      worldEventsEnabled: true,
       worldEventPace: "normal", // "calm" | "normal" | "lively"
       maxActiveWorldEvents: 3, // 1..5 active auto-created/tracked world events
       secretScriptEnabled: true, // Inject in-scene NPCs' hidden plans as actor subtext (max 3, Show Don't Tell)
@@ -256,9 +262,6 @@ export function createDefaultSettings() {
       worldFriction: "gentle", // "gentle" | "realistic" | "hardcore"
       playerRole: "auto", // "auto" | "villain"
       proseSurfacingEnabled: true,
-      isolatedMode: "off", // "off" | "core" | "all"
-      isolatedNpcCalls: false,
-      isolatedMaxNpcs: 3,
       fateClocks: true,
       autoCreateClocksFromProse: true,
       maxDynamicWorldClocks: 1, // 0..5 active dynamic world clocks; main clocks remain unlimited
@@ -271,7 +274,10 @@ export function createDefaultSettings() {
       subjectiveMemoryEnabled: true, // Core/normal 1st-person subjective diary + stance re-eval
       naturalLeaveEnabled: true, // Natural leave rhythm after long stay + return-with-traces
       echoesEnabled: true, // Delayed consequences (world) & triggerable psychological imprints (NPC)
-      detailStatusFields: false // Default OFF: prevents sub-API from inventing outfit/stamina/routine conflicts with card status bars
+      detailStatusFields: false, // Default OFF: prevents sub-API from inventing outfit/stamina/routine conflicts with card status bars
+      traitEvolutionPace: "standard", // "slow" | "standard" | "fast"
+      privateFacetEnabled: true, // Dynamic Mask Modulator: private facet & active intimacy
+      intimacyPace: "normal" // "restrained" | "normal" | "active" (0.7 / 1.0 / 1.4)
     },
 
     // Cost control & token slimming
@@ -301,7 +307,7 @@ export function createEmptyChatState() {
     lastUpdateAt: 0,
     npcs: {}, // { [name]: NpcCard }
     world: {
-      ledger: { knows: [], events: [] },
+      ledger: { knows: [] },
       rumors: [],
       queue: [],
       trends: [], // [{ id, title, location, content, stage, visibility, scope, origin, involvedNpcs, fallout, status, stageRounds, lastStageFloor, createdFloor, settledFloor, storyTime, createdAt }]
@@ -382,6 +388,9 @@ export function createBlankNpcCard(overrides = {}) {
     主观小记: [],
     圈子: [],
     habits: [],
+    scenePressure: null,
+    relationalStance: null,
+    privateMask: null,
     "衣物/随身物": "",
     "伤势/体力": "",
     ...overrides

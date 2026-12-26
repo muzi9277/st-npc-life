@@ -293,9 +293,7 @@ export function formatWorldbookEntry(chatState, settings, opts = {}) {
     }
     if (evolvedLines.length) {
       headerLines.push("");
-      headerLines.push(
-        "【现状演化特质（覆写初设优先）】以下角色已经历真实成长与习惯定型，凡与初始世界书/角色卡人设参考或旧身份锚点冲突之处，一律以本段已成型演化特质为准，严禁强行拉回初始人设："
-      );
+      headerLines.push("【现状演化特质（以已成型为准）】");
       headerLines.push(...evolvedLines);
     }
   }

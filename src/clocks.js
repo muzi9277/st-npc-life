@@ -158,6 +158,8 @@ export function createClock(input = {}) {
     status: String(input.status || "active"), // "active" | "paused" | "triggered" | "resolved"
     revealed: Boolean(input.revealed),
     triggerDetail: String(input.triggerDetail || "").trim(),
+    triggeredFloor: Number.isSafeInteger(Number(input.triggeredFloor)) ? Number(input.triggeredFloor) : -1,
+    revealedFloor: Number.isSafeInteger(Number(input.revealedFloor)) ? Number(input.revealedFloor) : -1,
     sourceHash: String(input.sourceHash || ""),
     createdAt: Number(input.createdAt) || Date.now()
   };
@@ -603,6 +605,7 @@ export function buildClockMainDirectives(chatState, opts = {}) {
     if (hasTrendCopy) return false;
     const trFl = c.triggeredFloor != null && c.triggeredFloor !== "" ? Number(c.triggeredFloor) : NaN;
     if (Number.isSafeInteger(trFl) && trFl >= 0 && safeFloor >= 0 && safeFloor - trFl > 5) return false;
+    if ((!Number.isSafeInteger(trFl) || trFl < 0) && c.revealed === true && safeFloor >= 8) return false;
     return true;
   });
   if (triggeredWorldClocks.length) {
