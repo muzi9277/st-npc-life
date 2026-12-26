@@ -517,6 +517,33 @@ export function createHostAdapter(overrides = {}) {
         } catch {}
       }
       return str;
+    },
+
+    getExternalExtensionPrompts(excludeIds = []) {
+      const st = getST();
+      const map = st?.extension_prompts;
+      if (!map || typeof map !== "object") return [];
+      const blocked = new Set([
+        KEYS.PROMPT_INJECT_ID,
+        KEYS.STAGE_INJECT_ID,
+        ...(Array.isArray(excludeIds) ? excludeIds.map((x) => String(x || "").trim()).filter(Boolean) : [])
+      ]);
+      const out = [];
+      for (const [id, raw] of Object.entries(map)) {
+        const cleanId = String(id || "").trim();
+        if (!cleanId || blocked.has(cleanId)) continue;
+        if (/^npc_?life/i.test(cleanId)) continue;
+        const val =
+          typeof raw === "string"
+            ? raw
+            : raw && typeof raw === "object"
+              ? String(raw.value ?? raw.content ?? "")
+              : "";
+        const trimmed = val.trim();
+        if (!trimmed) continue;
+        out.push({ id: cleanId, value: trimmed });
+      }
+      return out;
     }
   };
 

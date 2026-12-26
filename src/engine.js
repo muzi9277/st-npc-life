@@ -73,6 +73,7 @@ import {
   upsertWorldTrend
 } from "./livingWorld.js";
 import {
+  buildStateSnapPayload,
   clearRollGuard,
   ensureFloorPreSnap,
   getFloorRollEntry,
@@ -93,6 +94,12 @@ import {
   saveSettings,
   syncManualMutationToSnapshots
 } from "./storage.js";
+import {
+  applyColdStartProposalToState,
+  computeCatchUpStatus,
+  runColdStartExtract,
+  runIncrementalCatchUp as execIncrementalCatchUp
+} from "./catchUp.js";
 import {
   attachPersonaRefSmart,
   cleanReplyText,
@@ -1400,6 +1407,7 @@ export function createNpcLifeEngine(host) {
   let latestWorldPulse = null;
   let lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
   let gmBridgeSnap = null;
+  let lastCatchUpUndo = null;
 
   const resolveActiveGmSnap = () => {
     const curChatId = String(host.chat.currentChatId?.() || "").trim();
@@ -1486,6 +1494,7 @@ export function createNpcLifeEngine(host) {
     abortCurrentUpdate();
     latestWorldPulse = null;
     gmBridgeSnap = null;
+    lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     chatState = loadChatState(host);
     emitChange();
@@ -1771,7 +1780,7 @@ export function createNpcLifeEngine(host) {
   };
 
   const MANUAL_EDIT_TRACK_FIELDS = [
-    "playerDirective", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
+    "playerDirective", "aliases", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
     "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点", "habits",
     "scenePressure", "relationalStance", "privateMask"
   ];
@@ -2444,6 +2453,7 @@ export function createNpcLifeEngine(host) {
     abortCurrentUpdate();
     latestWorldPulse = null;
     gmBridgeSnap = null;
+    lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];
@@ -2466,6 +2476,7 @@ export function createNpcLifeEngine(host) {
     }
     bumpChatEpoch();
     abortCurrentUpdate();
+    lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];
@@ -3468,6 +3479,7 @@ export function createNpcLifeEngine(host) {
     pendingStageTrack = null;
     latestWorldPulse = null;
     gmBridgeSnap = null;
+    lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     if (fl < 0) return { rolledBack: false, floor: chatState.lastProcessedFloor, state: chatState };
 
@@ -3546,6 +3558,7 @@ export function createNpcLifeEngine(host) {
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];
     pendingStageTrack = null;
+    lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     const targetMax = maxValidFloor != null ? Number(maxValidFloor) : host.chat.lastMessageId();
     const deletedFloor = targetMax + 1;
@@ -3639,6 +3652,162 @@ export function createNpcLifeEngine(host) {
     };
   };
 
+  // --- Unified Catch-Up & Cold-Start Methods ---
+  const getCatchUpStatus = () => {
+    const msgs = host.chat.getMessages ? host.chat.getMessages(0) : [];
+    return computeCatchUpStatus(chatState, msgs);
+  };
+
+  const runColdStartCatchUp = async ({ onProgress = null, chunkSize = 25, chunkDelayMs = 350 } = {}) => {
+    if (runningUpdate) {
+      return { ok: false, skipped: true, reason: "后台正在执行更新，请稍后再试" };
+    }
+    const startChatId = host.chat.currentChatId();
+    const startEpoch = chatEpoch;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    activeAbortController = ctrl;
+    runningUpdateForce = true;
+
+    runningUpdate = (async () => {
+      try {
+        const res = await runColdStartExtract(host, chatState, settings, {
+          signal: ctrl?.signal,
+          onProgress,
+          chunkSize,
+          chunkDelayMs
+        });
+        if (host.chat.currentChatId() !== startChatId || chatEpoch !== startEpoch) {
+          return { ok: false, skipped: true, reason: "聊天已切换，已丢弃过期初始化结果" };
+        }
+        return res;
+      } finally {
+        if (activeAbortController === ctrl) activeAbortController = null;
+        runningUpdate = null;
+        runningUpdateForce = false;
+        emitChange();
+      }
+    })();
+
+    emitChange();
+    return runningUpdate;
+  };
+
+  const commitColdStartCatchUp = async (proposal, selection = {}) => {
+    if (!proposal || !proposal.ok) return { ok: false, error: "无效的初始化提案" };
+    const preSnap = buildStateSnapPayload(chatState, chatState.lastProcessedFloor ?? -1);
+    const prevSnapshotFloors = Array.isArray(chatState.snapshotFloors) ? [...chatState.snapshotFloors] : [];
+    const targetFloor = Number.isSafeInteger(Number(proposal.targetFloor)) ? Number(proposal.targetFloor) : -1;
+    if (targetFloor >= 0) {
+      ensureFloorPreSnap(host, targetFloor, chatState);
+    }
+    const nextState = structuredClone(normalizeChatState(chatState));
+    const applied = applyColdStartProposalToState(nextState, proposal, selection);
+    lastCatchUpUndo = {
+      mode: "cold_start",
+      preSnap,
+      prevSnapshotFloors,
+      targetFloor,
+      at: Date.now()
+    };
+    chatState = targetFloor >= 0 ? saveFloorSnapshot(host, nextState, targetFloor) : saveChatState(host, nextState);
+    if (targetFloor >= 0 && proposal.targetHash) {
+      recordFloorHashSnap(host, targetFloor, proposal.targetHash, proposal.targetSwipe ?? 0, chatState);
+    }
+    lastUpdateStatus = { state: "ok", floorId: targetFloor, error: "", at: Date.now() };
+    await persistState(null, true);
+    return { ok: true, ...applied, targetFloor };
+  };
+
+  const runIncrementalCatchUp = async ({ onProgress = null, sliceSize = 20, sliceDelayMs = 350 } = {}) => {
+    if (runningUpdate) {
+      return { ok: false, skipped: true, reason: "后台正在执行更新，请稍后再试" };
+    }
+    const startChatId = host.chat.currentChatId();
+    const startEpoch = chatEpoch;
+    const preSnap = buildStateSnapPayload(chatState, chatState.lastProcessedFloor ?? -1);
+    const prevSnapshotFloors = Array.isArray(chatState.snapshotFloors) ? [...chatState.snapshotFloors] : [];
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    activeAbortController = ctrl;
+    runningUpdateForce = true;
+
+    runningUpdate = (async () => {
+      try {
+        const res = await execIncrementalCatchUp(host, chatState, settings, {
+          signal: ctrl?.signal,
+          onProgress,
+          sliceSize,
+          sliceDelayMs
+        });
+        if (host.chat.currentChatId() !== startChatId || chatEpoch !== startEpoch) {
+          return { ok: false, skipped: true, reason: "聊天已切换，已丢弃过期追平结果" };
+        }
+        if (res.aborted || !res.ok || !res.nextState) {
+          return res;
+        }
+        const targetFloor = Number.isSafeInteger(Number(res.targetFloor)) ? Number(res.targetFloor) : -1;
+        if (targetFloor >= 0) {
+          ensureFloorPreSnap(host, targetFloor, chatState);
+        }
+        lastCatchUpUndo = {
+          mode: "incremental",
+          preSnap,
+          prevSnapshotFloors,
+          targetFloor,
+          at: Date.now()
+        };
+        const merged = normalizeChatState(res.nextState);
+        merged.snapshotFloors = [...prevSnapshotFloors];
+        chatState = targetFloor >= 0 ? saveFloorSnapshot(host, merged, targetFloor) : saveChatState(host, merged);
+        if (targetFloor >= 0 && res.targetHash) {
+          recordFloorHashSnap(host, targetFloor, res.targetHash, res.targetSwipe ?? 0, chatState);
+        }
+        lastUpdateStatus = { state: "ok", floorId: targetFloor, error: "", at: Date.now() };
+        await persistState(null, true);
+        return {
+          ok: true,
+          mode: "incremental",
+          behindCount: res.behindCount,
+          sliceCount: res.sliceCount,
+          updatedCount: res.updatedCount,
+          addedCount: res.addedCount,
+          updatedNames: res.updatedNames,
+          addedNames: res.addedNames,
+          targetFloor,
+          tokens: res.tokens || 0
+        };
+      } finally {
+        if (activeAbortController === ctrl) activeAbortController = null;
+        runningUpdate = null;
+        runningUpdateForce = false;
+        emitChange();
+      }
+    })();
+
+    emitChange();
+    return runningUpdate;
+  };
+
+  const undoLastCatchUp = async () => {
+    if (!lastCatchUpUndo?.preSnap) return { ok: false, reason: "没有可撤回的追平记录" };
+    const { preSnap, prevSnapshotFloors, targetFloor, mode } = lastCatchUpUndo;
+    lastCatchUpUndo = null;
+    if (targetFloor >= 0 && !prevSnapshotFloors.includes(targetFloor)) {
+      host.storage.deleteMessageMeta?.(targetFloor, KEYS.FLOOR_SNAP);
+    }
+    const maxRestoreFloor = Number.isSafeInteger(Number(preSnap.lastProcessedFloor))
+      ? Number(preSnap.lastProcessedFloor)
+      : -1;
+    const restored = restoreStateFromSnap(chatState, preSnap, maxRestoreFloor);
+    restored.snapshotFloors = Array.isArray(prevSnapshotFloors) ? [...prevSnapshotFloors] : [];
+    chatState = saveChatState(host, restored);
+    pruneRollGuardAfterFloor(host, maxRestoreFloor);
+    lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
+    await syncAfterStateRestore(-1);
+    return { ok: true, mode, restoredFloor: chatState.lastProcessedFloor };
+  };
+
+  const canUndoLastCatchUp = () => Boolean(lastCatchUpUndo?.preSnap);
+
   return {
     getSettings: () => settings,
     getChatState: () => chatState,
@@ -3646,6 +3815,12 @@ export function createNpcLifeEngine(host) {
     getPublicSnapshot,
     getBridgeSnapshot,
     setGmBridgeSnapshot,
+    getCatchUpStatus,
+    runColdStartCatchUp,
+    commitColdStartCatchUp,
+    runIncrementalCatchUp,
+    undoLastCatchUp,
+    canUndoLastCatchUp,
     isBusy: () => Boolean(runningUpdate),
     subscribe(fn) {
       listeners.add(fn);

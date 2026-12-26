@@ -420,7 +420,9 @@ export function sanitizeNpcCard(name, raw = {}) {
   const extraAliases = [];
   if (src["曾用名"]) extraAliases.push(String(src["曾用名"]));
   if (Array.isArray(src.aliases)) extraAliases.push(...src.aliases);
+  else if (typeof src.aliases === "string" && src.aliases.trim()) extraAliases.push(src.aliases);
   if (Array.isArray(src["别名"])) extraAliases.push(...src["别名"]);
+  else if (typeof src["别名"] === "string" && src["别名"].trim()) extraAliases.push(src["别名"]);
   card.aliases = normalizeAliases(extraAliases, name);
   card.tracked = src.tracked !== false;
   const rawTier = String(src.tier || "").trim();

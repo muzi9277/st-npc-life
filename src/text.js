@@ -27,9 +27,9 @@ export function estimateTokens(input) {
 export function normalizeAliases(aliases, formalName = "") {
   const formal = String(formalName || "").trim();
   const raw = Array.isArray(aliases)
-    ? aliases
+    ? aliases.flatMap((s) => (typeof s === "string" ? s.split(/[、,，;；/|\n]+/) : [s]))
     : String(aliases || "")
-        .split(/[、,，/|\n]+/)
+        .split(/[、,，;；/|\n]+/)
         .map((s) => s.trim());
   const seen = new Set();
   const out = [];

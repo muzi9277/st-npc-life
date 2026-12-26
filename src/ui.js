@@ -182,6 +182,7 @@ export function mountUi(host, engine) {
   let updatePrompt = null;
   let updateCheckInFlight = false;
   let sessionDismissedUpdate = false;
+  let catchUpModal = null;
   const persistedOpenDetails = new Set();
   let theme = readJsonLS(THEME_KEY, "dark") === "light" ? "light" : "dark";
 
@@ -659,6 +660,9 @@ export function mountUi(host, engine) {
     if (updatePrompt && updatePrompt.stage !== "updating") {
       updatePrompt = null;
     }
+    if (catchUpModal && !catchUpModal.committing) {
+      catchUpModal = null;
+    }
     if (noticeTimer) {
       clearTimeout(noticeTimer);
       noticeTimer = null;
@@ -704,8 +708,11 @@ export function mountUi(host, engine) {
     const isEngineRunning = Boolean(engine.isBusy?.());
     const isAnyBusy = Boolean(busyText) || isEngineRunning;
     const sync = engine.getUpdateSyncStatus?.();
+    const cu = engine.getCatchUpStatus?.() || { mode: "manual", behindCount: 1 };
     let syncBadgeHtml = "";
-    if (!isEngineRunning && sync && sync.latestAssistantFloor >= 0) {
+    if (isEngineRunning && busyText) {
+      syncBadgeHtml = ` · <span class="nl4-sync-outdated">⏳ ${esc(busyText)}</span>`;
+    } else if (!isEngineRunning && sync && sync.latestAssistantFloor >= 0) {
       if (sync.hasError) {
         syncBadgeHtml = ` · <span class="nl4-sync-error" title="${esc(sync.error || "更新失败")}">🔴 #${esc(sync.latestAssistantFloor)}失败</span>`;
       } else if (sync.state === "outdated") {
@@ -713,6 +720,18 @@ export function mountUi(host, engine) {
       } else if (sync.state === "ok") {
         syncBadgeHtml = ` · <span class="nl4-sync-ok" title="已同步至最新第 ${esc(sync.latestAssistantFloor)} 楼">✅ #${esc(sync.latestAssistantFloor)}已更</span>`;
       }
+    }
+    let primaryBtnHtml = "";
+    if (isEngineRunning) {
+      primaryBtnHtml = `<button type="button" class="nl4-btn nl4-btn-danger ${isMob ? "nl4-btn-sm" : ""}" data-act="stop-update" title="立即终止正在运行的更新或追平（下轮会自动补齐）">${isMob ? "⏹ 停止" : "⏹ 停止更新"}</button>`;
+    } else if (cu.mode === "cold_start") {
+      primaryBtnHtml = `<button type="button" class="nl4-btn nl4-btn-catchup ${isMob ? "nl4-btn-sm" : ""}" data-act="run-catchup-cold" title="老存档中途空降：零剧透真值探针 + 自动建档确认单" ${isAnyBusy ? "disabled" : ""}>${isMob ? "追平初始化" : "追平剧情 (中途初始化)"}</button>`;
+    } else if (cu.mode === "incremental") {
+      primaryBtnHtml = `<button type="button" class="nl4-btn nl4-btn-catchup ${isMob ? "nl4-btn-sm" : ""}" data-act="run-catchup-inc" title="严格不读旧世界书，仅用漏更楼层非破坏性追平至最新" ${isAnyBusy ? "disabled" : ""}>${isMob ? `追平(+${esc(cu.behindCount)}楼)` : `追平剧情 (+${esc(cu.behindCount)}楼)`}</button>`;
+    } else if (cu.mode === "synced") {
+      primaryBtnHtml = `<button type="button" class="nl4-btn nl4-btn-synced ${isMob ? "nl4-btn-sm" : ""}" disabled title="当前已同步至最新楼层">已同步</button>`;
+    } else {
+      primaryBtnHtml = `<button type="button" class="nl4-btn nl4-btn-primary ${isMob ? "nl4-btn-sm" : ""}" data-act="run-now" ${isAnyBusy ? "disabled" : ""}>${isMob ? "更新" : "手动更新"}</button>`;
     }
     return `
       <div class="nl4-topbar" title="按住标题栏自由拖动，双击居中复位">
@@ -724,11 +743,7 @@ export function mountUi(host, engine) {
           </div>
         </div>
         <div class="nl4-top-actions">
-          ${
-            isEngineRunning
-              ? `<button type="button" class="nl4-btn nl4-btn-danger ${isMob ? "nl4-btn-sm" : ""}" data-act="stop-update" title="立即终止正在运行的更新（下轮更新会自动连同本楼一起补齐）">${isMob ? "⏹ 停止" : "⏹ 停止更新"}</button>`
-              : `<button type="button" class="nl4-btn nl4-btn-primary ${isMob ? "nl4-btn-sm" : ""}" data-act="run-now" ${isAnyBusy ? "disabled" : ""}>${isMob ? "更新" : "立即更新"}</button>`
-          }
+          ${primaryBtnHtml}
           <button type="button" class="nl4-btn nl4-btn-sm" data-act="run-core" title="只更新标为 ⭐ 核心的角色" ${isAnyBusy ? "disabled" : ""}>
             ${isMob ? "仅核心" : "⭐ 仅更核心"}
           </button>
@@ -1093,10 +1108,110 @@ export function mountUi(host, engine) {
     });
   };
 
-  const renderNoticeHtml = () =>
-    panelNotice
-      ? `<div id="nl4-panel-notice" class="nl4-notice nl4-notice-${esc(panelNotice.type)}" data-act="dismiss-notice" title="点击关闭提示">${esc(panelNotice.text)}</div>`
+  const renderNoticeHtml = () => {
+    if (!panelNotice) return "";
+    const actHtml = panelNotice.action
+      ? ` <button type="button" class="nl4-notice-act" data-act="${esc(panelNotice.action.act)}">${esc(panelNotice.action.label)}</button>`
       : "";
+    return `<div id="nl4-panel-notice" class="nl4-notice nl4-notice-${esc(panelNotice.type)}" data-act="dismiss-notice" title="点击关闭提示"><span>${esc(panelNotice.text)}</span>${actHtml}</div>`;
+  };
+
+  const renderCatchUpModalHtml = () => {
+    if (!catchUpModal?.proposal) return "";
+    const p = catchUpModal.proposal;
+    const chars = Array.isArray(p.characters) ? p.characters : [];
+    const dorms = Array.isArray(p.dormantCandidates) ? p.dormantCandidates : [];
+    const selApp = catchUpModal.selectedAppeared || new Set();
+    const selDorm = catchUpModal.selectedDormant || new Set();
+    const srcParts = [];
+    if (p.usedMapReduce) srcParts.push(`裸奔分片速读 ${p.chunkCount || 1} 片`);
+    if (p.verifiedWbCount > 0) srcParts.push(`已验证世界书 ${p.verifiedWbCount} 条`);
+    if (p.externalPromptCount > 0) srcParts.push(`外部提示词 ${p.externalPromptCount} 槽`);
+    if (!srcParts.length) srcParts.push("纯正文直接初始化");
+    if (p.targetFloor >= 0) srcParts.push(`至 #${p.targetFloor} 楼`);
+
+    const appearedRows = chars.length
+      ? chars
+          .map((ch) => {
+            const checked = selApp.has(ch.name) ? "checked" : "";
+            const presenceBadge = ch.isPresent
+              ? `<span class="nl4-badge nl4-badge-scene">在场</span>`
+              : `<span class="nl4-badge">离场</span>`;
+            const stanceBadge = ch.stance ? `<span class="nl4-badge">${esc(ch.stance)}</span>` : "";
+            const bondBadge = ch.bondKind ? `<span class="nl4-badge">${esc(ch.bondKind)}</span>` : "";
+            return `
+              <label class="nl4-catchup-row">
+                <input type="checkbox" data-catchup-appeared="${esc(ch.name)}" ${checked}>
+                <div class="nl4-catchup-info">
+                  <div class="nl4-catchup-head">
+                    <b>${esc(ch.name)}</b>
+                    ${presenceBadge}
+                    ${stanceBadge}
+                    ${bondBadge}
+                  </div>
+                  ${ch.summary ? `<div class="nl4-catchup-desc">${esc(ch.summary)}</div>` : ""}
+                </div>
+              </label>`;
+          })
+          .join("")
+      : `<div class="nl4-muted" style="padding:8px 2px">未识别到已登场的具名角色。</div>`;
+
+    const dormantSection = dorms.length
+      ? `
+        <details class="nl4-catchup-dormant" data-details-id="catchup-dormant">
+          <summary>发现 ${esc(dorms.length)} 位未登场的设定角色（已防剧透隔离，默认不勾选）</summary>
+          <div class="nl4-catchup-dormant-note">勾选后将强制锁死为「未照面 / 幕后潜伏」（离场、中立），仅允许幕后演进，禁止空降当前现场。</div>
+          <div class="nl4-catchup-list">
+            ${dorms
+              .map((d) => {
+                const checked = selDorm.has(d.id) ? "checked" : "";
+                return `
+                  <label class="nl4-catchup-row">
+                    <input type="checkbox" data-catchup-dormant="${esc(d.id)}" ${checked}>
+                    <div class="nl4-catchup-info">
+                      <div class="nl4-catchup-head">
+                        <b>${esc(d.name)}</b>
+                        <span class="nl4-badge">未照面 / 幕后潜伏</span>
+                      </div>
+                      ${d.summary ? `<div class="nl4-catchup-desc">${esc(d.summary)}</div>` : ""}
+                    </div>
+                  </label>`;
+              })
+              .join("")}
+          </div>
+        </details>`
+      : "";
+
+    const totalPicked = selApp.size + selDorm.size;
+    return `
+      <div class="nl4-modal-backdrop" role="dialog" aria-modal="true" aria-label="角色入库确认单">
+        <div class="nl4-catchup-modal">
+          <div class="nl4-update-modal-head">
+            <span>📋 角色入库确认单</span>
+            <button type="button" class="nl4-modal-close" data-act="catchup-cancel" aria-label="取消">✕</button>
+          </div>
+          <div class="nl4-catchup-meta">
+            <div>${esc(srcParts.join(" · "))}${p.tokens ? ` · 约 ${esc(p.tokens)} Token` : ""}</div>
+            ${p.sceneSnapshot ? `<div class="nl4-catchup-scene">当前现场：${esc(p.sceneSnapshot)}</div>` : ""}
+          </div>
+          <div class="nl4-catchup-toolbar">
+            <span>已登场角色（${esc(selApp.size)} / ${esc(chars.length)}）</span>
+            <div class="nl4-row-gap">
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="catchup-select-all">全选</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="catchup-select-none">全不选</button>
+            </div>
+          </div>
+          <div class="nl4-catchup-list">${appearedRows}</div>
+          ${dormantSection}
+          <div class="nl4-update-modal-actions">
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="catchup-cancel" ${catchUpModal.committing ? "disabled" : ""}>取消</button>
+            <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="catchup-confirm" ${catchUpModal.committing ? "disabled" : ""}>
+              ${catchUpModal.committing ? "写入中…" : `确认写入 (${esc(totalPicked)} 人)`}
+            </button>
+          </div>
+        </div>
+      </div>`;
+  };
 
   const renderUpdateModalHtml = () => {
     if (!updatePrompt) return "";
@@ -1164,12 +1279,13 @@ export function mountUi(host, engine) {
       </div>`;
   };
 
-  const notify = (type, msg) => {
+  const notify = (type, msg, opts = {}) => {
     const text = String(msg || "");
     if (!text) return;
     host.toast?.[type]?.(text);
     if (!isOpen) return;
-    panelNotice = { type: type || "info", text };
+    const action = opts?.action && opts.action.label && opts.action.act ? { label: String(opts.action.label), act: String(opts.action.act) } : null;
+    panelNotice = { type: type || "info", text, action };
     let noticeEl = panel.querySelector("#nl4-panel-notice");
     if (!noticeEl) {
       noticeEl = document.createElement("div");
@@ -1179,13 +1295,20 @@ export function mountUi(host, engine) {
       panel.appendChild(noticeEl);
     }
     noticeEl.className = `nl4-notice nl4-notice-${panelNotice.type}`;
-    noticeEl.textContent = text;
+    noticeEl.innerHTML = action
+      ? `<span>${esc(text)}</span> <button type="button" class="nl4-notice-act" data-act="${esc(action.act)}">${esc(action.label)}</button>`
+      : esc(text);
     if (noticeTimer) clearTimeout(noticeTimer);
+    const waitMs = Number.isFinite(Number(opts?.durationMs))
+      ? Math.max(1500, Number(opts.durationMs))
+      : action
+        ? 9000
+        : 4500;
     noticeTimer = setTimeout(() => {
       noticeTimer = null;
       panelNotice = null;
       panel.querySelector("#nl4-panel-notice")?.remove();
-    }, 4500);
+    }, waitMs);
   };
 
   const isEditingEntry = (kind, id) =>
@@ -3228,7 +3351,8 @@ export function mountUi(host, engine) {
       renderRightBookTabs(chatState) +
       `<div class="nl4-resize" title="拖拽缩放窗口"></div>` +
       renderNoticeHtml() +
-      renderUpdateModalHtml();
+      renderUpdateModalHtml() +
+      renderCatchUpModalHtml();
 
     for (const d of panel.querySelectorAll("details[data-details-id]")) {
       const did = d.dataset?.detailsId;
@@ -3377,6 +3501,127 @@ export function mountUi(host, engine) {
       return;
     }
 
+    if (act === "run-catchup-cold") {
+      flushApiInputs();
+      busyText = "分析存档中…";
+      render();
+      try {
+        const res = await engine.runColdStartCatchUp({
+          onProgress: (p) => {
+            busyText = p?.label || "分析存档中…";
+            const sub = panel.querySelector(".nl4-subtitle");
+            if (sub) {
+              sub.textContent = `v${VERSION} · ⏳ ${busyText}`;
+            }
+          }
+        });
+        if (res?.aborted) {
+          // Stopped notice already shown
+        } else if (res?.ok) {
+          catchUpModal = {
+            proposal: res,
+            selectedAppeared: new Set((res.characters || []).map((c) => c.name)),
+            selectedDormant: new Set(),
+            committing: false
+          };
+        } else {
+          notify("warn", res?.error || res?.reason || "初始化分析失败");
+        }
+      } finally {
+        busyText = "";
+        render();
+      }
+      return;
+    }
+
+    if (act === "run-catchup-inc") {
+      flushApiInputs();
+      busyText = "增量追平中…";
+      render();
+      try {
+        const res = await engine.runIncrementalCatchUp({
+          onProgress: (p) => {
+            busyText = p?.label || "增量追平中…";
+            const sub = panel.querySelector(".nl4-subtitle");
+            if (sub) {
+              sub.textContent = `v${VERSION} · ⏳ ${busyText}`;
+            }
+          }
+        });
+        if (res?.aborted) {
+          // Stopped notice already shown
+        } else if (res?.ok) {
+          notify(
+            "success",
+            `已追平 ${res.behindCount} 楼：更新 ${res.updatedCount} 人状态，新出场 ${res.addedCount} 人`,
+            { action: { label: "撤回本次追平", act: "undo-catchup" } }
+          );
+        } else {
+          notify("warn", res?.error || res?.reason || "增量追平未完成");
+        }
+      } finally {
+        busyText = "";
+        render();
+      }
+      return;
+    }
+
+    if (act === "undo-catchup") {
+      const res = await engine.undoLastCatchUp();
+      if (res?.ok) {
+        notify("info", res.mode === "cold_start" ? "已撤回本次初始化并恢复原状态" : "已撤回本次增量追平并恢复原快照");
+      } else {
+        notify("warn", res?.reason || "暂无可撤回的追平记录");
+      }
+      render();
+      return;
+    }
+
+    if (act === "catchup-select-all" && catchUpModal?.proposal) {
+      catchUpModal.selectedAppeared = new Set((catchUpModal.proposal.characters || []).map((c) => c.name));
+      render();
+      return;
+    }
+
+    if (act === "catchup-select-none" && catchUpModal) {
+      catchUpModal.selectedAppeared = new Set();
+      render();
+      return;
+    }
+
+    if (act === "catchup-cancel") {
+      if (catchUpModal?.committing) return;
+      catchUpModal = null;
+      render();
+      return;
+    }
+
+    if (act === "catchup-confirm" && catchUpModal?.proposal && !catchUpModal.committing) {
+      catchUpModal.committing = true;
+      render();
+      try {
+        const res = await engine.commitColdStartCatchUp(catchUpModal.proposal, {
+          appearedNames: Array.from(catchUpModal.selectedAppeared || []),
+          dormantIds: Array.from(catchUpModal.selectedDormant || [])
+        });
+        catchUpModal = null;
+        if (res?.ok) {
+          activeTab = "npcs";
+          selectedNpc = null;
+          notify(
+            "success",
+            `已完成初始化：已入库 ${res.addedAppeared} 位登场角色${res.addedDormant ? `、${res.addedDormant} 位潜伏角色` : ""}`,
+            { action: { label: "撤回本次初始化", act: "undo-catchup" } }
+          );
+        } else {
+          notify("warn", res?.error || "写入失败");
+        }
+      } finally {
+        render();
+      }
+      return;
+    }
+
     if (act === "pick-dir-horizon") {
       const h = actBtn.dataset.horizon;
       if (DIRECTION_HORIZONS[h]) {
@@ -3518,7 +3763,7 @@ export function mountUi(host, engine) {
       const name = panel.querySelector("#nl4-add-name")?.value?.trim();
       if (!name) return notify("warn", "请填写角色名");
       await engine.addNpc(name, {
-        aliases: panel.querySelector("#nl4-add-aliases")?.value || "",
+        aliases: normalizeAliases(panel.querySelector("#nl4-add-aliases")?.value || "", name),
         身份锚点: panel.querySelector("#nl4-add-anchor")?.value || "",
         位置: panel.querySelector("#nl4-add-loc")?.value || "",
         当前在做: panel.querySelector("#nl4-add-doing")?.value || ""
@@ -3596,6 +3841,9 @@ export function mountUi(host, engine) {
         });
       }
       fields["未完成事项"] = promiseList;
+      if (fields.aliases !== undefined) {
+        fields.aliases = normalizeAliases(fields.aliases, newName);
+      }
       if (fields["圈子"] !== undefined) {
         fields["圈子"] = normalizeNpcCircles(fields["圈子"]);
       }
@@ -4516,6 +4764,32 @@ export function mountUi(host, engine) {
 
   panel.addEventListener("change", async (e) => {
     const el = e.target;
+    if (el.dataset?.catchupAppeared != null && catchUpModal) {
+      const nm = String(el.dataset.catchupAppeared || "");
+      if (nm) {
+        if (el.checked) catchUpModal.selectedAppeared.add(nm);
+        else catchUpModal.selectedAppeared.delete(nm);
+        const btn = panel.querySelector('[data-act="catchup-confirm"]');
+        if (btn) {
+          const total = catchUpModal.selectedAppeared.size + catchUpModal.selectedDormant.size;
+          btn.textContent = `确认写入 (${total} 人)`;
+        }
+      }
+      return;
+    }
+    if (el.dataset?.catchupDormant != null && catchUpModal) {
+      const did = String(el.dataset.catchupDormant || "");
+      if (did) {
+        if (el.checked) catchUpModal.selectedDormant.add(did);
+        else catchUpModal.selectedDormant.delete(did);
+        const btn = panel.querySelector('[data-act="catchup-confirm"]');
+        if (btn) {
+          const total = catchUpModal.selectedAppeared.size + catchUpModal.selectedDormant.size;
+          btn.textContent = `确认写入 (${total} 人)`;
+        }
+      }
+      return;
+    }
     if (el.id === "nl4-import-file" && el.files?.[0]) {
       try {
         const text = await el.files[0].text();
