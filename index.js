@@ -8,8 +8,13 @@
 
 import { VERSION } from "./src/constants.js";
 import { createHostAdapter } from "./src/host.js";
-import { createNpcLifeEngine } from "./src/engine.js";
-import { cleanReplyText, extractNarrativeForPresence, fastHash } from "./src/text.js";
+import {
+  createGenerationWindowGuard,
+  createNpcLifeEngine,
+  isIgnoredGenerationEvent,
+  isSameSettledFloorProse
+} from "./src/engine.js";
+import { computeProseIdempotencyHash } from "./src/text.js";
 import { mountUi } from "./src/ui.js";
 import { GM_BRIDGE_PROTOCOL_VERSION, mountGmBridge } from "./src/gmBridge.js";
 
@@ -132,16 +137,7 @@ async function boot() {
   let lastAutoTriggeredKey = "";
   let autoTimer = null;
   let activeOrbBusy = 0;
-  let recentGeneration = { active: false, chatId: "", startedAt: 0, endedAt: 0, type: "" };
-
-  const isWithinRealGenerationWindow = (chatId) => {
-    if (!chatId || recentGeneration.chatId !== chatId) return false;
-    if (recentGeneration.active) return true;
-    const now = Date.now();
-    if (recentGeneration.endedAt > 0 && now - recentGeneration.endedAt <= 12000) return true;
-    if (recentGeneration.startedAt > 0 && now - recentGeneration.startedAt <= 180000) return true;
-    return false;
-  };
+  const genWindowGuard = createGenerationWindowGuard();
 
   const buildProcessedKeyFromState = (chatId, cs) => {
     if (!chatId || !cs || Number(cs.lastProcessedFloor) < 0) return "";
@@ -149,36 +145,36 @@ async function boot() {
     return `${chatId}|${cs.lastProcessedFloor}|${sw}|${cs.lastProcessedHash || ""}`;
   };
 
-  const scheduleAutoUpdate = (source) => {
+  const scheduleAutoUpdate = (source, eventMesId = null) => {
     ui.syncOrbStatus?.();
     const s = engine.getSettings();
     if (!s.enabled || !s.autoUpdate) return;
     const curChatId = host.chat.currentChatId();
-    // Block DOM re-renders caused by preset switch, regex refresh, background tab restore, or message edits
-    if (source === "CHARACTER_MESSAGE_RENDERED" && !isWithinRealGenerationWindow(curChatId)) {
+    // Block DOM re-renders caused by preset switch, regex refresh, third-party image plugins, background tab restore, or edits
+    if (source === "CHARACTER_MESSAGE_RENDERED" && !genWindowGuard.canTriggerFromRendered(curChatId)) {
       return;
-    }
-    if (source === "MESSAGE_RECEIVED") {
-      recentGeneration.active = false;
-      recentGeneration.endedAt = Date.now();
     }
     if (autoTimer) clearTimeout(autoTimer);
     autoTimer = setTimeout(async () => {
       autoTimer = null;
       const latest = host.chat.getRecentAssistantMessages(1)[0];
       if (!latest) return;
+      if (
+        source === "CHARACTER_MESSAGE_RENDERED" &&
+        eventMesId != null &&
+        Number.isSafeInteger(Number(eventMesId)) &&
+        Number(eventMesId) !== latest.message_id
+      ) {
+        return;
+      }
       const activeChatId = host.chat.currentChatId();
       const swipeId = Number.isSafeInteger(Number(latest.swipe_id)) ? Number(latest.swipe_id) : 0;
-      const latestClean = cleanReplyText(latest.message, 0);
-      const contentHash = fastHash(extractNarrativeForPresence(latestClean) || latestClean);
+      const contentHash = computeProseIdempotencyHash(latest.message);
 
       const cs = engine.getChatState();
       if (Number(cs?.lastProcessedFloor) >= 0) {
         if (source === "CHARACTER_MESSAGE_RENDERED" && latest.message_id < Number(cs.lastProcessedFloor)) return;
-        const sameFloor = latest.message_id === Number(cs.lastProcessedFloor);
-        const sameHash = Boolean(cs.lastProcessedHash) && contentHash === cs.lastProcessedHash;
-        const sameSwipeNoHash = !cs.lastProcessedHash && swipeId === Number(cs.lastProcessedSwipe);
-        if (sameFloor && (sameHash || sameSwipeNoHash)) {
+        if (isSameSettledFloorProse(cs, latest.message_id, swipeId, contentHash)) {
           return;
         }
       }
@@ -186,6 +182,7 @@ async function boot() {
       const key = `${activeChatId}|${latest.message_id}|${swipeId}|${contentHash}`;
       if (key === lastAutoTriggeredKey) return;
       lastAutoTriggeredKey = key;
+      genWindowGuard.markConsumed();
 
       console.info(`[NPCLife v4] 触发自动更新 (${source}, floor=#${latest.message_id})`);
       const orbEl = document.getElementById("nl4-orb");
@@ -213,40 +210,42 @@ async function boot() {
     }, 350);
   };
 
-  // 1. After AI replies -> listen to both MESSAGE_RECEIVED & CHARACTER_MESSAGE_RENDERED (deduped)
-  host.events.on(ev.MESSAGE_RECEIVED, () => scheduleAutoUpdate("MESSAGE_RECEIVED"));
+  // 1. After AI replies -> listen to both MESSAGE_RECEIVED & CHARACTER_MESSAGE_RENDERED (tightly guarded & deduped)
+  host.events.on(ev.MESSAGE_RECEIVED, (mesId, type) => {
+    if (isIgnoredGenerationEvent(type)) return;
+    genWindowGuard.onMessageReceived(host.chat.currentChatId());
+    scheduleAutoUpdate("MESSAGE_RECEIVED", mesId);
+  });
   if (ev.CHARACTER_MESSAGE_RENDERED) {
-    host.events.on(ev.CHARACTER_MESSAGE_RENDERED, () => scheduleAutoUpdate("CHARACTER_MESSAGE_RENDERED"));
+    host.events.on(ev.CHARACTER_MESSAGE_RENDERED, (mesId) => {
+      if (!genWindowGuard.canTriggerFromRendered(host.chat.currentChatId())) return;
+      scheduleAutoUpdate("CHARACTER_MESSAGE_RENDERED", mesId);
+    });
   }
 
   // 2. Before main generation -> filter quiet/dryRun/impersonate, rollback BEFORE regenerate/swipe, track real generation window, single-flight prompt injection
-  host.events.on(ev.GENERATION_STARTED, async (type, _params, dryRun) => {
-    if (dryRun || type === "quiet" || type === "impersonate") return;
+  host.events.on(ev.GENERATION_STARTED, async (type, params, dryRun) => {
+    if (isIgnoredGenerationEvent(type, params, dryRun)) {
+      genWindowGuard.onIgnoredGenerationStart();
+      return;
+    }
     const genType = String(type || "");
-    recentGeneration = {
-      active: true,
-      chatId: host.chat.currentChatId(),
-      startedAt: Date.now(),
-      endedAt: 0,
-      type: genType
-    };
+    genWindowGuard.onRealGenerationStart(host.chat.currentChatId(), genType);
     if (genType === "regenerate" || genType === "swipe") {
       lastAutoTriggeredKey = "";
       await engine.prepareForFloorReroll(host.chat.lastMessageId());
     }
-    await engine.handleBeforeGeneration({ type: genType, dryRun: Boolean(dryRun) });
+    await engine.handleBeforeGeneration({ type: genType, params, dryRun: Boolean(dryRun) });
   });
 
   if (ev.GENERATION_ENDED) {
     host.events.on(ev.GENERATION_ENDED, () => {
-      recentGeneration.active = false;
-      recentGeneration.endedAt = Date.now();
+      genWindowGuard.onGenerationEnded();
     });
   }
   if (ev.GENERATION_STOPPED) {
     host.events.on(ev.GENERATION_STOPPED, () => {
-      recentGeneration.active = false;
-      recentGeneration.endedAt = Date.now();
+      genWindowGuard.onGenerationEnded();
     });
   }
 
@@ -267,7 +266,7 @@ async function boot() {
   // 4. Switch chat & app ready -> reload independent v4 chat state & refresh injections ONLY (never trigger isolated API calls)
   if (ev.APP_READY) {
     host.events.on(ev.APP_READY, () => {
-      recentGeneration = { active: false, chatId: "", startedAt: 0, endedAt: 0, type: "" };
+      genWindowGuard.reset();
       ui.ensureMounted?.();
       const cs = engine.reloadForCurrentChat();
       lastAutoTriggeredKey = buildProcessedKeyFromState(host.chat.currentChatId(), cs);
@@ -276,7 +275,7 @@ async function boot() {
   }
 
   host.events.on(ev.CHAT_CHANGED, () => {
-    recentGeneration = { active: false, chatId: "", startedAt: 0, endedAt: 0, type: "" };
+    genWindowGuard.reset();
     ui.ensureMounted?.();
     const cs = engine.reloadForCurrentChat();
     lastAutoTriggeredKey = buildProcessedKeyFromState(host.chat.currentChatId(), cs);
