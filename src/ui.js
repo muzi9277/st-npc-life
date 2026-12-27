@@ -3230,6 +3230,32 @@ export function mountUi(host, engine) {
                       })
                     : ""
                 }
+                ${renderToggleRow({
+                  title: "放开幕后写实成人尺度",
+                  desc: "默认保持冷静档案白描以保省流与格式稳定；官方接口可能触发审核，如需更详尽描写或自定义口径，请前往「自定义提示词段」自行添加并适当调大 maxTokens",
+                  attrs: 'data-lw="adultBackstageEnabled"',
+                  checked: lw.adultBackstageEnabled !== false
+                })}
+                ${
+                  lw.adultBackstageEnabled !== false
+                    ? renderControlRow({
+                        title: "幕后亲密边界",
+                        desc: "代码级硬拦截配对范围（严格守贞：亲密角色仅单人思念主角；仅限圈内互通：亲密圈可互配禁配外人；完全放开：按人设与处境自由配对）",
+                        controlHtml: `<div class="nl4-seg-group" role="group" aria-label="幕后亲密边界">
+                          ${[
+                            ["strict", "严格守贞"],
+                            ["harem", "仅限圈内互通"],
+                            ["open", "完全放开"]
+                          ]
+                            .map(
+                              ([k, lbl]) =>
+                                `<button type="button" class="nl4-seg-btn ${(lw.adultIntimacyBoundary || "strict") === k ? "active" : ""}" data-act="set-lw-seg" data-lw-key="adultIntimacyBoundary" data-val="${k}">${lbl}</button>`
+                            )
+                            .join("")}
+                        </div>`
+                      })
+                    : ""
+                }
               </div>
             </details>
 

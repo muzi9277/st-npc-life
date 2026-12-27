@@ -1,4 +1,5 @@
 import {
+  ADULT_INTIMACY_BOUNDARIES,
   ARBITER_MODES,
   DIRECTION_HORIZONS,
   ECHO_STAGES,
@@ -174,7 +175,11 @@ function mergeSettings(raw) {
     detailStatusFields: lwRaw.detailStatusFields === true,
     traitEvolutionPace: TRAIT_EVOLUTION_PACES.includes(lwRaw.traitEvolutionPace) ? lwRaw.traitEvolutionPace : "standard",
     privateFacetEnabled: lwRaw.privateFacetEnabled !== false,
-    intimacyPace: INTIMACY_PACES.includes(lwRaw.intimacyPace) ? lwRaw.intimacyPace : "normal"
+    intimacyPace: INTIMACY_PACES.includes(lwRaw.intimacyPace) ? lwRaw.intimacyPace : "normal",
+    adultBackstageEnabled: lwRaw.adultBackstageEnabled !== false,
+    adultIntimacyBoundary: ADULT_INTIMACY_BOUNDARIES.includes(lwRaw.adultIntimacyBoundary)
+      ? lwRaw.adultIntimacyBoundary
+      : "strict"
   };
   delete mergedLivingWorld.worldEventsEnabled;
   delete mergedLivingWorld.isolatedMode;

@@ -12,13 +12,15 @@ import { recordKnows, syncInitialRelationsFromCards, upsertWorldTrend } from "./
 import { ensureRelProfile, reconcileSubApiStance } from "./relationship.js";
 import { normalizeChatState, sanitizeNpcCard } from "./storage.js";
 import {
+  buildEntityMatchKeys,
   cleanReplyText,
   extractGmMetaFromReply,
   extractNarrativeForPresence,
   fastHash,
+  findExistingNpcByNameOrAlias,
+  hasIdentityGenderConflict,
   normalizeAliases,
-  stripEjsTemplates,
-  textMentionsNpc
+  stripEjsTemplates
 } from "./text.js";
 import { collectAllRelevantBooks, isLegacyBifaEntry, isOwnWorldbookEntry } from "./worldbook.js";
 
@@ -323,6 +325,7 @@ function buildColdStartSystemPrompt() {
 3. 严禁编造未在所给材料里出现过的角色、秘密或未来剧情。
 4. isPresent 严格以【最新几楼正文】结尾为准：此刻确实同场者填 true，其余已登场但不在场者填 false。
 5. historyAnchors 提取 3~8 条关键已发生历史事件，只标真实涉事角色。
+6. 命名规范：角色有中文译名时主名统一用中文，外文名/罗马音一律收入 aliases，严禁同一角色重复建档；情绪波动写进 status，严禁在 anchor 后追加临时括号备注。
 
 输出 JSON 结构：
 {
@@ -338,7 +341,7 @@ function buildColdStartSystemPrompt() {
       "name": "正式名",
       "aliases": ["昵称"],
       "summary": "一句简述其身份与性格",
-      "anchor": "底色+常去地+底线",
+      "anchor": "用一句简短自然的中文概括其性格底色、常去地与行为底线，严禁用 + 号拼接关键词",
       "activityMode": "坐镇幕后|一线奔走|受制/边缘",
       "stance": "亲密|友善|中立|戒备|敌对",
       "bondKind": "暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路（无明确则留空）",
@@ -371,6 +374,7 @@ function buildIncrementalSystemPrompt() {
 2. 严禁给主角及其化名建档，严禁把纯路人甲写入。
 3. 严禁覆写已有角色未发生变化的属性，只返回本区间确实发生变化的角色与字段。
 4. 在场NPC 严格以本区间最后一楼正文结尾为准，无人填 []。
+5. 命名规范：角色有中文译名时主名统一用中文，外文名/罗马音一律收入 aliases；已有角色必须复用原主名，严禁重复建档。
 
 输出 JSON 结构：
 {
@@ -393,7 +397,7 @@ function buildIncrementalSystemPrompt() {
     {
       "name": "新出场正式名",
       "aliases": ["昵称"],
-      "anchor": "底色+常去地+底线",
+      "anchor": "用一句简短自然的中文概括其性格底色、常去地与行为底线，严禁用 + 号拼接关键词",
       "activityMode": "坐镇幕后|一线奔走|受制/边缘",
       "stance": "亲密|友善|中立|戒备|敌对",
       "bondKind": "",
@@ -444,14 +448,13 @@ function packExternalPromptsText(externalPrompts, charCap = MAX_EXTERNAL_PROMPT_
 
 function normalizeExtractedCharacters(rawChars, { playerName = "", playerAliases = [], reportedInScene = [] } = {}) {
   const out = [];
-  const byName = new Map();
+  const hasCjk = (s) => /[\u4e00-\u9fff]/.test(String(s || ""));
   const inSceneSet = new Set((reportedInScene || []).map((x) => String(x || "").trim()).filter(Boolean));
   for (const item of Array.isArray(rawChars) ? rawChars : []) {
     if (!item || typeof item !== "object") continue;
     const name = String(item.name || item["姓名"] || item["角色"] || "").trim();
     if (isNoiseName(name, playerName, playerAliases)) continue;
     const aliases = normalizeAliases(item.aliases || item["别名"] || [], name);
-    const key = name.toLowerCase();
     const stance = NPC_STANCES.includes(String(item.stance || item["对主角立场"] || "").trim())
       ? String(item.stance || item["对主角立场"]).trim()
       : "中立";
@@ -480,17 +483,38 @@ function normalizeExtractedCharacters(rawChars, { playerName = "", playerAliases
       doing: String(item.doing || item["当前在做"] || "").trim().slice(0, 80),
       status: String(item.status || item["当前状态"] || "").trim().slice(0, 60)
     };
-    if (byName.has(key)) {
-      const prev = byName.get(key);
-      prev.aliases = normalizeAliases([...prev.aliases, ...rec.aliases], prev.name);
-      prev.isPresent = prev.isPresent || rec.isPresent;
-      if (!prev.summary && rec.summary) prev.summary = rec.summary;
-      if (!prev.anchor && rec.anchor) prev.anchor = rec.anchor;
-      if (!prev.location && rec.location) prev.location = rec.location;
-      if (!prev.doing && rec.doing) prev.doing = rec.doing;
-      if (!prev.status && rec.status) prev.status = rec.status;
+    const recKeys = buildEntityMatchKeys(rec.name, rec.aliases);
+    const existing = out.find((prev) => {
+      const prevKeys = buildEntityMatchKeys(prev.name, prev.aliases);
+      let collided = false;
+      for (const rk of recKeys) {
+        if (prevKeys.has(rk)) {
+          collided = true;
+          break;
+        }
+      }
+      if (!collided) return false;
+      return !hasIdentityGenderConflict(prev.anchor || prev.summary, rec.anchor || rec.summary);
+    });
+    if (existing) {
+      const oldName = existing.name;
+      const preferIncomingName = !hasCjk(oldName) && hasCjk(rec.name);
+      if (preferIncomingName) {
+        existing.name = rec.name;
+        existing.aliases = normalizeAliases([...existing.aliases, oldName, ...rec.aliases], rec.name);
+      } else {
+        existing.aliases = normalizeAliases(
+          [...existing.aliases, ...(rec.name !== oldName ? [rec.name] : []), ...rec.aliases],
+          oldName
+        );
+      }
+      existing.isPresent = existing.isPresent || rec.isPresent;
+      if (!existing.summary && rec.summary) existing.summary = rec.summary;
+      if (!existing.anchor && rec.anchor) existing.anchor = rec.anchor;
+      if (!existing.location && rec.location) existing.location = rec.location;
+      if (!existing.doing && rec.doing) existing.doing = rec.doing;
+      if (!existing.status && rec.status) existing.status = rec.status;
     } else {
-      byName.set(key, rec);
       out.push(rec);
     }
   }
@@ -697,14 +721,22 @@ export async function runColdStartExtract(
   });
   const historyAnchors = normalizeHistoryAnchors(finalData.historyAnchors || finalData["历史事件"] || []);
 
-  // Remove any dormant candidate whose name/alias already appears in the extracted appeared roster
-  const appearedMatch = (cand) =>
-    characters.some(
-      (ch) =>
-        ch.name.toLowerCase() === cand.name.toLowerCase() ||
-        ch.aliases.some((a) => a.toLowerCase() === cand.name.toLowerCase()) ||
-        (cand.aliases || []).some((ca) => ca.toLowerCase() === ch.name.toLowerCase())
-    );
+  // Remove any dormant candidate whose full name/alias bidirectionally collides with the extracted appeared roster
+  const appearedMatch = (cand) => {
+    const candKeys = buildEntityMatchKeys(cand.name, cand.aliases || []);
+    return characters.some((ch) => {
+      const chKeys = buildEntityMatchKeys(ch.name, ch.aliases || []);
+      let collided = false;
+      for (const ck of candKeys) {
+        if (chKeys.has(ck)) {
+          collided = true;
+          break;
+        }
+      }
+      if (!collided) return false;
+      return !hasIdentityGenderConflict(ch.anchor || ch.summary, cand.summary || cand.contentPreview || "");
+    });
+  };
   const dormantCandidates = probe.dormantCandidates.filter((c) => !appearedMatch(c));
 
   return {
@@ -905,23 +937,27 @@ export function mergeIncrementalSliceToState(workingState, parsed, sliceEndFloor
   const nextLoc = String(parsed?.playerLocation || parsed?.["主角位置"] || "").trim();
   if (nextLoc) workingState.playerLocation = nextLoc;
 
-  const findExistingKey = (rawName) => {
-    const clean = String(rawName || "").trim();
-    if (!clean) return null;
-    if (workingState.npcs?.[clean]) return clean;
-    for (const [k, c] of Object.entries(workingState.npcs || {})) {
-      if (textMentionsNpc(clean, k, c?.aliases) && clean.length <= k.length + 4) return k;
-    }
-    return null;
-  };
+  const findExistingKey = (rawName, rawAliases = [], rawAnchor = "") =>
+    findExistingNpcByNameOrAlias(workingState.npcs, rawName, rawAliases, rawAnchor);
 
   for (const upd of Array.isArray(parsed?.updatedCharacters) ? parsed.updatedCharacters : []) {
     if (!upd || typeof upd !== "object") continue;
-    const key = findExistingKey(upd.name || upd["姓名"]);
+    const rawUpdName = String(upd.name || upd["姓名"] || "").trim();
+    const rawUpdAliases = upd.aliases || upd["别名"] || [];
+    const key = findExistingKey(rawUpdName, rawUpdAliases, upd.anchor || upd["身份锚点"] || "");
     if (!key) continue;
     const card = workingState.npcs[key];
     if (!card || card.tracked === false || isDeceased(workingState, key)) continue;
     let touched = false;
+    const prevAliasList = [...(card.aliases || [])];
+    const nextAliasList = normalizeAliases(
+      [...prevAliasList, ...(rawUpdName && rawUpdName !== key ? [rawUpdName] : []), ...(Array.isArray(rawUpdAliases) ? rawUpdAliases : rawUpdAliases ? [rawUpdAliases] : [])],
+      key
+    );
+    if (nextAliasList.length !== prevAliasList.length || nextAliasList.some((a, idx) => a !== prevAliasList[idx])) {
+      card.aliases = nextAliasList;
+      touched = true;
+    }
 
     const loc = String(upd.location || upd["位置"] || "").trim();
     if (loc && loc !== card["位置"]) {
@@ -968,7 +1004,20 @@ export function mergeIncrementalSliceToState(workingState, parsed, sliceEndFloor
     if (!nc || typeof nc !== "object") continue;
     const rawName = String(nc.name || nc["姓名"] || "").trim();
     if (isNoiseName(rawName, playerName, playerAliases)) continue;
-    if (findExistingKey(rawName)) continue;
+    const rawAliases = nc.aliases || nc["别名"] || [];
+    const rawAnchor = String(nc.anchor || nc["身份锚点"] || "").trim().slice(0, 120);
+    const dupKey = findExistingKey(rawName, rawAliases, rawAnchor);
+    if (dupKey) {
+      const existingCard = workingState.npcs[dupKey];
+      if (existingCard) {
+        const mergedAliases = normalizeAliases(
+          [...(existingCard.aliases || []), ...(rawName !== dupKey ? [rawName] : []), ...(Array.isArray(rawAliases) ? rawAliases : rawAliases ? [rawAliases] : [])],
+          dupKey
+        );
+        existingCard.aliases = mergedAliases;
+      }
+      continue;
+    }
     const stance = NPC_STANCES.includes(String(nc.stance || "").trim()) ? String(nc.stance).trim() : "中立";
     const bondKind = NPC_BOND_KINDS.includes(String(nc.bondKind || "").trim()) ? String(nc.bondKind).trim() : "";
     const activityMode = NPC_ACTIVITY_MODES.includes(String(nc.activityMode || "").trim())
@@ -976,8 +1025,8 @@ export function mergeIncrementalSliceToState(workingState, parsed, sliceEndFloor
       : "一线奔走";
     const card = sanitizeNpcCard(rawName, {
       ...createBlankNpcCard(),
-      aliases: normalizeAliases(nc.aliases || nc["别名"] || [], rawName),
-      身份锚点: String(nc.anchor || nc["身份锚点"] || "").trim().slice(0, 120),
+      aliases: normalizeAliases(rawAliases, rawName),
+      身份锚点: rawAnchor,
       活动模式: activityMode,
       对主角立场: stance,
       关系性质: bondKind,

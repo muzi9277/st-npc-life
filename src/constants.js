@@ -35,6 +35,7 @@ export const HABIT_STAGES = ["seed", "forming", "wavering", "formed"];
 export const HABIT_SOURCES = ["worldbook", "prose", "panel"];
 export const TRAIT_EVOLUTION_PACES = ["slow", "standard", "fast"];
 export const INTIMACY_PACES = ["restrained", "normal", "active"];
+export const ADULT_INTIMACY_BOUNDARIES = ["strict", "harem", "open"];
 export const INTIMACY_PACE_MULT = { restrained: 0.7, normal: 1.0, active: 1.4 };
 export const MASK_VISIBILITIES = ["open", "blindspot", "private"];
 export const MASK_INHIBITION_GATES = ["private", "blindspot", "open"];
@@ -277,7 +278,9 @@ export function createDefaultSettings() {
       detailStatusFields: false, // Default OFF: prevents sub-API from inventing outfit/stamina/routine conflicts with card status bars
       traitEvolutionPace: "standard", // "slow" | "standard" | "fast"
       privateFacetEnabled: true, // Dynamic Mask Modulator: private facet & active intimacy
-      intimacyPace: "normal" // "restrained" | "normal" | "active" (0.7 / 1.0 / 1.4)
+      intimacyPace: "normal", // "restrained" | "normal" | "active" (0.7 / 1.0 / 1.4)
+      adultBackstageEnabled: true, // Realistic adult backstage ledger (default ON per user request)
+      adultIntimacyBoundary: "strict" // "strict" | "harem" | "open"
     },
 
     // Cost control & token slimming

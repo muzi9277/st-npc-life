@@ -591,7 +591,7 @@ function ensureEncounterMeta(chatState) {
 const KEEP_OR_STAY_USER_RE =
   /(别走|留下|留下来|别离开|陪我|再待|再坐|等一下|先别走|跟我|一起|留步|别急着走)/;
 const HABIT_SEEK_RE =
-  /(想见|找主角|找你|黏|粘|依赖|上瘾|渴望|敲门|靠近|贴近|偷看|闻|讨要|求抱|寻来|离不开|控制不住|惦记|思念|追着|找上门|见不到|心痒|瘾)/;
+  /(想见|找主角|找你|黏|粘|依赖|上瘾|渴望|敲门|靠近|贴近|偷看|闻|讨要|求抱|寻来|离不开|控制不住|惦记|思念|追着|找上门|见不到|心痒|瘾|夜里|深夜|床|温存|私密|自慰|宣泄|发情|春梦)/;
 
 export function computeNaturalLeaveDeferUntil(npcName, currentFloor = 0) {
   const safeFloor = Number.isSafeInteger(Number(currentFloor)) ? Number(currentFloor) : 0;
@@ -829,7 +829,7 @@ export function rollFormedHabitTrigger(
   const trig = String(habit.trigger || "").trim();
   if (trig && sceneText) {
     const modeMatched =
-      (sceneMode === "intimate_or_sleep" && /(独处|私密|夜|睡|房间|两人|床|安静|熄灯)/.test(trig)) ||
+      (sceneMode === "intimate_or_sleep" && /(独处|私密|夜|睡|就寝|房间|两人|床|床笫|安静|熄灯|沐浴|洗澡|温存|贴近|亲密|深夜)/.test(trig)) ||
       (sceneMode === "crowded" && /(人多|公开|热闹|旁人|街|众|外人|聚会)/.test(trig)) ||
       (sceneMode === "high_tension" && /(危|战|紧张|逼|审|对峙|冲突|慌|急|压迫)/.test(trig));
     const tokens = [];
@@ -2025,10 +2025,13 @@ export function formatHighBondOffstageHints(chatState, currentFloor = 0, setting
     }
 
     const dist = estimateSoftDistance(card, chatState.playerLocation || "");
+    const adultOn = settings?.livingWorld?.adultBackstageEnabled !== false;
     const matureFidelity =
-      (Number(card.intimateTurns) || 0) >= 2 && (bondKind === "暧昧恋人" || !bondKind)
-        ? "（该角色在正文中与主角已频繁涉及亲密/纠缠互动：其独处时的私密心绪与私人举动请忠于自身性格与既有正文尺度，勿机械洁癖化；无成人向基调则保持日常。）"
-        : "";
+      adultOn && (Number(card.intimateTurns) || 0) >= 2 && (bondKind === "暧昧恋人" || !bondKind)
+        ? "（幕后写实成人已开：独处时允许自然流露更直白的生理思念与余韵，保持冷静档案白描、勿写冗长散文；但台前公共场合严守「身份锚点」不 OOC。）"
+        : (Number(card.intimateTurns) || 0) >= 2 && (bondKind === "暧昧恋人" || !bondKind)
+          ? "（该角色在正文中与主角已频繁涉及亲密/纠缠互动：其独处时的私密心绪与私人举动请忠于自身性格与既有正文尺度，勿机械洁癖化；无成人向基调则保持日常。）"
+          : "";
 
     let hint = "";
     if (awayTurns >= wait.seekTurns) {
@@ -3872,6 +3875,109 @@ function resolvePartnerCandidate(chatState, targetName, excludedSet, ctx = {}) {
   return null;
 }
 
+export function isIntimateOrRomanticNpc(card) {
+  if (!card || typeof card !== "object") return false;
+  const stance = resolveNpcStance(card);
+  if (stance === "敌对") return false;
+  if (stance === "亲密") return true;
+  if (resolveNpcBondKind(card) === "暧昧恋人") return true;
+  if ((Number(card.intimateTurns) || 0) >= 2) return true;
+  return CLOSE_BOND_ANCHOR_RE.test(String(card["身份锚点"] || ""));
+}
+
+/**
+ * On-demand Adult Backstage Director (0 global prompt bloat, strict code-level boundary enforcement):
+ * Emits at most 0~1 concise targeted cue per turn based on intimacyPace, privateMask.arousal, and boundary tier.
+ */
+export function planAdultBackstageDirective(
+  chatState,
+  settings,
+  { offstagePool = [], handledArcNpcs = null, restrictSet = null, safeFloor = 0, isTinyTimeGap = false } = {}
+) {
+  if (!settings?.livingWorld?.adultBackstageEnabled) return "";
+  if (isTinyTimeGap) return "";
+  const boundary =
+    settings.livingWorld.adultIntimacyBoundary === "harem" || settings.livingWorld.adultIntimacyBoundary === "open"
+      ? settings.livingWorld.adultIntimacyBoundary
+      : "strict";
+  const pace = settings.livingWorld.intimacyPace || "normal";
+  const thresholdRoll = pace === "active" ? 72 : pace === "restrained" ? 36 : 52;
+  const friction = settings.livingWorld.worldFriction || "gentle";
+  const allowGrayDeals = boundary === "open" && (friction === "realistic" || friction === "hardcore");
+
+  const candidates = (offstagePool || []).filter(({ name, card }) => {
+    if (!card || card.tracked === false || isDeceased(chatState, name) || isAnimalCompanion(card)) return false;
+    if (resolveNpcTier(card) === "minor") return false;
+    if (handledArcNpcs && handledArcNpcs.has(name)) return false;
+    if (restrictSet && !restrictSet.has(name)) return false;
+    const busy = `${card["当前在做"] || ""}${card["当前状态"] || ""}`;
+    if (BUSY_OR_UNREACHABLE_RE.test(busy)) return false;
+    return true;
+  });
+  if (!candidates.length) return "";
+
+  const highArousal = candidates.some(({ card }) => (Number(card?.privateMask?.arousal) || 0) >= 40);
+  const seed = `${safeFloor}|${chatState?.storyTime || ""}|adult_dir|${boundary}`;
+  const roll = Math.abs(parseInt(fastHash(seed), 36) || 0) % 100;
+  if (!highArousal && roll >= thresholdRoll) return "";
+
+  const intimatePool = candidates
+    .filter(({ card }) => isIntimateOrRomanticNpc(card))
+    .sort((a, b) => (Number(b.card?.privateMask?.arousal) || 0) - (Number(a.card?.privateMask?.arousal) || 0));
+  const outsiderPool = candidates
+    .filter(({ card }) => !isIntimateOrRomanticNpc(card))
+    .sort((a, b) => (Number(b.card?.privateMask?.arousal) || 0) - (Number(a.card?.privateMask?.arousal) || 0));
+
+  const styleTail = "忠实于其「身份锚点」与「隐秘暗面」，保持冷静直白的档案白描（勿写冗长散文，无相关人设勿强行加戏）";
+  const pickFrom = (arr, salt) => arr[Math.abs(parseInt(fastHash(`${seed}|${salt}`), 36) || 0) % arr.length];
+
+  if (boundary === "strict") {
+    // Hard-lock: intimate/romantic NPCs NEVER pair with any other NPC; solo longing/release toward protagonist only
+    if (intimatePool.length > 0 && (highArousal || roll % 2 === 0 || outsiderPool.length < 2)) {
+      const target = intimatePool[0];
+      return `- [幕后写实·单人守贞] 「${target.name}」（亲密/恋人边界锁死，严禁与任何其他 NPC 配对）：仅可在独处时自然流露指向主角的思念与私密宣泄，${styleTail}。`;
+    }
+    if (outsiderPool.length >= 2) {
+      const a = outsiderPool[0];
+      const b = outsiderPool[1];
+      return `- [幕后写实·非亲密自由] 「${a.name}」与「${b.name}」：均非主角亲密圈，可按各自人设与处境发展真实成人私交或暧昧往来（记入「幕后交集」），${styleTail}。`;
+    }
+    return "";
+  }
+
+  if (boundary === "harem") {
+    // Hard-lock: intimate/romantic NPCs may ONLY pair with each other (or solo), NEVER with outsiders
+    if (intimatePool.length >= 2 && (roll % 2 === 0 || outsiderPool.length < 2)) {
+      const a = intimatePool[0];
+      const b = intimatePool[1];
+      return `- [幕后写实·圈内互通] 「${a.name}」与「${b.name}」（同属主角亲密圈，严禁与外人配对）：可按彼此关系与人设自然流露私密慰藉、试探或亲近互动（记入「幕后交集」），${styleTail}。`;
+    }
+    if (intimatePool.length === 1) {
+      const target = intimatePool[0];
+      return `- [幕后写实·圈内单人] 「${target.name}」（严禁与外人配对）：仅可在独处时自然流露指向主角的思念与私密宣泄，${styleTail}。`;
+    }
+    if (outsiderPool.length >= 2) {
+      const a = outsiderPool[0];
+      const b = outsiderPool[1];
+      return `- [幕后写实·外圈自由] 「${a.name}」与「${b.name}」：可按各自人设与处境发展成人私交（记入「幕后交集」），${styleTail}。`;
+    }
+    return "";
+  }
+
+  // boundary === "open"
+  if (candidates.length >= 2) {
+    const a = pickFrom(candidates, "oa");
+    const rest = candidates.filter((x) => x.name !== a.name);
+    const b = pickFrom(rest, "ob");
+    if (allowGrayDeals) {
+      return `- [幕后写实·完全放开/高阻力] 「${a.name}」与「${b.name}」：按人设与处境自由配对；若陷入利益博弈或困境，允许触发灰色交易与把柄暗线（写入「幕后交集」，后果写回「心事 / 藏起来的打算」），${styleTail}。`;
+    }
+    return `- [幕后写实·完全放开] 「${a.name}」与「${b.name}」：不设亲密防线，可按各自人设、欲求与处境自然发展成人私交或暧昧（记入「幕后交集」），${styleTail}。`;
+  }
+  const solo = candidates[0];
+  return `- [幕后写实·独处] 「${solo.name}」：独处间隙可按人设自然流露真实欲求或私密宣泄，${styleTail}。`;
+}
+
 /**
  * Strictly READ-ONLY planner for the 3-Tier Off-Stage Arc Director, Ensemble Co-Op & Goal Seeding.
  */
@@ -4424,6 +4530,15 @@ export function planDirectorDirectives(
       );
     }
   }
+
+  const adultCue = planAdultBackstageDirective(chatState, settings, {
+    offstagePool,
+    handledArcNpcs,
+    restrictSet,
+    safeFloor,
+    isTinyTimeGap
+  });
+  if (adultCue) lines.push(adultCue);
 
   // D2. Stance-shift subjective re-evaluation + 0-cost thread convergence + local breeze
   if (settings?.livingWorld?.subjectiveMemoryEnabled !== false) {
@@ -5533,6 +5648,8 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
 
   // 1.92 Formed habits / evolved traits (fixed 2/6 fastHash roll per turn, matches trigger occasion, anti-repeat)
   const hasFormedInScene = [];
+  const privateHabitNotesByNpc = new Map();
+  const adultBackstageOn = settings?.livingWorld?.adultBackstageEnabled !== false;
   if (!isContinue && inScene.length) {
     const habitSceneBlob = [extractNarrativeForPresence(recentReply).slice(-400), latestUserText, chatState.playerLocation || ""]
       .filter(Boolean)
@@ -5553,11 +5670,17 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
           mode: "in_scene"
         });
         if (!rolled.triggered) continue;
+        const isPrivateHabit =
+          sceneCtx.mode === "intimate_or_sleep" &&
+          /(独处|私密|夜|睡|就寝|房间|两人|床|床笫|沐浴|洗澡|温存|贴近|亲密|深夜)/.test(`${h.trigger || ""} ${h.label}`);
+        if (adultBackstageOn && isPrivateHabit) {
+          privateHabitNotesByNpc.set(name, `${h.label}${h.trigger ? `（${h.trigger}）` : ""}`);
+        }
         const animalHabitCue = isAnimalCompanion(card)
           ? "（动物伙伴：仅肢体本能，严禁开口说人话）"
           : "（新核心已确立，仅骤惊瞬间偶发轻微旧习惯残影随即拉回）";
         spotlightCandidates.push({
-          priority: h.locked ? 90 : 86,
+          priority: h.locked ? 90 : adultBackstageOn && isPrivateHabit ? 89 : 86,
           npc: name,
           text: `- [已成习惯] ${name}：「${h.label}」${h.trigger ? `（触发场合：${h.trigger}）` : ""}${animalHabitCue}`
         });
@@ -5577,12 +5700,18 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
         isAnimal: isAnimalCompanion(card)
       });
       if (maskDir) {
+        const pNote =
+          adultBackstageOn &&
+          (maskDir.kind === "private_crossing" || maskDir.kind === "blindspot_crossing") &&
+          privateHabitNotesByNpc.has(name)
+            ? `（已成私密习惯：${privateHabitNotesByNpc.get(name)}）`
+            : "";
         spotlightCandidates.push({
           priority: maskDir.priority,
           npc: name,
           isMaskModulator: true,
           maskKind: maskDir.kind,
-          text: maskDir.text
+          text: `${maskDir.text}${pNote}`
         });
       }
     }
@@ -6593,6 +6722,11 @@ export async function runBackstageArbiter(
     ? `【玩家隐性嘱咐 · 最高优先联动填卡】以下离场角色收到了玩家的直接要求，本轮推演请优先顺此方向自然偏移，并联动更新其心事/状态/打算/目标（涉及性格偏移可在保留原背景基础上返回微调后的「身份锚点」）：\n${directiveOffstageLines.join("\n")}`
     : "";
   const arbiterEvolvedBlock = formatEvolvedTraitsBlock(chatState, { targetNames: offstageCandidates });
+  const arbiterAdultCue = planAdultBackstageDirective(chatState, settings, {
+    offstagePool: offstageCandidates.map((name) => ({ name, card: npcs[name] })),
+    safeFloor,
+    isTinyTimeGap: explicitTimeGap && timeGapMin != null && Number(timeGapMin) < 10
+  });
   const arbiterAnimalBlock = animalCandidates.length
     ? `【动物伙伴本能约束（${animalCandidates.join("、")}）】以上为不会说人话的动物伙伴：严禁编写人类生意算计、长篇台词、人类传闻或说人话，只写动物式的扑蹭、巡逻、嗅探、捡小物件、炸毛或护主本能。`
     : "";
@@ -6613,6 +6747,7 @@ export async function runBackstageArbiter(
       playerRoleLine,
       arbiterAnimalBlock,
       arbiterEvolvedBlock,
+      arbiterAdultCue,
       directionBlock,
       editedTruthAnchor,
       arbiterDirectiveBlock,
@@ -6723,8 +6858,7 @@ export async function runBackstageArbiter(
     if (!formal || !npcs[formal] || isDeceased(chatState, formal)) continue;
     const card = npcs[formal];
     const hadDirective = Boolean(String(card.playerDirective || "").trim());
-    const hasFormedHabit = Array.isArray(card.habits) && card.habits.some((h) => h && h.stage === "formed");
-    if ((hadDirective || hasFormedHabit) && typeof val["身份锚点"] === "string" && val["身份锚点"].trim().length >= 6) {
+    if (hadDirective && typeof val["身份锚点"] === "string" && val["身份锚点"].trim().length >= 6) {
       const nextAnc = val["身份锚点"].trim();
       const minLen = Math.min(8, Math.floor((card["身份锚点"] || "").length * 0.5));
       if (nextAnc.length >= minLen) card["身份锚点"] = nextAnc;

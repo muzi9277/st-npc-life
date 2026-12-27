@@ -111,6 +111,7 @@ import {
   extractGmMetaFromReply,
   extractStoryDate,
   fastHash,
+  findExistingNpcByNameOrAlias,
   measureExplicitStoryTimeGap,
   normalizeAliases,
   stripEjsTemplates,
@@ -147,30 +148,30 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
 只输出严格 JSON（首字符 {，末字符 }；禁 <think>/<reasoning>/代码围栏/JSON 外文本）。
 
 核心铁律：
-1. 防全知（最高优先）：未在最新正文出场的 NPC 不知道正文与【最新用户输入】里的任何事（除非正文写明传信/转述）。禁洗旧卡亲历，禁把未告知事件写入离场 NPC。
-2. 台上照抄、台下发挥：在场角色动作/神态/事实严格以【最新回复】为准，正文未写的变化严禁脑补，未变字段省略留旧；离场角色按人设与活世界自然推进。
-3. 去中心化与社交分寸：优先按本职生计与个人目标过日子（风平浪静是常态，小事完结就散，不硬编阴谋）；仅有关联/利益者产生幕后交集。评估态度只看事实、成本与底线，禁廉价洗白「敌对/戒备」，独立人格不等于嘴臭端架子；情绪贴合日常且具惯性（真心话放「心事」，外显写「当前状态」）；文风严格跟随正文与世界书，非古风卡禁滑向古风/权谋腔。
-4. 全员推进与反雷同：本轮喂入的每位角色（含离场）必返「当前在做 / 当前状态 / 位置」，禁“静观其变/等待时机”空转；幅度匹配实际流逝时长（昏迷非濒死者随时间自然苏醒）；「位置」写清归属/地标，具体名词禁泛化；核心/常驻「当前目标」禁空或套话；「坐镇幕后」者通常留守常驻地通过托话/发消息/派人或改世界事件施压；结伴提示时鼓励搭档同行记入「幕后交集」。
-5. 主角识别与建档：正文“你/我”及【最新用户输入】主体为主角，化名入 "主角化名"，禁给主角及化名建卡！仅实际出场/说话且具名的重要角色建档平铺顶层（昵称入 "别名"，路人/普通宠物跳过；重要不会说人话动物伙伴附 "动物伙伴": true，会说人话魔宠按人物）；建档必填「身份锚点」与「活动模式」；每轮必返 "在场NPC"（无人返 []）。
-6. 字段边界与台账：「当前在做」只写动作、「当前状态」只写神态情绪；「心事」只写感受顾虑、「藏起来的打算」只写私下行动（试探/受阻/暴露显式返 "" 清空）、「当前目标」写几天内公开中期奔头、「接下来想做」写眼前几分钟动作——四栏禁互抄，无变化省略。「未完成事项」只记正文明确具名约定，禁自编「已过约定时间/超时/迟到」吐槽；错过改原条「状态」为「已作废」并写「结果」。仅确认死亡入 "移除NPC"。
+1. 防全知（最高优先）：未在最新正文出场的 NPC 不知正文与【最新用户输入】里的任何事（除非写明传信/转述）。禁洗旧卡亲历，禁将未告知事件写入离场 NPC。
+2. 台上照抄、台下发挥：在场动作/神态/事实严格依【最新回复】，禁脑补未写变化，未变省留旧；离场按人设与活世界自然推进。
+3. 去中心与分寸：优先过本职生计（风平浪静是常态，小事完结就散，不硬编阴谋）；仅有关联/利益者产生交集。评估只看事实与底线，禁廉价洗白「敌对/戒备」，独立非嘴臭；情绪有惯性（真心话放「心事」，外显写「当前状态」）；文风随正文与世界书，非古风禁滑古风/权谋腔。
+4. 全员推进：本轮喂入角色（含离场）必返「当前在做 / 当前状态 / 位置」，禁“静观/等待”空转；幅度匹配时长（非濒死昏迷随时间苏醒）；「位置」写清归属地标禁泛化；核心/常驻「当前目标」禁空/套话；「坐镇幕后」多留守常驻地托话/派人施压；结伴提示时鼓励同行记「幕后交集」。
+5. 建档与命名：“你/我”及【最新用户输入】主体为主角，化名入 "主角化名"，禁给主角及化名建卡！仅出场/说话且具名重要角色平铺顶层（中文译名做主名，外文/罗马音与昵称入 "别名"，已有必复用原主名；路人/普通宠物跳过；不会说人话动物伙伴附 "动物伙伴":true）；建档必填「身份锚点」与「活动模式」；情绪波动写「心事」，禁在「身份锚点」加临时括号备注；必返 "在场NPC"（无人 []）。
+6. 字段边界：「当前在做」写动作、「当前状态」写神态；「心事」写感受、「藏起来的打算」写私下行动（失效返 ""）、「当前目标」写中期奔头、「接下来想做」写下一步——四栏禁互抄，未变省略。「未完成事项」只记具名约定，禁编「超时/迟到」；错过改「已作废」写「结果」。仅确认死亡入 "移除NPC"。
 
 输出 JSON 结构：
 {
-  "剧情时间": "YYYY-MM-DD HH:mm（严格取自正文，无则省略）",
+  "剧情时间": "YYYY-MM-DD HH:mm（取自正文，无则省）",
   "主角位置": "正文结尾主角地点",
-  "主角化名": ["无则省略"],
-  "当前场景": "公开|独处|睡眠|危急（反锁附/反锁，常态省略）",
-  "场景暴露度": "open|blindspot|private（常态open可省）",
-  "在场NPC": ["每轮必返：仅实际同场正式名，无人返 []"],
+  "主角化名": ["无则省"],
+  "当前场景": "公开|独处|睡眠|危急（反锁附/反锁，常态省）",
+  "场景暴露度": "open|blindspot|private（常态省）",
+  "在场NPC": ["必返：仅实际同场正式名，无人 []"],
   "移除NPC": ["仅确认死亡"],
   "世界事件": [{"id":"已有填id/新建null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled填","涉事":["可选"]}],
-  "因果余响": [{"id":"已有id/新埋null","类":"world|npc","主":"NPC填名/world留空","因":"真有取舍或大冲击(<=35字)","态":"当前惯性/滤镜","钥":["2~3词"],"地":"地点","态变":"dormant|deepen|skew|heal|resolve"}],
-  "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["A","B"],"单向":true,"地点":"","内容":"真实私下事件(单向偷听/暗中照拂标单向:true)","余波":"实质后果同步写回状态卡","传闻":"可选"}],
-  "幕后支线": [{"id":"调度id","角色":"正式名","标题":"","状态":"active|done（在场交棒填handover）","当前进展":"","余波":"","公开影响":"可选"}],
-  "新命运钟": [{"scope":"npc|world","origin":"dynamic","npc":"世界钟可省","location":"","title":"","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray|world_event"}],
+  "因果余响": [{"id":"已有id/新埋null","类":"world|npc","主":"NPC填名/world留空","因":"真有取舍或冲击(<=35字)","态":"当前惯性/滤镜","钥":["2~3词"],"地":"地点","态变":"dormant|deepen|skew|heal|resolve"}],
+  "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["A","B"],"单向":true,"地点":"","内容":"私下事件(偷听/照拂标单向:true)","余波":"同步写回卡","传闻":"可选"}],
+  "幕后支线": [{"id":"调度id","角色":"正式名","标题":"","状态":"active|done（在场交棒handover）","当前进展":"","余波":"","公开影响":"可选"}],
+  "新命运钟": [{"scope":"npc|world","origin":"dynamic","npc":"世界钟省","location":"","title":"","deadlineDays":14,"outcome":"dead|critical|missing|leave|betray|world_event"}],
   "解除命运钟": ["已化解标题"],
   "角色名": {
-    "身份锚点": "底色+常去地+底线（新建必填）",
+    "身份锚点": "一句自然中文概括性格底色、常去地与底线，禁+号拼接（新建必填，已有禁改）",
     "活动模式": "坐镇幕后|一线奔走|受制/边缘（建档必填）",
     "对主角立场": "亲密|友善|中立|戒备|敌对",
     "互动信号": "亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对（仅在场实质互动填1个，否则省略）",
@@ -568,22 +569,11 @@ export function buildUpdateMessages({
   return { messages, cardChars: cardsJson.length };
 }
 
-function findExistingNpcByNameOrAlias(npcs, rawName) {
-  const target = String(rawName || "").trim();
-  if (!target) return null;
-  if (npcs[target]) return target;
-  for (const [formal, card] of Object.entries(npcs)) {
-    if (Array.isArray(card?.aliases) && card.aliases.includes(target)) {
-      return formal;
-    }
-  }
-  return null;
-}
 
 const OVERDUE_NOISE_RE =
   /(已过约定|已超时|超过约定|逾期.{0,6}(分钟|小时|天|未)|迟到.{0,6}(分钟|小时|天)|约定时间已过|仍未抵达|尚未赴约|错过约定时间)/;
 const OUTFIT_EVIDENCE_RE =
-  /(衣|服|裙|裤|袍|铠|甲|帽|鞋|靴|袜|袖|领|扣|带|披风|外套|内衣|睡衣|换装|换上|脱下|褪|扯|撕|破|脏|湿|沾|随身|背包|包里|口袋|佩戴|戴上|摘下|拿着|握着|取出|递出)/;
+  /(换装|换上|换了|改穿|穿上|脱下|脱掉|脱去|褪下|褪去|褪|扯|撕|破|裂|脏|湿|沾|弄脏|浸湿|摘下|取下|递出|递给|交出|塞进|放进|装进|收进|遗失|弄丢|掉落|丢失|损坏|划破|染血|溅上)/;
 const INJURY_EVIDENCE_RE =
   /(伤|血|痛|疼|淤青|青紫|红肿|骨折|断|裂|肿|晕|昏|虚弱|疲惫|疲劳|累|喘|汗|力竭|体力|脱力|发烧|生病|中毒|痊愈|好转|包扎|治|药|恢复)/;
 const CONCRETE_ACTION_RE =
@@ -1022,7 +1012,12 @@ export function mergeUpdateResponse(
     if ((cleanPlayer && key === cleanPlayer) || playerAliasSet.has(key)) continue;
     if (GENERIC_TITLES.has(key) || isInvalidNpcName(key)) continue;
 
-    const existingName = findExistingNpcByNameOrAlias(chatState.npcs, key);
+    const existingName = findExistingNpcByNameOrAlias(
+      chatState.npcs,
+      key,
+      val["别名"] ?? val.aliases ?? [],
+      typeof val["身份锚点"] === "string" ? val["身份锚点"] : ""
+    );
     if (existingName && isDeceased(chatState, existingName)) continue;
     if (ignoreSet && (ignoreSet.has(key) || (existingName && ignoreSet.has(existingName)))) continue;
 
@@ -1108,7 +1103,6 @@ export function mergeUpdateResponse(
         continue;
       }
       const hasDirective = Boolean(String(card.playerDirective || "").trim());
-      const hasFormedHabit = Array.isArray(card.habits) && card.habits.some((h) => h && h.stage === "formed");
       const strFields = [
         "位置", "当前在做", "当前状态", "生活状态",
         "心事", "藏起来的打算", "当前目标", "接下来想做",
@@ -1116,12 +1110,12 @@ export function mergeUpdateResponse(
       ];
       const clearableFields = new Set(["藏起来的打算", "伤势/体力"]);
       const clearSentinelRe = /^(无|没有|暂无|已清空|已解决|已放弃|已暴露|已恢复|痊愈|无伤)$/i;
-      // Preserve stable 身份锚点 unless empty/short, OR unlocked by pending playerDirective / formed evolved traits (guarding against destructive wipes)
+      // Physically lock 身份锚点 against routine overwrites: allow ONLY initial fill (empty/<8 chars) or explicit playerDirective
       if (typeof val["身份锚点"] === "string" && val["身份锚点"].trim()) {
         const nextAnc = val["身份锚点"].trim();
         if (!card["身份锚点"] || card["身份锚点"].length < 8) {
           card["身份锚点"] = nextAnc;
-        } else if ((hasDirective || hasFormedHabit) && nextAnc.length >= Math.min(8, Math.floor(card["身份锚点"].length * 0.5))) {
+        } else if (hasDirective && nextAnc.length >= Math.min(8, Math.floor(card["身份锚点"].length * 0.5))) {
           card["身份锚点"] = nextAnc;
         }
       }
@@ -1201,7 +1195,9 @@ export function mergeUpdateResponse(
       const nextAliases = [...(card.aliases || [])];
       if (key !== existingName) nextAliases.push(key);
       if (Array.isArray(val["别名"])) nextAliases.push(...val["别名"]);
+      else if (typeof val["别名"] === "string" && val["别名"].trim()) nextAliases.push(val["别名"]);
       if (Array.isArray(val.aliases)) nextAliases.push(...val.aliases);
+      else if (typeof val.aliases === "string" && val.aliases.trim()) nextAliases.push(val.aliases);
       card.aliases = normalizeAliases(nextAliases, existingName);
 
       if (Array.isArray(val["未完成事项"]) && val["未完成事项"].length) {

@@ -22,6 +22,100 @@ export function estimateTokens(input) {
 }
 
 /**
+ * Normalize entity name/alias for strict bidirectional equality matching:
+ * lowercase, strip whitespace and CJK/ASCII punctuation. Never splits surnames/titles/single chars.
+ */
+export function normalizeEntityNameKey(raw) {
+  return String(raw || "")
+    .toLowerCase()
+    .replace(/[\s·•・．.。，,、；;：:！!？?'"“”‘’()（）\[\]【】《》<>—\-_~/\\]+/g, "");
+}
+
+function stripRelationalGenderPhrases(anchor) {
+  return String(anchor || "")
+    // Strip phrases like "某人的妻子/丈夫/父亲/母亲/儿子/女儿/哥哥/妹妹" where the noun describes a relative
+    .replace(/(?:某人|主角|他|她|其|[\u4e00-\u9fa5]{1,6})的(?:丈夫|老公|妻子|老婆|太太|未婚夫|未婚妻|父亲|爸爸|母亲|妈妈|儿子|女儿|哥哥|弟弟|姐姐|妹妹|女友|男友|恋人|伴侣|师父|徒弟)/g, "")
+    .replace(/(?:育有|生有|带着|有个|有一)(?:一?个?)?(?:儿子|女儿|男孩|女孩|妹妹|弟弟|哥哥|姐姐)/g, "");
+}
+
+/**
+ * Reject merging two NPC entries if their core identity anchors clearly conflict on gender or species.
+ */
+export function hasIdentityGenderConflict(anchorA, anchorB) {
+  const cleanA = stripRelationalGenderPhrases(anchorA);
+  const cleanB = stripRelationalGenderPhrases(anchorB);
+  if (!cleanA || !cleanB) return false;
+  const detectGender = (s) => {
+    const isFemale = /(女性|女演员|女生|少女|女孩|女子|少妇|女人|女仆|女警|女医|女教师|女巫|女神|大小姐|千金|夫人|主妇|皇后|公主|王妃|修女|御姐|萝莉|母女|姐妹|娇妻|她)/.test(s);
+    const isMale = /(男性|男演员|男生|少年|男孩|男子|男人|大叔|老翁|少爷|公子|国王|王子|神父|兄长|父子|兄弟|他)/.test(s);
+    if (isFemale && !isMale) return "female";
+    if (isMale && !isFemale) return "male";
+    return "";
+  };
+  const gA = detectGender(cleanA);
+  const gB = detectGender(cleanB);
+  if (gA && gB && gA !== gB) return true;
+  const isAnimalOnly = (s) => /(不会说话的|普通|野生)?(老虎|猛虎|狼|犬|猫|马|鹰|熊|兽|宠物)(?!耳|娘|人|族|系)/.test(s) && !/(人类|少女|少年|男子|女子)/.test(s);
+  if (isAnimalOnly(cleanA) !== isAnimalOnly(cleanB) && (/(人类|少女|少年|男子|女子)/.test(cleanA) || /(人类|少女|少年|男子|女子)/.test(cleanB))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Collect strict full-name / full-alias normalized keys (length >= 2, excludes generic titles).
+ * Never splits surnames, titles, or single characters.
+ */
+export function buildEntityMatchKeys(rawName, aliases = []) {
+  const rawList = [rawName, ...normalizeAliases(aliases, "")];
+  const keys = new Set();
+  for (const item of rawList) {
+    const clean = String(item || "").trim();
+    if (!clean || GENERIC_TITLES.has(clean)) continue;
+    const norm = normalizeEntityNameKey(clean);
+    if (!norm || norm.length < 2) continue;
+    keys.add(norm);
+  }
+  return keys;
+}
+
+/**
+ * Bidirectional full-name / full-alias collision matcher with identity/gender conflict guard.
+ * Solves "工藤有希子" <-> "Kudo Yukiko" deduplication without merging same-surname relatives.
+ */
+export function findExistingNpcByNameOrAlias(npcs, rawName, incomingAliases = [], incomingAnchor = "") {
+  if (!npcs || typeof npcs !== "object") return null;
+  const target = String(rawName || "").trim();
+  if (!target && (!incomingAliases || (Array.isArray(incomingAliases) && !incomingAliases.length))) {
+    return null;
+  }
+  if (target && npcs[target]) {
+    if (!hasIdentityGenderConflict(npcs[target]?.["身份锚点"], incomingAnchor)) {
+      return target;
+    }
+    return null;
+  }
+  const incomingKeys = buildEntityMatchKeys(target, incomingAliases);
+  if (!incomingKeys.size) return null;
+
+  for (const [formal, card] of Object.entries(npcs)) {
+    if (!card || typeof card !== "object") continue;
+    const existingKeys = buildEntityMatchKeys(formal, card.aliases || []);
+    let collided = false;
+    for (const ik of incomingKeys) {
+      if (existingKeys.has(ik)) {
+        collided = true;
+        break;
+      }
+    }
+    if (!collided) continue;
+    if (hasIdentityGenderConflict(card["身份锚点"], incomingAnchor)) continue;
+    return formal;
+  }
+  return null;
+}
+
+/**
  * Normalize aliases: trim, deduplicate, remove formal name, single-char strings, and generic titles.
  */
 export function normalizeAliases(aliases, formalName = "") {
