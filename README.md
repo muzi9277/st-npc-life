@@ -1,6 +1,20 @@
-# NPC Life · 活世界（v4.6.8 独立原生扩展版）
+# NPC Life · 活世界（v4.6.9 独立原生扩展版）
 
 让 SillyTavern（酒馆）里的 NPC 拥有独立的幕后时间线、多拍个人大事件支线、防停滞调度、信息差（知情账本）、传闻扩散、同地擦肩与久别重逢偶遇、命运钟与严格隔离的副模型驱动。
+
+## v4.6.9 变更
+
+- **调度内核与防全知因果防火墙升级（Phase 1 & 2）**：
+  - **7 条 JS 硬锁与双通道去重**：统一扩展 `world.trends[]`（旧档 `visibility === "暗流"` 保守迁移为 `isPrivate: false`）；加载时幂等清洗重复 `eventId` 传闻与当事人自听八卦；`isPrivate: true` 物理拦截不入传闻/非涉事账本/公开简报；`L3` 大事件并发锁死 `<= 1`（结案后仅在跨天/大时间推进/大转场慢抬头掷骰），`L1/L2` 独立并行上限 `5`；`tierCap` 创建后只读。
+  - **双槽投递 + 隔音墙 + 防重摇误消费**：`overt_ticket` 与 `external_ticket` 双槽互不抢位（收编 `world.arcs` 交棒/余波/隔空动态），`scenePermeability === "sealed"` 仅静音 `external_ticket`；发主请求前拼装严格只读，定稿结算才自增 `deliveredCount`；未开分通道（`splitStage === false`）同样走统一 `<living_world_context>`；支持关键词/通用追问词动态绿灯热加载与每条事件独立静音按钮。
+  - **因果防火墙合并进现有结算（0 额外 API）**：注入 `{{pending_items}}` 并防御性解析 `landedIds` / `playerIgnoredIds` / `directInterventions` / `rejectedExaggerations`（仅记诊断日志，绝不篡改事件主干或推进阶段）/ `scenePermeability` / `metEntities`；`COMPACT_SYSTEM_PROMPT` 维持 2686 字精简规模。
+  - **后台异步世界书探索索引（`src/worldbookIndex.js`）**：预筛排除蓝灯/禁用/自写/meta 规则与已知角色，按核心名合并拆分条目并截断前 150 字，仅对预筛候选集算哈希（改无关蓝灯不重跑）；25 条/批异步分批执行、单批容错、防并发重入与跨聊天防串档丢弃；支持 `debutLocation` 反向引流与 `metEntities` 初见解除锚定，活世界页提供状态展示与手动重建按钮。
+- **🔥 统一「欲念轨（Desire Track）」与多角色特殊触发窗口（Phase 3）**：
+  - **同表分轨、物理隐私锁死**：复用 `world.trends[]`（`track: "world" | "desire"`）零平行表，默认开启且严格防 OOC 准入（NPC 卡片新增 `自动判定 / 强制允许 / 禁止入池`，排除动物/暂离/工具人）；`track === "desire"` 强制锁死 `isPrivate = true`，并彻底堵死 `worldbook.js`、`getPublicSnapshot` 与 `gmBridge.js` 对外泄密通道。
+  - **三轨并发与防冲突**：`world/L3 <= 1`、`world/L1L2 <= 5`、`desire <= 1` 互不阻塞；同角色已有活跃 `desire` 事件时禁止新开冲突 `world` 私密事件（反之亦然）。
+  - **4 种特殊触发窗口（发主请求前只读，不受 `sealed` 屏蔽）**：支持 `in_progress` 多回合场景锁（无视 `deliveredCount >= 2`）、睡前截停（双正则互斥：命中入睡词且未命中跳天亮词）、过夜倒补与清晨物理物证（非空 `backfillRecord` 保护，拒答保留原记录并亮红点 `unreadDot`）、以及 `location_bust` / `sealed_ambush` 即时窗口；支持 `clash`/`coop` 现场升级 `overpower`。
+  - **防卡死与冷却控制**：`desire` 特殊窗口投递后若未续报 `inProgressEventIds` 则同步硬释放结案并记录 `desireHistory` 启动 `desireCooldown`；设超时熔断（未触发超 10 轮静默结案、`in_progress` 超 6 轮强制结案）；冷却仅在结算前无活跃欲念事件且非本轮刚结案时 `-1`；卡片保留手动结案/删除与未读红点清除按钮。
+- **双 Depth 清晰区分 & 独立开关**：设置页保留唯一一组文案清晰的双 Depth 数值框（`活世界动态注入深度` vs `基础状态表 / 命运钟注入深度`），拆出世界事件/传闻/在场知情账本三个独立主对话注入开关，并新增 `backstageTendencyHint` 后台导演倾向备注（永不直注正文）。
 
 ## v4.6.8 变更
 
