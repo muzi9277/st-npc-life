@@ -1,4 +1,4 @@
-export const VERSION = "4.6.8";
+export const VERSION = "4.6.9";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -25,6 +25,19 @@ export const MAX_RUMORS = 20;
 export const MAX_QUEUE = 12;
 export const MAX_WORLD_TRENDS = 5;
 export const MAX_ACTIVE_WORLD_EVENTS = 3;
+export const MAX_L3_ACTIVE_EVENTS = 1;
+export const MAX_L1_L2_ACTIVE_EVENTS = 5;
+export const MAX_DESIRE_ACTIVE_EVENTS = 1;
+export const MAX_DESIRE_HISTORY = 10;
+export const EVENT_TIERS = ["L1", "L2", "L3"];
+export const EVENT_TRACKS = ["world", "desire"];
+export const DESIRE_GROUP_MODES = ["solo", "clash", "coop", "overpower"];
+export const TRIGGER_WINDOWS = ["standard", "sleep_intercept", "location_bust", "sealed_ambush"];
+export const DESIRE_TRACK_MODES = ["auto", "allow", "block"];
+export const EVENT_RADII = ["local", "network", "city"];
+export const EVENT_EXPOSURES = ["covert", "overt", "silent"];
+export const SCENE_PERMEABILITIES = ["sealed", "semi_open", "open"];
+export const DELIVERY_STATES = ["pending", "in_progress", "consumed"];
 export const MAX_INTERACTIONS = 15;
 export const MAX_ARCS = 20;
 export const MAX_RELATIONS = 30;
@@ -250,6 +263,10 @@ export function createDefaultSettings() {
     livingWorld: {
       enabled: true,
       worldTrendsEnabled: true,
+      injectWorldEventsInMain: true,
+      injectRumorsInMain: true,
+      injectKnowsInMain: true,
+      allowHighRiskNsfw: false,
       worldEventPace: "normal", // "calm" | "normal" | "lively"
       maxActiveWorldEvents: 3, // 1..5 active auto-created/tracked world events
       secretScriptEnabled: true, // Inject in-scene NPCs' hidden plans as actor subtext (max 3, Show Don't Tell)
@@ -280,7 +297,10 @@ export function createDefaultSettings() {
       privateFacetEnabled: true, // Dynamic Mask Modulator: private facet & active intimacy
       intimacyPace: "normal", // "restrained" | "normal" | "active" (0.7 / 1.0 / 1.4)
       adultBackstageEnabled: true, // Realistic adult backstage ledger (default ON per user request)
-      adultIntimacyBoundary: "strict" // "strict" | "harem" | "open"
+      adultIntimacyBoundary: "strict", // "strict" | "harem" | "open"
+      desireTrackEnabled: true, // Unified desire track inside world.trends[] (default ON, forced isPrivate=true)
+      desireCooldownTurns: 5, // Cooldown turns after a desire event settles
+      desireAllowOverpower: true // Allow clash/coop escalation or overpower ambush
     },
 
     // Cost control & token slimming
@@ -358,6 +378,12 @@ export function createEmptyChatState() {
         surfacedOutreachIds: [],
         surfacedEventIds: []
       },
+      scenePermeability: "semi_open", // "sealed" | "semi_open" | "open"
+      l3Cooldown: { remainingTurns: 0, currentProb: 0.12 },
+      highRiskNsfwCooldown: 0,
+      desireCooldown: 0,
+      desireHistory: [],
+      worldbookIndex: { hash: "", entities: [], updatedAt: 0 },
       sceneState: {
         mode: "",
         doorLocked: false,
@@ -394,6 +420,8 @@ export function createBlankNpcCard(overrides = {}) {
     scenePressure: null,
     relationalStance: null,
     privateMask: null,
+    backstageTendencyHint: "",
+    desireTrackMode: "auto",
     "衣物/随身物": "",
     "伤势/体力": "",
     ...overrides

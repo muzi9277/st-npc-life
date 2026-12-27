@@ -1,14 +1,22 @@
 import {
   ADULT_INTIMACY_BOUNDARIES,
   ARBITER_MODES,
+  DELIVERY_STATES,
+  DESIRE_GROUP_MODES,
+  DESIRE_TRACK_MODES,
   DIRECTION_HORIZONS,
   ECHO_STAGES,
+  EVENT_EXPOSURES,
+  EVENT_RADII,
+  EVENT_TIERS,
+  EVENT_TRACKS,
   HABIT_SOURCES,
   HABIT_STAGES,
   INTIMACY_PACES,
   KEYS,
   MASK_VISIBILITIES,
   MAX_ARCS,
+  MAX_DESIRE_HISTORY,
   MAX_FLOOR_ROLL_VERSIONS,
   MAX_FLOOR_SNAPSHOTS,
   MAX_NPC_CIRCLES,
@@ -21,8 +29,10 @@ import {
   NPC_STANCES,
   NPC_TIERS,
   REASONING_EFFORT_LEVELS,
+  SCENE_PERMEABILITIES,
   STAGE_INJECT_PACES,
   TRAIT_EVOLUTION_PACES,
+  TRIGGER_WINDOWS,
   WB_PRESETS,
   WORLD_EVENT_PACES,
   WORLD_EVENT_STAGES,
@@ -152,6 +162,16 @@ function mergeSettings(raw) {
     ...lwRaw,
     enabled: lwRaw.enabled !== false,
     worldTrendsEnabled: lwRaw.worldTrendsEnabled !== false && lwRaw.worldEventsEnabled !== false,
+    injectWorldEventsInMain:
+      typeof lwRaw.injectWorldEventsInMain === "boolean"
+        ? lwRaw.injectWorldEventsInMain
+        : lwRaw.worldTrendsEnabled !== false && lwRaw.worldEventsEnabled !== false,
+    injectRumorsInMain:
+      typeof lwRaw.injectRumorsInMain === "boolean"
+        ? lwRaw.injectRumorsInMain
+        : lwRaw.proseSurfacingEnabled !== false,
+    injectKnowsInMain: lwRaw.injectKnowsInMain !== false,
+    allowHighRiskNsfw: lwRaw.allowHighRiskNsfw === true,
     worldEventPace: validEventPace,
     maxActiveWorldEvents,
     stageInjectEnabled: lwRaw.stageInjectEnabled !== false && validStagePace !== "off",
@@ -179,7 +199,13 @@ function mergeSettings(raw) {
     adultBackstageEnabled: lwRaw.adultBackstageEnabled !== false,
     adultIntimacyBoundary: ADULT_INTIMACY_BOUNDARIES.includes(lwRaw.adultIntimacyBoundary)
       ? lwRaw.adultIntimacyBoundary
-      : "strict"
+      : "strict",
+    desireTrackEnabled: lwRaw.desireTrackEnabled !== false,
+    desireCooldownTurns: (() => {
+      const dc = toFiniteNumber(lwRaw.desireCooldownTurns);
+      return Number.isFinite(dc) ? Math.max(0, Math.min(20, Math.round(dc))) : 5;
+    })(),
+    desireAllowOverpower: lwRaw.desireAllowOverpower !== false
   };
   delete mergedLivingWorld.worldEventsEnabled;
   delete mergedLivingWorld.isolatedMode;
@@ -466,6 +492,9 @@ export function sanitizeNpcCard(name, raw = {}) {
   card.scenePressure = normalizeScenePressure(src.scenePressure);
   card.relationalStance = normalizeRelationalStance(src.relationalStance);
   card.privateMask = src.privateMask && typeof src.privateMask === "object" ? normalizePrivateMask(src.privateMask) : null;
+  card.backstageTendencyHint = String(src.backstageTendencyHint || "").trim().slice(0, 120);
+  const rawDesireMode = String(src.desireTrackMode || "").trim().toLowerCase();
+  card.desireTrackMode = DESIRE_TRACK_MODES.includes(rawDesireMode) ? rawDesireMode : "auto";
   if (typeof src.stanceShiftHint === "string" && src.stanceShiftHint.trim()) {
     card.stanceShiftHint = src.stanceShiftHint.trim().slice(0, 40);
   }
@@ -656,10 +685,60 @@ export function normalizeWorldTrend(raw = {}, { storyTime = "", floor = 0 } = {}
   const involvedNpcs = Array.from(new Set(rawInvolved.map((n) => String(n || "").trim()).filter(Boolean))).slice(0, 3);
   const fallout = String(src.fallout || src["余波"] || "").trim().slice(0, 80);
 
+  const id = String(src.eventId || src.id || `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`).trim();
+  const eventLocation = String(src.eventLocation || src.location || src["地点"] || "全域").trim() || "全域";
+  const rawTierCap = String(src.tierCap || src["烈度上限"] || "").trim().toUpperCase();
+  const tierCap = EVENT_TIERS.includes(rawTierCap) ? rawTierCap : "L2";
+  const rawRadius = String(src.radius || src["半径"] || "").trim().toLowerCase();
+  const radius = EVENT_RADII.includes(rawRadius) ? rawRadius : tierCap === "L1" ? "local" : tierCap === "L3" ? "city" : "network";
+  const rawTrack = String(src.track || "").trim().toLowerCase();
+  const track = EVENT_TRACKS.includes(rawTrack) ? rawTrack : "world";
+  // Conservative migration: legacy visibility === "暗流" MUST NOT auto-map to isPrivate = true.
+  // Phase 3 hard lock: track === "desire" ALWAYS forces isPrivate = true.
+  const isPrivate = track === "desire" ? true : src.isPrivate === true;
+  const rawGroupMode = String(src.groupMode || "").trim().toLowerCase();
+  const groupMode = DESIRE_GROUP_MODES.includes(rawGroupMode) ? rawGroupMode : "solo";
+  const rawWindow = String(src.triggerWindow || "").trim().toLowerCase();
+  const triggerWindow = TRIGGER_WINDOWS.includes(rawWindow) ? rawWindow : "standard";
+  const sceneDirective = String(src.sceneDirective || src["场景引导"] || "").trim().slice(0, 160);
+  const morningEvidence = String(src.morningEvidence || src["清晨物证"] || "").trim().slice(0, 80);
+  const backfilledOvernight = Boolean(src.backfilledOvernight);
+  const unreadDot = Boolean(src.unreadDot);
+  const inProgressRounds = Math.max(0, Math.round(toFiniteNumber(src.inProgressRounds) || 0));
+  const rawExposure = String(src.exposure || src["暴露策略"] || "").trim().toLowerCase();
+  const exposure = EVENT_EXPOSURES.includes(rawExposure)
+    ? rawExposure
+    : isPrivate
+      ? "covert"
+      : visibility === "暗流"
+        ? "silent"
+        : "overt";
+  const visibleSymptom = String(src.visibleSymptom || src["外显破绽"] || "").trim().slice(0, 24);
+  const overtAction = String(src.overtAction || src["明牌动作"] || "").trim().slice(0, 60);
+  const panelRecord = String(src.panelRecord || src["后台实录"] || content).trim().slice(0, 240);
+  const rawTriggers = Array.isArray(src.triggers)
+    ? src.triggers
+    : typeof src.triggers === "string" && src.triggers.trim()
+      ? src.triggers.split(/[,，、;；|\n]+/)
+      : [];
+  const triggers = Array.from(
+    new Set(rawTriggers.map((t) => String(t || "").trim().slice(0, 14)).filter((t) => t.length >= 2))
+  ).slice(0, 8);
+  const revealAnchor = String(src.revealAnchor || src["戳穿锚点"] || "").trim().slice(0, 80);
+  const passiveDrift = String(src.passiveDrift || src["自主滑坡"] || "").trim().slice(0, 80);
+  const npcAvailability = src.npcAvailability === "temporarily_away" ? "temporarily_away" : "present";
+  const anchoredUnmetTarget = src.anchoredUnmetTarget ? String(src.anchoredUnmetTarget).trim().slice(0, 28) : null;
+  const rawDeliv = String(src.deliveryState || "").trim().toLowerCase();
+  const deliveryState = DELIVERY_STATES.includes(rawDeliv) ? rawDeliv : "pending";
+  const deliveredCount = Math.max(0, Math.round(toFiniteNumber(src.deliveredCount) || 0));
+  const mutedInMainChat = Boolean(src.mutedInMainChat);
+
   return {
-    id: String(src.id || `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`),
+    id,
+    eventId: id,
     title,
-    location,
+    location: eventLocation,
+    eventLocation,
     content,
     stage,
     visibility,
@@ -668,6 +747,29 @@ export function normalizeWorldTrend(raw = {}, { storyTime = "", floor = 0 } = {}
     involvedNpcs,
     fallout,
     status,
+    tierCap,
+    radius,
+    isPrivate,
+    exposure,
+    visibleSymptom,
+    overtAction,
+    panelRecord,
+    triggers,
+    revealAnchor,
+    passiveDrift,
+    npcAvailability,
+    anchoredUnmetTarget,
+    deliveryState,
+    deliveredCount,
+    mutedInMainChat,
+    track,
+    groupMode,
+    triggerWindow,
+    sceneDirective,
+    morningEvidence,
+    backfilledOvernight,
+    unreadDot,
+    inProgressRounds,
     stageRounds: Math.max(0, Math.round(Number(src.stageRounds) || 0)),
     lastStageFloor: Number.isSafeInteger(toSafeInt(src.lastStageFloor)) ? toSafeInt(src.lastStageFloor) : safeFloor,
     createdFloor: Number.isSafeInteger(toSafeInt(src.createdFloor)) ? toSafeInt(src.createdFloor) : safeFloor,
@@ -773,6 +875,120 @@ export function normalizeDirection(raw = {}, { floor = 0 } = {}) {
   };
 }
 
+/**
+ * Idempotent cleanup for legacy rumors & knows:
+ * - Backfills eventId onto matching rumors when unique trend/arc title matches
+ * - Deduplicates world.rumors by eventId (keeps the latest entry per event)
+ * - Removes rumors linked to isPrivate === true events
+ * - Strips originNpc and involvedNpcs from rumor.heardBy and rumor-sourced knows
+ */
+export function sanitizeLegacyRumorsAndKnows(state) {
+  if (!state || typeof state !== "object" || !state.world) return state;
+  const trends = Array.isArray(state.world.trends) ? state.world.trends : [];
+  const arcs = Array.isArray(state.world.arcs) ? state.world.arcs : [];
+  const eventById = new Map();
+  const titleMatches = [];
+
+  for (const t of trends) {
+    if (!t) continue;
+    const eid = String(t.eventId || t.id || "").trim();
+    if (!eid) continue;
+    const involved = Array.isArray(t.involvedNpcs) ? t.involvedNpcs.filter(Boolean) : [];
+    const info = { id: eid, title: String(t.title || "").trim(), involved, isPrivate: t.isPrivate === true };
+    eventById.set(eid, info);
+    if (info.title.length >= 2) titleMatches.push(info);
+  }
+  for (const a of arcs) {
+    if (!a || !a.id) continue;
+    const involved = [a.npc, a.partner].filter(Boolean);
+    const info = { id: String(a.id).trim(), title: String(a.title || "").trim(), involved, isPrivate: a.isPrivate === true };
+    if (!eventById.has(info.id)) eventById.set(info.id, info);
+    if (info.title.length >= 2) titleMatches.push(info);
+  }
+
+  const rawRumors = Array.isArray(state.world.rumors) ? state.world.rumors : [];
+  const privateRumorIds = new Set();
+  const rumorMetaById = new Map();
+  const byEventId = new Map();
+  const cleanedOrder = [];
+
+  for (let i = 0; i < rawRumors.length; i++) {
+    const r = rawRumors[i];
+    if (!r || typeof r !== "object") continue;
+    let eid = String(r.eventId || "").trim();
+    if (!eid) {
+      const hay = `${r.rawFact || ""} ${r.content || ""}`;
+      const hits = titleMatches.filter((m) => m.title && hay.includes(m.title));
+      if (hits.length === 1) eid = hits[0].id;
+    }
+    if (eid) r.eventId = eid;
+    const linked = eid ? eventById.get(eid) : null;
+    if (r.isPrivate === true || linked?.isPrivate === true) {
+      if (r.id) privateRumorIds.add(String(r.id));
+      continue;
+    }
+    const involved = new Set([
+      ...(Array.isArray(r.involvedNpcs) ? r.involvedNpcs.filter(Boolean) : []),
+      ...(linked?.involved || [])
+    ]);
+    const origin = String(r.originNpc || "").trim();
+    const excludeSet = new Set(involved);
+    if (origin) excludeSet.add(origin);
+    r.involvedNpcs = Array.from(involved);
+    r.heardBy = Array.isArray(r.heardBy)
+      ? Array.from(new Set(r.heardBy.map((n) => String(n || "").trim()).filter((n) => n && !excludeSet.has(n))))
+      : [];
+
+    if (eid) {
+      const prevIdx = byEventId.get(eid);
+      if (prevIdx !== undefined) {
+        const prev = cleanedOrder[prevIdx];
+        const prevTs = Number(prev?.updatedAt || prev?.createdAt) || 0;
+        const curTs = Number(r.updatedAt || r.createdAt) || 0;
+        if (curTs >= prevTs) {
+          if (prev?.id && r.id && prev.id !== r.id) {
+            rumorMetaById.set(String(prev.id), { excludeSet, eventId: eid });
+          }
+          cleanedOrder[prevIdx] = r;
+        }
+      } else {
+        byEventId.set(eid, cleanedOrder.length);
+        cleanedOrder.push(r);
+      }
+    } else {
+      cleanedOrder.push(r);
+    }
+    if (r.id) rumorMetaById.set(String(r.id), { excludeSet, eventId: eid });
+  }
+  state.world.rumors = cleanedOrder;
+
+  if (Array.isArray(state.world.ledger?.knows)) {
+    state.world.ledger.knows = state.world.ledger.knows.filter((k) => {
+      if (!k || typeof k !== "object") return false;
+      if (k.source !== "rumor") return true;
+      const npcName = String(k.npc || "").trim();
+      const linkedEvt = k.eventId ? eventById.get(String(k.eventId).trim()) : null;
+      if (linkedEvt?.isPrivate === true) return false;
+      if (linkedEvt && npcName && linkedEvt.involved.includes(npcName)) return false;
+      if (k.rumorId) {
+        const rid = String(k.rumorId);
+        if (privateRumorIds.has(rid)) return false;
+        const rm = rumorMetaById.get(rid);
+        if (rm && npcName && rm.excludeSet.has(npcName)) return false;
+      }
+      const factStr = String(k.fact || "");
+      for (const m of titleMatches) {
+        if (m.title && factStr.includes(m.title)) {
+          if (m.isPrivate) return false;
+          if (npcName && m.involved.includes(npcName)) return false;
+        }
+      }
+      return true;
+    });
+  }
+  return state;
+}
+
 export function normalizeChatState(raw) {
   const base = createEmptyChatState();
   if (!raw || typeof raw !== "object") return base;
@@ -831,7 +1047,7 @@ export function normalizeChatState(raw) {
       }
     }
   }
-  return {
+  const normalized = {
     ...base,
     storyTime: String(raw.storyTime || ""),
     playerLocation: String(raw.playerLocation || "").trim(),
@@ -851,7 +1067,24 @@ export function normalizeChatState(raw) {
       ledger: {
         knows: Array.isArray(w.ledger?.knows) ? w.ledger.knows : []
       },
-      rumors: Array.isArray(w.rumors) ? w.rumors.filter((r) => r && typeof r === "object") : [],
+      rumors: Array.isArray(w.rumors)
+        ? w.rumors
+            .filter((r) => r && typeof r === "object")
+            .map((r) => {
+              const deliv = String(r.deliveryState || "").trim().toLowerCase();
+              return {
+                ...r,
+                eventId: String(r.eventId || "").trim(),
+                involvedNpcs: Array.isArray(r.involvedNpcs)
+                  ? Array.from(new Set(r.involvedNpcs.map((n) => String(n || "").trim()).filter(Boolean)))
+                  : [],
+                isPrivate: r.isPrivate === true,
+                deliveryState: DELIVERY_STATES.includes(deliv) ? deliv : "pending",
+                deliveredCount: Math.max(0, Math.round(toFiniteNumber(r.deliveredCount) || 0)),
+                mutedInMainChat: Boolean(r.mutedInMainChat)
+              };
+            })
+        : [],
       queue: Array.isArray(w.queue) ? w.queue : [],
       trends: Array.isArray(w.trends)
         ? w.trends.map((t) => normalizeWorldTrend(t)).filter((t) => t.content)
@@ -996,7 +1229,13 @@ export function normalizeChatState(raw) {
               outreachSent: Boolean(a.outreachSent),
               startedFloor: Number.isSafeInteger(toSafeInt(a.startedFloor)) ? toSafeInt(a.startedFloor) : -1,
               lastStepFloor: Number.isSafeInteger(toSafeInt(a.lastStepFloor)) ? toSafeInt(a.lastStepFloor) : -1,
-              lastStoryTime: String(a.lastStoryTime || "").trim()
+              lastStoryTime: String(a.lastStoryTime || "").trim(),
+              deliveryState: DELIVERY_STATES.includes(String(a.deliveryState || "").trim().toLowerCase())
+                ? String(a.deliveryState).trim().toLowerCase()
+                : "pending",
+              deliveredCount: Math.max(0, Math.round(toFiniteNumber(a.deliveredCount) || 0)),
+              mutedInMainChat: Boolean(a.mutedInMainChat),
+              isPrivate: a.isPrivate === true
             }))
         : [],
       arcMeta: (() => {
@@ -1038,6 +1277,38 @@ export function normalizeChatState(raw) {
           }
         };
       })(),
+      scenePermeability: SCENE_PERMEABILITIES.includes(String(w.scenePermeability || "").trim().toLowerCase())
+        ? String(w.scenePermeability).trim().toLowerCase()
+        : "semi_open",
+      l3Cooldown: (() => {
+        const lc = w.l3Cooldown && typeof w.l3Cooldown === "object" ? w.l3Cooldown : {};
+        const rem = toFiniteNumber(lc.remainingTurns);
+        const prob = toFiniteNumber(lc.currentProb);
+        return {
+          remainingTurns: Number.isFinite(rem) ? Math.max(0, Math.round(rem)) : 0,
+          currentProb: Number.isFinite(prob) ? Math.max(0, Math.min(1, prob)) : 0.12,
+          awaitingMajorRoll: Boolean(lc.awaitingMajorRoll)
+        };
+      })(),
+      highRiskNsfwCooldown: (() => {
+        const hr = toFiniteNumber(w.highRiskNsfwCooldown);
+        return Number.isFinite(hr) ? Math.max(0, Math.round(hr)) : 0;
+      })(),
+      desireCooldown: (() => {
+        const dc = toFiniteNumber(w.desireCooldown);
+        return Number.isFinite(dc) ? Math.max(0, Math.round(dc)) : 0;
+      })(),
+      desireHistory: Array.isArray(w.desireHistory)
+        ? Array.from(new Set(w.desireHistory.map((x) => String(x || "").trim().slice(0, 48)).filter(Boolean))).slice(-MAX_DESIRE_HISTORY)
+        : [],
+      worldbookIndex: (() => {
+        const wi = w.worldbookIndex && typeof w.worldbookIndex === "object" ? w.worldbookIndex : {};
+        return {
+          hash: String(wi.hash || "").trim(),
+          entities: Array.isArray(wi.entities) ? wi.entities : [],
+          updatedAt: Number.isFinite(Number(wi.updatedAt)) ? Number(wi.updatedAt) : 0
+        };
+      })(),
       sceneState: (() => {
         const ss = w.sceneState && typeof w.sceneState === "object" ? w.sceneState : {};
         const vis = String(ss.visibility || "").trim().toLowerCase();
@@ -1051,6 +1322,7 @@ export function normalizeChatState(raw) {
       })()
     }
   };
+  return sanitizeLegacyRumorsAndKnows(normalized);
 }
 
 /**
@@ -1099,6 +1371,9 @@ export function saveChatState(host, state) {
 export function buildStateSnapPayload(state, floorId = -1, { alreadyNormalized = false } = {}) {
   const clean = alreadyNormalized ? state : normalizeChatState(state);
   const fl = toSafeInt(floorId);
+  const worldClone = deepClone(clean.world || {});
+  // Exclude large rebuildable worldbook index cache from per-floor snapshots.
+  delete worldClone.worldbookIndex;
   return {
     floor: Number.isSafeInteger(fl) ? fl : clean.lastProcessedFloor,
     storyTime: clean.storyTime,
@@ -1108,15 +1383,23 @@ export function buildStateSnapPayload(state, floorId = -1, { alreadyNormalized =
     lastProcessedSwipe: clean.lastProcessedSwipe,
     lastProcessedHash: clean.lastProcessedHash,
     npcs: deepClone(clean.npcs),
-    world: deepClone(clean.world)
+    world: worldClone
   };
 }
 
 export function restoreStateFromSnap(currentState, snap, maxSnapshotFloor = null) {
   const state = normalizeChatState(currentState);
   if (!snap || typeof snap !== "object" || !snap.npcs) return state;
+  const preservedWbIndex = state.world?.worldbookIndex
+    ? deepClone(state.world.worldbookIndex)
+    : { hash: "", entities: [], updatedAt: 0 };
   state.npcs = normalizeChatState({ npcs: snap.npcs }).npcs;
   state.world = normalizeChatState({ world: snap.world }).world;
+  if (!state.world.worldbookIndex?.hash && preservedWbIndex.hash) {
+    state.world.worldbookIndex = preservedWbIndex;
+  } else if (preservedWbIndex.entities?.length && !state.world.worldbookIndex?.entities?.length) {
+    state.world.worldbookIndex = preservedWbIndex;
+  }
   state.storyTime = String(snap.storyTime || "");
   state.playerLocation = String(snap.playerLocation || "").trim();
   state.playerAliases = Array.isArray(snap.playerAliases) ? [...snap.playerAliases] : [];

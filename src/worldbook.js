@@ -136,7 +136,7 @@ export function formatPublicLivingWorldDigest(chatState, settings, { currentFloo
   if (settings?.livingWorld?.worldTrendsEnabled !== false) {
     const allTrends = Array.isArray(w.trends) ? w.trends : [];
     const pubActive = allTrends
-      .filter((t) => t && t.status === "active" && t.visibility !== "暗流" && t.scope !== "暗流")
+      .filter((t) => t && t.status === "active" && t.visibility !== "暗流" && t.scope !== "暗流" && t.isPrivate !== true && t.track !== "desire")
       .slice(0, 3);
     const recentSettled = allTrends
       .filter(
@@ -145,6 +145,8 @@ export function formatPublicLivingWorldDigest(chatState, settings, { currentFloo
           t.status === "settled" &&
           t.visibility !== "暗流" &&
           t.scope !== "暗流" &&
+          t.isPrivate !== true &&
+          t.track !== "desire" &&
           Number.isSafeInteger(Number(t.settledFloor)) &&
           t.settledFloor >= 0 &&
           safeFloor >= 0 &&

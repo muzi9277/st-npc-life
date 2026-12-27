@@ -123,6 +123,8 @@ export function selectBridgeCandidateEvent(
         t &&
         t.status === "active" &&
         t.visibility === "公开" &&
+        t.isPrivate !== true &&
+        t.track !== "desire" &&
         t.stage === "高潮" &&
         t.id &&
         !surfacedEvents.has(t.id)
@@ -217,7 +219,7 @@ export function buildNpcLifeBridgeSnapshot(
   }).filter((n) => !deceasedMap[n]);
 
   const publicEvents = (Array.isArray(safeState.world?.trends) ? safeState.world.trends : [])
-    .filter((t) => t && t.status === "active" && t.visibility !== "暗流" && t.scope !== "暗流")
+    .filter((t) => t && t.status === "active" && t.visibility !== "暗流" && t.scope !== "暗流" && t.isPrivate !== true && t.track !== "desire")
     .slice(0, 5)
     .map((t) => ({
       id: String(t.id || ""),

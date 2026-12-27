@@ -6,7 +6,43 @@
  * 但要是一声不响直接拿走，他会觉得不礼貌并且掉小珍珠的 (；′⌒`)
  */
 
-import { DETAIL_STATUS_FIELDS, ECHO_STAGES, HABIT_SOURCES, HABIT_STAGES, HEARD_RUMOR_FADE_FLOORS, KEYS, MAX_ACTIVE_WORLD_EVENTS, MAX_ARCS, MAX_HEARD_RUMORS_PER_NPC, MAX_INTERACTIONS, MAX_NPC_ECHOES_PER_NPC, MAX_NPC_HABITS, MAX_QUEUE, MAX_RELATIONS, MAX_RUMORS, MAX_TERMINAL_LEDGER, MAX_WORLD_ECHOES, MAX_WORLD_TRENDS, NPC_ACTIVITY_MODES, NPC_BOND_KINDS, NPC_STANCES, NPC_TIERS, PLACEHOLDER_NPC_NAMES, WORLD_EVENT_STAGES, WORLD_EVENT_VISIBILITIES, WORLD_FLAVOR_DEFS, getEnabledDetailFields } from "./constants.js";
+import {
+  DETAIL_STATUS_FIELDS,
+  ECHO_STAGES,
+  EVENT_EXPOSURES,
+  EVENT_RADII,
+  EVENT_TIERS,
+  HABIT_SOURCES,
+  HABIT_STAGES,
+  HEARD_RUMOR_FADE_FLOORS,
+  KEYS,
+  MAX_ACTIVE_WORLD_EVENTS,
+  MAX_ARCS,
+  MAX_DESIRE_ACTIVE_EVENTS,
+  MAX_DESIRE_HISTORY,
+  MAX_HEARD_RUMORS_PER_NPC,
+  MAX_INTERACTIONS,
+  MAX_L1_L2_ACTIVE_EVENTS,
+  MAX_L3_ACTIVE_EVENTS,
+  MAX_NPC_ECHOES_PER_NPC,
+  MAX_NPC_HABITS,
+  MAX_QUEUE,
+  MAX_RELATIONS,
+  MAX_RUMORS,
+  MAX_TERMINAL_LEDGER,
+  MAX_WORLD_ECHOES,
+  MAX_WORLD_TRENDS,
+  NPC_ACTIVITY_MODES,
+  NPC_BOND_KINDS,
+  NPC_STANCES,
+  NPC_TIERS,
+  PLACEHOLDER_NPC_NAMES,
+  SCENE_PERMEABILITIES,
+  WORLD_EVENT_STAGES,
+  WORLD_EVENT_VISIBILITIES,
+  WORLD_FLAVOR_DEFS,
+  getEnabledDetailFields
+} from "./constants.js";
 import { callSubApi, parseJsonRobust, recordDiagnostic, sleepWithAbort } from "./api.js";
 import { normalizeEcho, normalizeNpcCircles, normalizeNpcHabits, normalizeSubjectiveNotes, normalizeWorldTrend } from "./storage.js";
 import { applyDirectionUpdatesFromSubApi, buildDirectionStageHints, getActiveDirectionTargetNpcs, hasCalmDirectionActive } from "./directions.js";
@@ -34,6 +70,7 @@ import {
   textMentionsNpc
 } from "./text.js";
 import { formatWorldbookEntry } from "./worldbook.js";
+import { selectUnmetWorldbookCandidates } from "./worldbookIndex.js";
 import { describeRelationshipNuance, resolveNpcBondKindSmart, updateNpcRelationshipProfile } from "./relationship.js";
 import { getTraitEvolutionPaceConfig, resolveNpcMaskDirective } from "./maskModulator.js";
 
@@ -43,7 +80,7 @@ const INTERNAL_CARD_KEYS = new Set([
   "seekingSinceFloor", "tierLocked", "lastUpdatedFloor", "stanceSoftenStreak", "activityModeLocked",
   "stanceShiftHint", "bondKindLocked", "entityKind", "entityKindLocked",
   "userEditedAtFloor", "userEditedFields", "playerDirective", "relProfile", "habits",
-  "scenePressure", "relationalStance", "privateMask"
+  "scenePressure", "relationalStance", "privateMask", "backstageTendencyHint", "desireTrackMode"
 ]);
 
 export function isAnimalCompanion(card) {
@@ -256,7 +293,7 @@ export function knowsAppliesToNpc(k, name) {
  */
 export function recordKnows(
   chatState,
-  { npc, npcs = null, fact, source = "witness", storyTime = "", floorId = -1, rumorId = "", interactionId = "" } = {}
+  { npc, npcs = null, fact, source = "witness", storyTime = "", floorId = -1, rumorId = "", interactionId = "", eventId = "" } = {}
 ) {
   const cleanNpcs = Array.isArray(npcs)
     ? Array.from(new Set(npcs.map((n) => String(n || "").trim()).filter((n) => n && !isDeceased(chatState, n))))
@@ -297,7 +334,8 @@ export function recordKnows(
     storyTime,
     floor: safeFloor,
     lastFloor: safeFloor,
-    rumorId: String(rumorId || "")
+    rumorId: String(rumorId || ""),
+    ...(eventId ? { eventId: String(eventId) } : {})
   };
   if (cleanNpcs.length) entry.npcs = cleanNpcs;
   if (interactionId) entry.interactionId = String(interactionId);
@@ -357,23 +395,110 @@ export function distortRumorLocally(text, hops = 1) {
   return `${prefix}${clean.replace(/^据说|^听说/, "")}`;
 }
 
-export function pushRumor(chatState, { originNpc, location, content, isSecret = false, originType = "npc" }) {
+export function pushRumor(
+  chatState,
+  {
+    originNpc,
+    location,
+    content,
+    isSecret = false,
+    originType = "npc",
+    eventId = "",
+    involvedNpcs = [],
+    isPrivate = false,
+    radius = "",
+    eventLocation = ""
+  }
+) {
+  const cleanEventId = String(eventId || "").trim();
+  const linkedTrend = cleanEventId
+    ? (chatState?.world?.trends || []).find((t) => t && (t.eventId === cleanEventId || t.id === cleanEventId))
+    : null;
+  const linkedArc = cleanEventId
+    ? (chatState?.world?.arcs || []).find((a) => a && a.id === cleanEventId)
+    : null;
+  // Hard Lock 2: Physical privacy isolation — private events NEVER enter rumor pool.
+  if (isPrivate === true || linkedTrend?.isPrivate === true || linkedArc?.isPrivate === true) {
+    return null;
+  }
+
   const rumors = chatState.world.rumors;
   const body = isSecret ? `隐约有消息提到${location || "某处"}最近好像有点动静` : String(content || "").trim();
   if (!body) return null;
-  const existing = rumors.find((r) => (r.rawFact || r.content) === body && r.originNpc === (originNpc || ""));
-  if (existing) return existing;
+
+  const cleanOrigin = String(originNpc || "").trim();
+  const mergedInvolved = Array.from(
+    new Set([
+      ...(Array.isArray(involvedNpcs) ? involvedNpcs : []),
+      ...(Array.isArray(linkedTrend?.involvedNpcs) ? linkedTrend.involvedNpcs : []),
+      ...(linkedArc ? [linkedArc.npc, linkedArc.partner] : [])
+    ].map((n) => String(n || "").trim()).filter(Boolean))
+  );
+  const excludeSet = new Set(mergedInvolved);
+  if (cleanOrigin) excludeSet.add(cleanOrigin);
+  const loc = String(eventLocation || location || linkedTrend?.eventLocation || linkedTrend?.location || "").trim();
+  const normRadius = EVENT_RADII.includes(String(radius || "").trim().toLowerCase())
+    ? String(radius).trim().toLowerCase()
+    : linkedTrend?.radius || "network";
+
+  // Hard Lock 1: Upsert by eventId so multi-stage events never stack duplicate rumors.
+  if (cleanEventId) {
+    const existingByEvt = rumors.find((r) => r && r.eventId === cleanEventId);
+    if (existingByEvt) {
+      existingByEvt.originNpc = cleanOrigin;
+      existingByEvt.location = loc;
+      existingByEvt.eventLocation = loc;
+      existingByEvt.radius = normRadius;
+      existingByEvt.rawFact = body;
+      existingByEvt.content = body;
+      existingByEvt.tier = "耳语";
+      existingByEvt.isSecret = Boolean(isSecret);
+      existingByEvt.originType = String(originType || existingByEvt.originType || "npc");
+      existingByEvt.involvedNpcs = mergedInvolved;
+      existingByEvt.heardBy = Array.isArray(existingByEvt.heardBy)
+        ? existingByEvt.heardBy.filter((n) => n && !excludeSet.has(n))
+        : [];
+      existingByEvt.deliveryState = "pending";
+      existingByEvt.deliveredCount = 0;
+      existingByEvt.faded = false;
+      existingByEvt.quietRounds = 0;
+      existingByEvt.updatedAt = Date.now();
+      return existingByEvt;
+    }
+  }
+
+  const existing = rumors.find((r) => (r.rawFact || r.content) === body && r.originNpc === cleanOrigin);
+  if (existing) {
+    if (cleanEventId && !existing.eventId) existing.eventId = cleanEventId;
+    if (mergedInvolved.length) {
+      existing.involvedNpcs = Array.from(new Set([...(existing.involvedNpcs || []), ...mergedInvolved]));
+    }
+    existing.heardBy = Array.isArray(existing.heardBy)
+      ? existing.heardBy.filter((n) => n && !excludeSet.has(n))
+      : [];
+    return existing;
+  }
+
   const entry = {
     id: `rm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-    originNpc: originNpc || "",
-    location: location || "",
+    eventId: cleanEventId,
+    originNpc: cleanOrigin,
+    involvedNpcs: mergedInvolved,
+    location: loc,
+    eventLocation: loc,
+    radius: normRadius,
     rawFact: body,
     content: body,
     tier: "耳语",
     isSecret: Boolean(isSecret),
+    isPrivate: false,
     originType: String(originType || "npc"),
     hops: 0,
-    heardBy: originNpc ? [originNpc] : [],
+    // Hard Lock 1: NEVER put originNpc or involvedNpcs into heardBy!
+    heardBy: [],
+    deliveryState: "pending",
+    deliveredCount: 0,
+    mutedInMainChat: false,
     createdAt: Date.now()
   };
   rumors.push(entry);
@@ -413,11 +538,35 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1, opts = {}) {
   );
   let propagated = 0;
 
+  const trendById = new Map();
+  for (const t of chatState.world.trends || []) {
+    if (!t) continue;
+    const tid = String(t.eventId || t.id || "").trim();
+    if (tid) trendById.set(tid, t);
+  }
+  const arcById = new Map();
+  for (const a of chatState.world.arcs || []) {
+    if (a && a.id) arcById.set(String(a.id).trim(), a);
+  }
+
   for (const rumor of rumors) {
     if (!rumor || rumor.faded) continue;
+    const linkedTrend = rumor.eventId ? trendById.get(String(rumor.eventId).trim()) : null;
+    const linkedArc = rumor.eventId ? arcById.get(String(rumor.eventId).trim()) : null;
+    // Hard Lock 2: Physical privacy isolation
+    if (rumor.isPrivate === true || linkedTrend?.isPrivate === true || linkedArc?.isPrivate === true) continue;
     if (!rumor.rawFact && rumor.content) rumor.rawFact = rumor.content;
     if (!Array.isArray(rumor.heardBy)) rumor.heardBy = [];
-    const rLoc = String(rumor.location || "").trim();
+    const excludeSet = new Set([
+      ...(Array.isArray(rumor.involvedNpcs) ? rumor.involvedNpcs : []),
+      ...(Array.isArray(linkedTrend?.involvedNpcs) ? linkedTrend.involvedNpcs : []),
+      ...(linkedArc ? [linkedArc.npc, linkedArc.partner] : []),
+      rumor.originNpc || ""
+    ].map((x) => String(x || "").trim()).filter(Boolean));
+    // Hard Lock 1: Purge participants from heardBy if present
+    rumor.heardBy = rumor.heardBy.filter((n) => n && !excludeSet.has(n));
+    const rLoc = String(rumor.eventLocation || rumor.location || linkedTrend?.eventLocation || "").trim();
+    const rRadius = String(rumor.radius || linkedTrend?.radius || "network").trim().toLowerCase();
     const rAnchors = getAnchors(rLoc);
     const isMajorNews = rumor.originType === "world_event" || rumor.originType === "clock";
     let addedThisRumor = 0;
@@ -426,7 +575,8 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1, opts = {}) {
       for (const [name, card] of Object.entries(npcs)) {
         if (propagated >= maxTotalPropagated || addedThisRumor >= maxPerRumor || (Number(rumor.hops) || 0) >= 4) break;
         if (!card || card.tracked === false || isDeceased(chatState, name) || isAnimalCompanion(card)) continue;
-        if (rumor.heardBy.includes(name)) continue;
+        // Hard Lock 1: Never let originNpc or involvedNpcs "hear gossip about themselves"
+        if (excludeSet.has(name) || rumor.heardBy.includes(name)) continue;
 
         const npcLoc = String(card["位置"] || "").trim();
         const busyBlob = `${card["当前在做"] || ""} ${card["当前状态"] || ""}`;
@@ -445,6 +595,7 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1, opts = {}) {
         // Isolated indoors (private home / bathroom / bedroom) or tiny elapsed time blocks outside hearsay
         if (PRIVATE_HOME_RE.test(npcLoc) && !directLocMatched) continue;
         if (isTinyGap && !directLocMatched) continue;
+        if (rRadius === "local" && !directLocMatched) continue;
 
         const locMatched = directLocMatched || (anchorMatched && (isMajorNews || (Number(rumor.hops) || 0) < 2));
 
@@ -454,9 +605,13 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1, opts = {}) {
           DISTANT_LOC_RE.test(rLoc) ||
           DISTANT_LOC_RE.test(npcLoc);
 
+        const spreadSources = rumor.originNpc && !rumor.heardBy.includes(rumor.originNpc)
+          ? [rumor.originNpc, ...rumor.heardBy]
+          : rumor.heardBy;
+
         let viaCircle = "";
         if (!locMatched && !crossBlocked && Array.isArray(card["圈子"]) && card["圈子"].length) {
-          for (const heardName of rumor.heardBy) {
+          for (const heardName of spreadSources) {
             const hCircles = npcs[heardName]?.["圈子"];
             if (!Array.isArray(hCircles) || !hCircles.length) continue;
             const shared = card["圈子"].find((c) => hCircles.includes(c));
@@ -469,7 +624,7 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1, opts = {}) {
 
         let viaRelation = false;
         if (!locMatched && !viaCircle && !crossBlocked) {
-          viaRelation = rumor.heardBy.some((heardName) => {
+          viaRelation = spreadSources.some((heardName) => {
             const rel = relMap.get(npcPairSig(heardName, name));
             return Boolean(
               rel &&
@@ -512,7 +667,8 @@ export function diffuseRumorsLocal(chatState, currentFloor = -1, opts = {}) {
             source: "rumor",
             storyTime: chatState.storyTime,
             floorId: safeFloor,
-            rumorId: rumor.id
+            rumorId: rumor.id,
+            eventId: rumor.eventId || ""
           });
         }
       }
@@ -2879,17 +3035,22 @@ export function upsertWorldTrend(chatState, rawInput = {}) {
 
 function notifyWorldEventKnows(chatState, ev, factText, { allowPublicSpread = false } = {}) {
   if (!ev || !factText || !chatState?.npcs) return;
+  const eventId = String(ev.eventId || ev.id || "").trim();
   const sent = new Set();
+  // Hard Lock 1: Participants witness their own events — NEVER log involvedNpcs as source:"rumor".
   for (const name of ev.involvedNpcs || []) {
     if (!name || !chatState.npcs[name] || isDeceased(chatState, name)) continue;
     recordKnows(chatState, {
       npc: name,
       fact: factText,
-      source: ev.visibility === "暗流" ? "witness" : "rumor",
-      storyTime: chatState.storyTime || ""
+      source: "witness",
+      storyTime: chatState.storyTime || "",
+      eventId
     });
     sent.add(name);
   }
+  // Hard Lock 2: Private events NEVER spread to non-involved NPCs.
+  if (ev.isPrivate === true) return;
   if (!allowPublicSpread || !ev.location || ev.location === "全域") return;
   const evAnchors = extractLocationAnchors(ev.location);
   let localCount = 0;
@@ -2907,7 +3068,8 @@ function notifyWorldEventKnows(chatState, ev, factText, { allowPublicSpread = fa
         npc: name,
         fact: factText,
         source: "rumor",
-        storyTime: chatState.storyTime || ""
+        storyTime: chatState.storyTime || "",
+        eventId
       });
       localCount++;
     }
@@ -2915,11 +3077,84 @@ function notifyWorldEventKnows(chatState, ev, factText, { allowPublicSpread = fa
 }
 
 /**
+ * Hard Lock 3: Dual-track concurrency check for L3 major events vs L1/L2 parallel events.
+ */
+export function evaluateL3Availability(chatState) {
+  const trends = Array.isArray(chatState?.world?.trends) ? chatState.world.trends : [];
+  const activeL3Count = trends.filter((t) => t && t.status === "active" && t.tierCap === "L3").length;
+  const activeL1L2Count = trends.filter((t) => t && t.status === "active" && t.tierCap !== "L3").length;
+  const lc = chatState?.world?.l3Cooldown && typeof chatState.world.l3Cooldown === "object"
+    ? chatState.world.l3Cooldown
+    : { remainingTurns: 0, currentProb: 0.12, awaitingMajorRoll: false };
+  const remainingTurns = Math.max(0, Math.round(Number(lc.remainingTurns) || 0));
+  const currentProb = Number.isFinite(Number(lc.currentProb)) ? Math.max(0, Math.min(1, Number(lc.currentProb))) : 0.12;
+  const awaitingMajorRoll = Boolean(lc.awaitingMajorRoll);
+  if (activeL3Count >= MAX_L3_ACTIVE_EVENTS) {
+    return { allowed: false, reason: "active_l3_exists", activeL3Count, activeL1L2Count, remainingTurns, currentProb, awaitingMajorRoll };
+  }
+  if (remainingTurns > 0) {
+    return { allowed: false, reason: "l3_cooldown", activeL3Count, activeL1L2Count, remainingTurns, currentProb, awaitingMajorRoll };
+  }
+  if (awaitingMajorRoll) {
+    return { allowed: false, reason: "awaiting_major_transition", activeL3Count, activeL1L2Count, remainingTurns, currentProb, awaitingMajorRoll };
+  }
+  return { allowed: true, reason: "ready", activeL3Count, activeL1L2Count, remainingTurns, currentProb, awaitingMajorRoll };
+}
+
+/**
+ * Advance L3 cooldown counter once per settled turn; slow ramp-up probability only after major transitions.
+ */
+export function tickL3Cooldown(chatState, { majorTransition = false, rollValue = null } = {}) {
+  if (!chatState?.world) return { triggered: false, remainingTurns: 0, currentProb: 0.12, awaitingMajorRoll: false };
+  if (!chatState.world.l3Cooldown || typeof chatState.world.l3Cooldown !== "object") {
+    chatState.world.l3Cooldown = { remainingTurns: 0, currentProb: 0.12, awaitingMajorRoll: false };
+  }
+  const lc = chatState.world.l3Cooldown;
+  const hasActiveL3 = (chatState.world.trends || []).some((t) => t && t.status === "active" && t.tierCap === "L3");
+  if (hasActiveL3) {
+    return {
+      triggered: false,
+      remainingTurns: Math.max(0, Math.round(Number(lc.remainingTurns) || 0)),
+      currentProb: Number(lc.currentProb) || 0.12,
+      awaitingMajorRoll: false
+    };
+  }
+  if ((Number(lc.remainingTurns) || 0) > 0) {
+    lc.remainingTurns = Math.max(0, Math.round(Number(lc.remainingTurns) || 0) - 1);
+    return {
+      triggered: false,
+      remainingTurns: lc.remainingTurns,
+      currentProb: Number(lc.currentProb) || 0.12,
+      awaitingMajorRoll: Boolean(lc.awaitingMajorRoll)
+    };
+  }
+  if (lc.awaitingMajorRoll && majorTransition) {
+    const prob = Number.isFinite(Number(lc.currentProb)) ? Math.max(0, Math.min(1, Number(lc.currentProb))) : 0.12;
+    const roll = rollValue != null && Number.isFinite(Number(rollValue)) ? Number(rollValue) : Math.random();
+    if (roll < prob) {
+      lc.currentProb = 0.12;
+      lc.awaitingMajorRoll = false;
+      return { triggered: true, remainingTurns: 0, currentProb: lc.currentProb, awaitingMajorRoll: false };
+    }
+    lc.currentProb = Math.min(1, Number((prob + 0.05).toFixed(2)));
+    lc.awaitingMajorRoll = true;
+  }
+  return {
+    triggered: false,
+    remainingTurns: 0,
+    currentProb: Number(lc.currentProb) || 0.12,
+    awaitingMajorRoll: Boolean(lc.awaitingMajorRoll)
+  };
+}
+
+/**
  * 0-extra-request local dice + anti-stall director for Living World Events (near + distant dual-track creation).
  */
 export function planWorldEventDirectives(chatState, settings, { inSceneNames = [], currentFloor = 0 } = {}) {
+  const l3Status = evaluateL3Availability(chatState);
+  const allowL3Event = l3Status.allowed;
   if (settings?.livingWorld?.worldTrendsEnabled === false) {
-    return { lines: [], seed: "", mode: "off" };
+    return { lines: [], seed: "", mode: "off", allowL3Event: false };
   }
   const safeFloor = Number.isFinite(Number(currentFloor)) ? Number(currentFloor) : 0;
   const meta = ensureWorldEventMeta(chatState);
@@ -2933,7 +3168,10 @@ export function planWorldEventDirectives(chatState, settings, { inSceneNames = [
         ? { stallLimit: 1, createCooldown: 1 }
         : { stallLimit: 2, createCooldown: 2 };
   const rawMax = Number(settings?.livingWorld?.maxActiveWorldEvents);
-  const maxActive = Number.isFinite(rawMax) ? Math.max(1, Math.min(5, Math.round(rawMax))) : MAX_ACTIVE_WORLD_EVENTS;
+  const maxL1L2 = Number.isFinite(rawMax)
+    ? Math.max(1, Math.min(MAX_L1_L2_ACTIVE_EVENTS, Math.round(rawMax)))
+    : MAX_ACTIVE_WORLD_EVENTS;
+  const maxActive = maxL1L2 + (l3Status.activeL3Count > 0 ? 1 : 0);
 
   const lines = [];
   let createdSeed = "";
@@ -2984,7 +3222,7 @@ export function planWorldEventDirectives(chatState, settings, { inSceneNames = [
       );
       createdSeed = `echo:${echoPick.id}`;
       mode = mode === "idle" ? "create_echo" : `${mode}+create_echo`;
-      return { lines, seed: createdSeed, mode };
+      return { lines, seed: createdSeed, mode, allowL3Event };
     }
 
     const inSceneSet = new Set(inSceneNames || []);
@@ -3026,7 +3264,116 @@ export function planWorldEventDirectives(chatState, settings, { inSceneNames = [
     }
   }
 
-  return { lines, seed: createdSeed, mode };
+  return { lines, seed: createdSeed, mode, allowL3Event };
+}
+
+/**
+ * Finalize a desire-track event: set settled/consumed, append concise summary to desireHistory, and start desireCooldown.
+ */
+export function finalizeDesireEvent(chatState, ev, safeFloor = 0, cooldownTurns = 5) {
+  if (!chatState?.world || !ev) return false;
+  ev.status = "settled";
+  ev.stage = "尾声";
+  ev.deliveryState = "consumed";
+  ev.inProgressRounds = 0;
+  ev.settledFloor = Number.isSafeInteger(Number(safeFloor)) ? Number(safeFloor) : 0;
+  if (!ev.fallout) ev.fallout = "此事已悄然落幕";
+  if (!Array.isArray(chatState.world.desireHistory)) chatState.world.desireHistory = [];
+  const tag = `${ev.groupMode || "solo"}:${String(ev.title || ev.content || "").trim().slice(0, 18)}`;
+  if (tag.length > 5) {
+    chatState.world.desireHistory = [...chatState.world.desireHistory.filter((x) => x !== tag), tag].slice(-MAX_DESIRE_HISTORY);
+  }
+  const cd = Number.isFinite(Number(cooldownTurns)) ? Math.max(0, Math.min(20, Math.round(Number(cooldownTurns)))) : 5;
+  chatState.world.desireCooldown = cd;
+  return true;
+}
+
+/**
+ * Anti-OOC candidate selector for the unified desire track (excludes animals, away NPCs, blocked NPCs,
+ * and NPCs already occupying a conflicting active event; attaches pairwise relations for collision checks).
+ */
+export function selectDesireCandidates(chatState, settings, { inSceneNames = [] } = {}) {
+  if (settings?.livingWorld?.desireTrackEnabled === false) {
+    return { candidates: [], allowMultiCollision: false, pairwiseRelations: [] };
+  }
+  const npcs = chatState?.npcs || {};
+  const trends = Array.isArray(chatState?.world?.trends) ? chatState.world.trends : [];
+  const activeTrends = trends.filter((t) => t && t.status === "active");
+  const busyOrAway = new Set();
+  for (const t of activeTrends) {
+    for (const n of t.involvedNpcs || []) {
+      if (!n) continue;
+      if (t.npcAvailability === "temporarily_away") busyOrAway.add(n);
+      if (t.track === "desire" || t.isPrivate === true) busyOrAway.add(n);
+    }
+  }
+
+  const candidates = [];
+  for (const [name, card] of Object.entries(npcs)) {
+    if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+    if (isAnimalCompanion(card)) continue;
+    if (busyOrAway.has(name)) continue;
+    const mode = String(card.desireTrackMode || "auto").trim().toLowerCase();
+    if (mode === "block") continue;
+
+    if (mode !== "allow") {
+      const stance = resolveNpcStance(card);
+      const bondKind = resolveNpcBondKind(card);
+      const arousal = Number(card.privateMask?.arousal) || 0;
+      const hasFacet = Boolean(String(card.privateMask?.facet || "").trim());
+      const hasHint = Boolean(String(card.backstageTendencyHint || "").trim());
+      const hasActiveHabit = Array.isArray(card.habits) && card.habits.some((h) => h && (h.stage === "formed" || h.stage === "wavering"));
+      const qualified =
+        stance === "亲密" ||
+        bondKind === "暧昧恋人" ||
+        isHighBondNpc(card) ||
+        arousal >= 35 ||
+        hasFacet ||
+        hasHint ||
+        hasActiveHabit;
+      if (!qualified) continue;
+    }
+
+    candidates.push({
+      name,
+      location: String(card["位置"] || "").trim(),
+      stance: resolveNpcStance(card),
+      bondKind: resolveNpcBondKind(card),
+      inScene: Array.isArray(inSceneNames) && inSceneNames.includes(name),
+      backstageTendencyHint: String(card.backstageTendencyHint || "").trim().slice(0, 32),
+      facet: String(card.privateMask?.facet || "").trim().slice(0, 24)
+    });
+  }
+
+  const pairwiseRelations = [];
+  let hasSameAreaOrTension = false;
+  for (let i = 0; i < candidates.length; i++) {
+    for (let j = i + 1; j < candidates.length; j++) {
+      const a = candidates[i];
+      const b = candidates[j];
+      const rel = findPairRelation(chatState, a.name, b.name);
+      if (rel) {
+        pairwiseRelations.push(`${a.name}×${b.name}[${rel.tag || "关联"}]`);
+        hasSameAreaOrTension = true;
+      }
+      if (!hasSameAreaOrTension && a.location && b.location) {
+        const aAnc = extractLocationAnchors(a.location);
+        const bAnc = extractLocationAnchors(b.location);
+        if (a.location === b.location || aAnc.some((x) => bAnc.includes(x))) {
+          hasSameAreaOrTension = true;
+        }
+      }
+      if (!hasSameAreaOrTension && (a.stance === "亲密" || a.bondKind === "暧昧恋人") && (b.stance === "亲密" || b.bondKind === "暧昧恋人")) {
+        hasSameAreaOrTension = true;
+      }
+    }
+  }
+
+  return {
+    candidates: candidates.slice(0, 6),
+    allowMultiCollision: candidates.length >= 2 && hasSameAreaOrTension,
+    pairwiseRelations: pairwiseRelations.slice(0, 6)
+  };
 }
 
 /**
@@ -3039,9 +3386,14 @@ export function applyWorldEventUpdates(
   rawLegacyTrends = [],
   { floorId = 0, storyTime = "", settings = null, createdHintSeed = "", skipIdleAdvance = false } = {}
 ) {
-  if (!chatState?.world) return { created: 0, updated: 0, settled: 0 };
+  if (!chatState?.world) return { created: 0, updated: 0, settled: 0, desireSettled: false };
   if (!Array.isArray(chatState.world.trends)) chatState.world.trends = [];
   const enabled = settings?.livingWorld?.worldTrendsEnabled !== false;
+  const desireEnabled = settings?.livingWorld?.desireTrackEnabled !== false;
+  const desireAllowOverpower = settings?.livingWorld?.desireAllowOverpower !== false;
+  const desireCdTurns = Number.isFinite(Number(settings?.livingWorld?.desireCooldownTurns))
+    ? Math.max(0, Math.min(20, Math.round(Number(settings.livingWorld.desireCooldownTurns))))
+    : 5;
   const safeFloor = Number.isSafeInteger(Number(floorId)) ? Number(floorId) : 0;
   const meta = ensureWorldEventMeta(chatState);
   const incoming = [
@@ -3053,6 +3405,7 @@ export function applyWorldEventUpdates(
   const createdEvents = [];
   const progressedEvents = [];
   const settledEvents = [];
+  let desireSettled = false;
 
   if (enabled) {
     for (const rawItem of incoming) {
@@ -3088,12 +3441,47 @@ export function applyWorldEventUpdates(
         const prevStage = existing.stage;
         const prevStatus = existing.status;
         const prevContent = existing.content;
+        // Hard Lock 6: tierCap is strictly read-only after creation!
+        const lockedTierCap = EVENT_TIERS.includes(existing.tierCap) ? existing.tierCap : "L2";
         existing.title = norm.title || existing.title;
         existing.location = norm.location || existing.location;
+        existing.eventLocation = existing.location;
         existing.content = norm.content;
+        existing.panelRecord = norm.panelRecord || norm.content || existing.panelRecord;
         existing.stage = norm.status === "settled" ? "尾声" : norm.stage || existing.stage;
-        existing.visibility = norm.visibility || existing.visibility;
-        existing.scope = existing.visibility === "公开" ? "公开" : "传闻";
+        existing.visibility = existing.track === "desire" ? "暗流" : norm.visibility || existing.visibility;
+        existing.scope = existing.track === "desire" ? "传闻" : existing.visibility === "公开" ? "公开" : "传闻";
+        existing.tierCap = lockedTierCap;
+        if (existing.track === "desire") {
+          existing.isPrivate = true;
+          if (rawItem.groupMode) {
+            existing.groupMode = norm.groupMode === "overpower" && !desireAllowOverpower
+              ? (existing.involvedNpcs?.length >= 2 ? "coop" : "solo")
+              : norm.groupMode;
+          }
+          if (rawItem.triggerWindow) existing.triggerWindow = norm.triggerWindow;
+          if (rawItem.sceneDirective !== undefined) existing.sceneDirective = norm.sceneDirective;
+          if (rawItem.morningEvidence !== undefined) existing.morningEvidence = norm.morningEvidence;
+          if (rawItem.backfilledOvernight === true) existing.backfilledOvernight = true;
+          if (rawItem.unreadDot !== undefined) existing.unreadDot = Boolean(rawItem.unreadDot);
+        } else if (rawItem.isPrivate !== undefined) {
+          existing.isPrivate = rawItem.isPrivate === true;
+        }
+        if (rawItem.exposure) existing.exposure = norm.exposure;
+        if (rawItem.radius) existing.radius = norm.radius;
+        if (rawItem.visibleSymptom !== undefined || rawItem["外显破绽"] !== undefined) {
+          existing.visibleSymptom = norm.visibleSymptom;
+        }
+        if (rawItem.overtAction !== undefined || rawItem["明牌动作"] !== undefined) {
+          existing.overtAction = norm.overtAction;
+        }
+        if (norm.triggers.length) {
+          existing.triggers = Array.from(new Set([...(existing.triggers || []), ...norm.triggers])).slice(0, 8);
+        }
+        if (norm.revealAnchor) existing.revealAnchor = norm.revealAnchor;
+        if (norm.passiveDrift) existing.passiveDrift = norm.passiveDrift;
+        if (rawItem.npcAvailability) existing.npcAvailability = norm.npcAvailability;
+        if (rawItem.anchoredUnmetTarget !== undefined) existing.anchoredUnmetTarget = norm.anchoredUnmetTarget;
         if (norm.involvedNpcs.length) {
           existing.involvedNpcs = Array.from(new Set([...(existing.involvedNpcs || []), ...norm.involvedNpcs])).slice(0, 3);
         }
@@ -3101,21 +3489,89 @@ export function applyWorldEventUpdates(
         existing.status = norm.status;
         if (norm.storyTime) existing.storyTime = norm.storyTime;
 
+        const stageChanged = existing.stage !== prevStage;
         const changedSubstantively =
-          existing.stage !== prevStage || computeTextSimilarity(prevContent, existing.content) < 0.78;
+          stageChanged || computeTextSimilarity(prevContent, existing.content) < 0.78;
         if (changedSubstantively) {
           existing.stageRounds = 0;
           existing.lastStageFloor = safeFloor;
         }
+        // Hard Lock 5: Advancing stage resets deliveryState/deliveredCount so new beats surface cleanly.
+        if (stageChanged || (prevStatus === "active" && existing.status === "settled")) {
+          existing.deliveryState = "pending";
+          existing.deliveredCount = 0;
+        }
         if (existing.status === "settled") {
-          existing.stage = "尾声";
-          existing.settledFloor = safeFloor;
-          if (prevStatus === "active") settledEvents.push(existing);
+          if (prevStatus === "active" && existing.track === "desire") {
+            finalizeDesireEvent(chatState, existing, safeFloor, desireCdTurns);
+            desireSettled = true;
+            settledEvents.push(existing);
+          } else {
+            existing.stage = "尾声";
+            existing.settledFloor = safeFloor;
+            if (prevStatus === "active") {
+              settledEvents.push(existing);
+              if (existing.tierCap === "L3") {
+                chatState.world.l3Cooldown = { remainingTurns: 4, currentProb: 0.12, awaitingMajorRoll: true };
+              }
+            }
+          }
         } else if (changedSubstantively) {
           progressedEvents.push(existing);
         }
         touchedIds.add(existing.id);
       } else {
+        // Phase 3 Desire Track hard gates: toggle, active cap=1, cooldown=0, forced isPrivate, same-NPC conflict lock
+        if (norm.track === "desire") {
+          if (!desireEnabled) continue;
+          const activeDesireCount = chatState.world.trends.filter((t) => t && t.status === "active" && t.track === "desire").length;
+          if (activeDesireCount >= MAX_DESIRE_ACTIVE_EVENTS) continue;
+          if ((Number(chatState.world.desireCooldown) || 0) > 0) continue;
+          norm.isPrivate = true;
+          norm.visibility = "暗流";
+          norm.scope = "传闻";
+          if (norm.groupMode === "overpower" && !desireAllowOverpower) {
+            norm.groupMode = norm.involvedNpcs.length >= 2 ? "coop" : "solo";
+          }
+          const conflictWithWorldPriv = chatState.world.trends.some(
+            (t) =>
+              t &&
+              t.status === "active" &&
+              t.track !== "desire" &&
+              t.isPrivate === true &&
+              Array.isArray(t.involvedNpcs) &&
+              t.involvedNpcs.some((n) => norm.involvedNpcs.includes(n))
+          );
+          if (conflictWithWorldPriv) continue;
+        } else if (norm.isPrivate === true && norm.involvedNpcs.length > 0) {
+          const conflictWithDesire = chatState.world.trends.some(
+            (t) =>
+              t &&
+              t.status === "active" &&
+              t.track === "desire" &&
+              Array.isArray(t.involvedNpcs) &&
+              t.involvedNpcs.some((n) => norm.involvedNpcs.includes(n))
+          );
+          if (conflictWithDesire) continue;
+        }
+        // Hard Lock 3: Enforce L3 concurrency = 1 & cooldown lock + high-risk NSFW gate.
+        if (norm.tierCap === "L3") {
+          const l3Check = evaluateL3Availability(chatState);
+          if (!l3Check.allowed) {
+            norm.tierCap = "L2";
+            if (norm.radius === "city") norm.radius = "network";
+          }
+        }
+        const rawHighRisk = rawItem.isHighRiskNsfw === true || rawItem["高危成人"] === true;
+        if (rawHighRisk) {
+          const allowHr =
+            settings?.livingWorld?.allowHighRiskNsfw === true &&
+            (Number(chatState.world?.highRiskNsfwCooldown) || 0) <= 0;
+          if (!allowHr) {
+            continue;
+          }
+          chatState.world.highRiskNsfwCooldown = 8;
+        }
         if (!rawItem.origin && !rawItem["来源"]) {
           norm.origin = createdHintSeed
             ? createdHintSeed.startsWith("near:")
@@ -3126,11 +3582,16 @@ export function applyWorldEventUpdates(
         norm.createdFloor = safeFloor;
         norm.lastStageFloor = safeFloor;
         norm.stageRounds = 0;
+        norm.deliveryState = "pending";
+        norm.deliveredCount = 0;
         chatState.world.trends.unshift(norm);
         touchedIds.add(norm.id);
         if (norm.status === "settled") {
           norm.settledFloor = safeFloor;
           settledEvents.push(norm);
+          if (norm.tierCap === "L3") {
+            chatState.world.l3Cooldown = { remainingTurns: 4, currentProb: 0.12, awaitingMajorRoll: true };
+          }
         } else {
           createdEvents.push(norm);
         }
@@ -3143,10 +3604,31 @@ export function applyWorldEventUpdates(
     }
   }
 
-  // Advance stall counters on untouched active events & auto-settle stale epilogues
+  // Advance stall counters on untouched active events & auto-settle stale epilogues / desire timeout breakers
   if (!skipIdleAdvance) {
     for (const ev of chatState.world.trends) {
       if (!ev || ev.status !== "active" || touchedIds.has(ev.id)) continue;
+      if (ev.track === "desire") {
+        if (ev.deliveryState === "in_progress") {
+          ev.inProgressRounds = (Number(ev.inProgressRounds) || 0) + 1;
+          if (ev.inProgressRounds > 6) {
+            finalizeDesireEvent(chatState, ev, safeFloor, desireCdTurns);
+            desireSettled = true;
+            settledEvents.push(ev);
+          }
+        } else {
+          ev.stageRounds = (Number(ev.stageRounds) || 0) + 1;
+          if (ev.stageRounds > 10) {
+            // Armed > 10 turns untouched: silent settle to free the unique slot
+            ev.status = "settled";
+            ev.stage = "尾声";
+            ev.deliveryState = "consumed";
+            ev.settledFloor = safeFloor;
+            settledEvents.push(ev);
+          }
+        }
+        continue;
+      }
       ev.stageRounds = (Number(ev.stageRounds) || 0) + 1;
       if ((ev.stage === "尾声" && ev.stageRounds >= 2) || ev.stageRounds >= 7) {
         ev.status = "settled";
@@ -3164,8 +3646,12 @@ export function applyWorldEventUpdates(
     }
   }
 
-  // Cascade effects while strictly guarding hidden ("暗流") events
+  // Cascade effects while strictly guarding private & hidden ("暗流") events
   for (const ev of [...createdEvents, ...progressedEvents]) {
+    if (ev.isPrivate === true) {
+      notifyWorldEventKnows(chatState, ev, `亲见/参与私密动向「${ev.title}」：${ev.panelRecord || ev.content}`, { allowPublicSpread: false });
+      continue;
+    }
     if (ev.visibility === "暗流") {
       notifyWorldEventKnows(chatState, ev, `亲见/参与暗中动静「${ev.title}」：${ev.content}`, { allowPublicSpread: false });
       continue;
@@ -3175,7 +3661,12 @@ export function applyWorldEventUpdates(
       const msg = `${locPrefix}${ev.title ? `「${ev.title}」：` : ""}${ev.content}`;
       pushRumor(chatState, {
         originNpc: ev.involvedNpcs?.[0] || "",
+        involvedNpcs: ev.involvedNpcs || [],
+        eventId: ev.eventId || ev.id || "",
+        isPrivate: ev.isPrivate === true,
         location: ev.location || "",
+        eventLocation: ev.eventLocation || ev.location || "",
+        radius: ev.radius || "network",
         content: msg,
         isSecret: false,
         originType: "world_event"
@@ -3185,12 +3676,17 @@ export function applyWorldEventUpdates(
   }
 
   for (const ev of settledEvents) {
-    if (ev.visibility === "暗流") continue;
+    if (ev.isPrivate === true || ev.visibility === "暗流") continue;
     const summary = ev.fallout || ev.content;
     const msg = `先前「${ev.title || "那件事"}」已了结：${summary}`;
     pushRumor(chatState, {
       originNpc: ev.involvedNpcs?.[0] || "",
+      involvedNpcs: ev.involvedNpcs || [],
+      eventId: ev.eventId || ev.id || "",
+      isPrivate: ev.isPrivate === true,
       location: ev.location || "",
+      eventLocation: ev.eventLocation || ev.location || "",
+      radius: ev.radius || "network",
       content: msg,
       isSecret: false,
       originType: "world_event_fallout"
@@ -3198,17 +3694,27 @@ export function applyWorldEventUpdates(
     notifyWorldEventKnows(chatState, ev, `听说${msg}`, { allowPublicSpread: true });
   }
 
-  const activeList = chatState.world.trends.filter((t) => t && t.status === "active").slice(0, MAX_WORLD_TRENDS);
-  const settledList = chatState.world.trends.filter((t) => t && t.status !== "active").slice(0, 6);
+  // Three-track cap: world/L3 <= 1, world/L1L2 <= MAX_L1_L2_ACTIVE_EVENTS, desire <= MAX_DESIRE_ACTIVE_EVENTS
+  const activeL3 = chatState.world.trends
+    .filter((t) => t && t.status === "active" && t.track !== "desire" && t.tierCap === "L3")
+    .slice(0, MAX_L3_ACTIVE_EVENTS);
+  const activeL1L2 = chatState.world.trends
+    .filter((t) => t && t.status === "active" && t.track !== "desire" && t.tierCap !== "L3")
+    .slice(0, MAX_L1_L2_ACTIVE_EVENTS);
+  const activeDesire = chatState.world.trends
+    .filter((t) => t && t.status === "active" && t.track === "desire")
+    .slice(0, MAX_DESIRE_ACTIVE_EVENTS);
+  const activeList = [...activeL3, ...activeL1L2, ...activeDesire];
+  const settledList = chatState.world.trends.filter((t) => t && t.status !== "active").slice(0, 8);
   chatState.world.trends = [...activeList, ...settledList];
 
   const highlights = [];
   for (const ev of settledEvents) {
-    if (!ev || ev.visibility === "暗流") continue;
+    if (!ev || ev.visibility === "暗流" || ev.track === "desire" || ev.isPrivate) continue;
     highlights.push(`🌍 ${ev.location || "外头"}「${ev.title || "事态"}」已收尾`);
   }
   for (const ev of [...createdEvents, ...progressedEvents]) {
-    if (!ev || ev.visibility === "暗流") continue;
+    if (!ev || ev.visibility === "暗流" || ev.track === "desire" || ev.isPrivate) continue;
     highlights.push(`🌍 ${ev.location || "外头"}「${ev.title || "新事"}」进入${ev.stage || "发酵"}`);
   }
 
@@ -3216,6 +3722,7 @@ export function applyWorldEventUpdates(
     created: createdEvents.length,
     updated: progressedEvents.length,
     settled: settledEvents.length,
+    desireSettled,
     highlights
   };
 }
@@ -4571,6 +5078,59 @@ export function planDirectorDirectives(
     );
   }
 
+  // F. Phase 2 Backstage Director 3-Protocol + Tendency Hints + Unmet Worldbook Candidates
+  const allowL3Event = Boolean(worldEventPlan.allowL3Event);
+  const allowHighRiskNsfw = Boolean(
+    settings?.livingWorld?.allowHighRiskNsfw === true &&
+      (Number(world.highRiskNsfwCooldown) || 0) <= 0
+  );
+  const tendencyCues = [];
+  for (const [name, card] of Object.entries(npcs)) {
+    if (tendencyCues.length >= 3) break;
+    if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
+    if (restrictSet && !restrictSet.has(name)) continue;
+    const hint = String(card.backstageTendencyHint || "").trim();
+    if (!hint) continue;
+    tendencyCues.push(`${name}：「${hint}」`);
+  }
+  if (tendencyCues.length) {
+    lines.push(`- [后台导演倾向备注（禁泄入正文）] ${tendencyCues.join("；")}`);
+  }
+  const unmetCandidates =
+    lwEnabled && settings?.livingWorld?.worldTrendsEnabled !== false
+      ? selectUnmetWorldbookCandidates(chatState, { playerLocation: chatState.playerLocation || "", limit: 3 })
+      : [];
+  if (unmetCandidates.length) {
+    const uList = unmetCandidates
+      .map((u) => `${u.name}${u.debutLocation ? `(@${u.debutLocation})` : ""}${u.hooks?.[0] ? `[${u.hooks[0]}]` : ""}`)
+      .join("、");
+    lines.push(
+      `- [unmet_worldbook_candidates] ${uList}：可酌情借传闻/线索反向引流并附 "anchoredUnmetTarget":"角色名"（严禁将其直接瞬移空降到主角面前）。`
+    );
+  }
+  // G. Phase 3 Unified Desire Track (compact cue; zero cost when disabled / cooling / occupied / no qualified candidates)
+  const desireEnabled = lwEnabled && settings?.livingWorld?.desireTrackEnabled !== false;
+  const hasActiveDesire = (world.trends || []).some((t) => t && t.status === "active" && t.track === "desire");
+  const allowDesireEvent = Boolean(desireEnabled && !hasActiveDesire && (Number(world.desireCooldown) || 0) <= 0);
+  const desirePool = allowDesireEvent
+    ? selectDesireCandidates(chatState, settings, { inSceneNames })
+    : { candidates: [], allowMultiCollision: false, pairwiseRelations: [] };
+  if (allowDesireEvent && desirePool.candidates.length > 0) {
+    const cStr = desirePool.candidates.map((c) => `${c.name}${c.location ? `@${c.location}` : ""}`).join("、");
+    const relStr = desirePool.pairwiseRelations.length ? ` 关系:${desirePool.pairwiseRelations.join(",")}` : "";
+    const histStr = Array.isArray(world.desireHistory) && world.desireHistory.length
+      ? ` 避重:${world.desireHistory.slice(-4).join("/")}`
+      : "";
+    lines.push(
+      `- [欲念轨 track:"desire" 最多1条 强制isPrivate:true] 候选:${cStr}${relStr} 多人撞车:${desirePool.allowMultiCollision} 允许overpower:${settings?.livingWorld?.desireAllowOverpower !== false}${histStr}。可择 solo/clash/coop/overpower + sleep_intercept/location_bust/sealed_ambush，附 sceneDirective 与夜间 morningEvidence（无合意人选则省）。`
+    );
+  }
+  if (lines.length > 0 && lwEnabled) {
+    lines.unshift(
+      `- [导演协议] allow_l3_event=${allowL3Event} | allow_high_risk_nsfw=${allowHighRiskNsfw}；新/改事件附 tierCap(L1/L2${allowL3Event ? "/L3" : ""})、radius(local/network/city)、exposure(covert配visibleSymptom<=20字+triggers+revealAnchor|overt配overtAction|silent仅写panelRecord)、isPrivate、npcAvailability、passiveDrift。`
+    );
+  }
+
   return {
     promptBlock: lines.length ? `【活世界导演调度（仅作幕后推演指令，严守防全知）】\n${lines.join("\n")}` : "",
     spotlightPersonaNpcs: Array.from(new Set(spotlightPersonaNpcs)),
@@ -4578,7 +5138,12 @@ export function planDirectorDirectives(
     coopNpcs: Array.from(new Set(coopNpcs)),
     activeArcHints,
     newArcProposal,
-    worldEventSeed: worldEventPlan.seed || ""
+    worldEventSeed: worldEventPlan.seed || "",
+    allowL3Event,
+    allowHighRiskNsfw,
+    allowDesireEvent,
+    desireCandidates: desirePool.candidates,
+    unmetCandidates
   };
 }
 
@@ -4639,10 +5204,14 @@ function applyArcCompletionEffects(chatState, record, raw, { inSceneSet, safeFlo
     (PRIVATE_ARC_RE.test(`${record.title || ""} ${rumorDetail}`) ||
       REALM_LOC_RE.test(arcLoc) ||
       PRIVATE_HOME_RE.test(arcLoc));
-  if (rumorDetail && !isPrivateOrCrossRealm) {
+  if (rumorDetail && !isPrivateOrCrossRealm && record.isPrivate !== true) {
     pushRumor(chatState, {
       originNpc: npc,
+      involvedNpcs: [npc, record.partner].filter(Boolean),
+      eventId: record.id || "",
+      isPrivate: record.isPrivate === true,
       location: arcLoc,
+      eventLocation: arcLoc,
       content: pubImpact || `${npc}围绕「${record.title || record.motif}」有了结果：${rumorDetail}`,
       isSecret: false,
       originType: "arc"
@@ -4758,6 +5327,7 @@ export function applyArcUpdatesAndEffects(
     } else if (step >= totalSteps && String(raw["余波"] || raw.fallout || "").trim()) nextStatus = "done";
 
     const id = existing?.id || rawId || prop?.id || `arc_${safeFloor}_${fastHash(`${safeFloor}|${npc}`).slice(0, 4)}`;
+    const prevStep = existing ? Number(existing.step) || 1 : 0;
     const prevStatus = existing?.status || "";
     const outcomeTone =
       existing?.outcomeTone ||
@@ -4793,7 +5363,11 @@ export function applyArcUpdatesAndEffects(
       outreachSent: false,
       startedFloor: safeFloor,
       lastStepFloor: safeFloor,
-      lastStoryTime: curTime
+      lastStoryTime: curTime,
+      deliveryState: "pending",
+      deliveredCount: 0,
+      mutedInMainChat: false,
+      isPrivate: Boolean(raw?.isPrivate === true)
     };
 
     record.npc = npc;
@@ -4809,6 +5383,11 @@ export function applyArcUpdatesAndEffects(
     if (location) record.location = location;
     record.lastStepFloor = safeFloor;
     if (curTime) record.lastStoryTime = curTime;
+    // Hard Lock 5: Advancing arc step or status resets deliveryState/deliveredCount
+    if (!existing || record.step !== prevStep || record.status !== prevStatus) {
+      record.deliveryState = "pending";
+      record.deliveredCount = 0;
+    }
 
     if (!existing) {
       chatState.world.arcs.unshift(record);
@@ -4949,6 +5528,650 @@ export function resolveMainTableFocusNames(chatState, settings, recentText = "",
 }
 
 /**
+ * Hard Lock 4: Spatial radius filter for event/rumor delivery into main chat.
+ * - "city" or empty/"全域": always allowed
+ * - "local" (or L1 without explicit wider radius): requires fuzzy match with playerLocation
+ * - "network" (default): requires fuzzy match with playerLocation OR an involved NPC currently in scene
+ */
+export function matchesEventRadius(ev, { playerLocation = "", inSceneNames = [] } = {}) {
+  if (!ev || typeof ev !== "object") return false;
+  const loc = String(ev.eventLocation || ev.location || "").trim();
+  const radius = String(ev.radius || (ev.tierCap === "L1" ? "local" : ev.tierCap === "L3" ? "city" : "network"))
+    .trim()
+    .toLowerCase();
+  if (radius === "city" || !loc || loc === "全域") return true;
+
+  const pLoc = String(playerLocation || "").trim();
+  let locMatched = false;
+  if (pLoc) {
+    if (pLoc === loc || (loc.length >= 2 && pLoc.includes(loc)) || (pLoc.length >= 2 && loc.includes(pLoc))) {
+      locMatched = true;
+    } else {
+      const evAnchors = extractLocationAnchors(loc);
+      const pAnchors = extractLocationAnchors(pLoc);
+      locMatched = evAnchors.some((a) => pAnchors.includes(a));
+    }
+  }
+  if (radius === "local") return locMatched;
+  if (locMatched) return true;
+  const inSet = new Set(Array.isArray(inSceneNames) ? inSceneNames : []);
+  const involved = Array.isArray(ev.involvedNpcs) ? ev.involvedNpcs : [];
+  if (ev.npc) involved.push(ev.npc);
+  if (ev.partner) involved.push(ev.partner);
+  return involved.some((n) => n && inSet.has(n));
+}
+
+const GREENLIGHT_INQUIRY_RE = /(怎么了|出什么事|不对劲|发生了什么|隐瞒|坦白|说实话|为什么躲|瞒着|是不是有事|到底咋了)/;
+const SLEEP_INTENT_RE = /(睡觉|躺下|熄灯|入睡|困了|合眼|睡去|钻进被窝|上床睡|准备睡)/;
+const SKIP_TO_MORNING_RE = /(第二天|次日|天亮|清晨|早上醒|一觉睡到|翌晨|醒来已是|直到天明)/;
+
+const DESIRE_GROUP_LABELS = {
+  solo: "独处偷窥",
+  clash: "修罗场",
+  coop: "姐妹齐心",
+  overpower: "合力控场"
+};
+
+/**
+ * Hard Locks 4, 5, 6, 7: Build the unified read-only <living_world_context> block.
+ * STRICTLY READ-ONLY — never mutates deliveredCount or deliveryState!
+ * Emits pendingDeliveredItems so runUpdateTurn commits delivered counts AFTER the reply settles.
+ */
+export function buildLivingWorldContextBlock(chatState, settings, context = {}) {
+  const lw = settings?.livingWorld || {};
+  const scenePermeability = SCENE_PERMEABILITIES.includes(String(context.scenePermeability || chatState?.world?.scenePermeability || "").trim().toLowerCase())
+    ? String(context.scenePermeability || chatState?.world?.scenePermeability).trim().toLowerCase()
+    : "semi_open";
+  const inSceneNames = Array.isArray(context.inSceneNames) ? context.inSceneNames : [];
+  const inSceneSet = new Set(inSceneNames);
+  const playerLocation = String(context.playerLocation ?? chatState?.playerLocation ?? "").trim();
+  const latestUserText = String(context.latestUserText || "");
+  const recentReply = String(context.recentReply || "");
+  const currentFloor = Number.isFinite(Number(context.currentFloor)) ? Number(context.currentFloor) : Math.max(0, Number(chatState?.lastProcessedFloor) || 0);
+  const allowEvents =
+    lw.worldTrendsEnabled !== false &&
+    lw.injectWorldEventsInMain !== false &&
+    context.worldbookHasPublicDigest !== true;
+  const allowRumors = lw.injectRumorsInMain !== false;
+  const allowKnows = lw.injectKnowsInMain !== false;
+  const allowArcs = lw.arcIntensity !== "off";
+  const stagePace = String(context.stagePace || lw.stageInjectPace || "normal").trim().toLowerCase();
+  const isRestrained = stagePace === "restrained";
+  const gmYield = context.gmYield && typeof context.gmYield === "object" ? context.gmYield : null;
+  const gmBusyYield = Boolean(gmYield?.yieldExternalStage);
+  const gmAcceptedId = String(gmYield?.acceptedEventId || "").trim();
+  const dedupInteractionIds = new Set(Array.isArray(context.dedupInteractionIds) ? context.dedupInteractionIds.filter(Boolean) : []);
+  const shortSum = (s) => String(s || "").replace(/\s+/g, " ").trim().slice(0, 40);
+
+  const trends = Array.isArray(chatState?.world?.trends) ? chatState.world.trends : [];
+  const arcs = Array.isArray(chatState?.world?.arcs) ? chatState.world.arcs : [];
+  const rumors = Array.isArray(chatState?.world?.rumors) ? chatState.world.rumors : [];
+  const npcs = chatState?.npcs || {};
+  const isSealed = scenePermeability === "sealed";
+  const pendingDeliveredItems = [];
+  const dedupEventIds = [];
+  const dedupRumorIds = [];
+  const dedupRumorContents = [];
+  const usedIds = new Set();
+
+  // 0. Phase 3 Special Trigger Windows (STRICTLY READ-ONLY; exempt from sealed wall & external_ticket quota!)
+  const desireEnabled = lw.desireTrackEnabled !== false;
+  const eligibleSpecial = trends.filter(
+    (t) =>
+      t &&
+      t.status === "active" &&
+      !t.mutedInMainChat &&
+      t.deliveryState !== "consumed" &&
+      (t.track !== "desire" || desireEnabled)
+  );
+  let activeSceneBlock = null;
+  let sleepInterceptBlock = null;
+  let morningEvidenceBlock = null;
+  let instantWindowBlock = null;
+  const specialEventIds = new Set();
+  const hasSleepIntent = SLEEP_INTENT_RE.test(latestUserText) && !SKIP_TO_MORNING_RE.test(latestUserText);
+
+  const matchLocFuzzy = (evLoc, blob) => {
+    const loc = String(evLoc || "").trim();
+    if (!loc || loc === "全域" || !blob) return false;
+    if (blob.includes(loc)) return true;
+    const locAnc = extractLocationAnchors(loc);
+    const blobAnc = extractLocationAnchors(blob);
+    return locAnc.some((a) => blobAnc.includes(a));
+  };
+
+  // Priority 1: Multi-turn active scene lock (deliveryState === "in_progress", ignores deliveredCount >= 2!)
+  const inProgEv = eligibleSpecial.find((t) => t.deliveryState === "in_progress");
+  if (inProgEv) {
+    const eid = inProgEv.eventId || inProgEv.id;
+    activeSceneBlock = {
+      id: eid,
+      groupMode: DESIRE_GROUP_LABELS[inProgEv.groupMode] || inProgEv.groupMode || "solo",
+      involvedNpcs: (inProgEv.involvedNpcs || []).join("、") || "涉事角色",
+      sceneDirective: inProgEv.sceneDirective || inProgEv.content || "",
+      passiveDrift: inProgEv.passiveDrift || "维持张力并顺主角反应自然推进",
+      revealAnchor: inProgEv.revealAnchor || "被点破或反制时按性格瞬间回应"
+    };
+    specialEventIds.add(eid);
+    usedIds.add(eid);
+    pendingDeliveredItems.push({ kind: "trend", id: eid, summary: shortSum(inProgEv.title || inProgEv.sceneDirective || inProgEv.content), isSpecialWindow: true, windowType: "active_scene" });
+  }
+
+  // Priority 2: Sleep intercept (dual regex mutex: sleep intent AND NOT skip-to-morning)
+  if (!activeSceneBlock && hasSleepIntent) {
+    const sleepEv = eligibleSpecial.find(
+      (t) => t.triggerWindow === "sleep_intercept" && t.deliveryState === "pending" && !t.backfilledOvernight
+    );
+    if (sleepEv) {
+      const eid = sleepEv.eventId || sleepEv.id;
+      sleepInterceptBlock = {
+        id: eid,
+        sceneDirective: sleepEv.sceneDirective || sleepEv.content || "",
+        revealAnchor: sleepEv.revealAnchor || "主角睁眼抓包或出声时按性格自然应对"
+      };
+      specialEventIds.add(eid);
+      usedIds.add(eid);
+      pendingDeliveredItems.push({ kind: "trend", id: eid, summary: shortSum(sleepEv.title || sleepEv.sceneDirective || sleepEv.content), isSpecialWindow: true, windowType: "sleep_intercept" });
+    }
+  }
+
+  // Priority 3: Morning evidence after overnight backfill
+  if (!activeSceneBlock && !sleepInterceptBlock) {
+    const morningEv = eligibleSpecial.find(
+      (t) => t.backfilledOvernight === true && t.deliveryState === "pending"
+    );
+    if (morningEv) {
+      const eid = morningEv.eventId || morningEv.id;
+      morningEvidenceBlock = {
+        id: eid,
+        morningEvidence: morningEv.morningEvidence || "空气与床边留有若有似无的异样痕迹",
+        visibleSymptom: morningEv.visibleSymptom || "言行间带着一丝不自然的掩饰",
+        panelRecord: morningEv.panelRecord || morningEv.content || "",
+        revealAnchor: morningEv.revealAnchor || "被追问或搜出物证时按性格承接"
+      };
+      specialEventIds.add(eid);
+      usedIds.add(eid);
+      pendingDeliveredItems.push({ kind: "trend", id: eid, summary: shortSum(morningEv.title || morningEv.morningEvidence || morningEv.content), isSpecialWindow: true, windowType: "morning_evidence" });
+    }
+  }
+
+  // Priority 4: Instant window (location_bust OR sealed_ambush)
+  if (!activeSceneBlock && !sleepInterceptBlock && !morningEvidenceBlock) {
+    const locBlob = `${latestUserText} ${playerLocation}`.trim();
+    const instantEv = eligibleSpecial.find((t) => {
+      if (t.deliveryState !== "pending") return false;
+      if (t.triggerWindow === "location_bust") {
+        return matchLocFuzzy(t.eventLocation || t.location, locBlob);
+      }
+      if (t.triggerWindow === "sealed_ambush") {
+        const inv = Array.isArray(t.involvedNpcs) ? t.involvedNpcs.filter(Boolean) : [];
+        return isSealed && inv.length > 0 && inv.every((n) => inSceneSet.has(n));
+      }
+      return false;
+    });
+    if (instantEv) {
+      const eid = instantEv.eventId || instantEv.id;
+      instantWindowBlock = {
+        id: eid,
+        groupMode: DESIRE_GROUP_LABELS[instantEv.groupMode] || instantEv.groupMode || "solo",
+        involvedNpcs: (instantEv.involvedNpcs || []).join("、") || "涉事角色",
+        sceneDirective: instantEv.sceneDirective || instantEv.content || "",
+        revealAnchor: instantEv.revealAnchor || "被撞破或反制时的瞬间反应"
+      };
+      specialEventIds.add(eid);
+      usedIds.add(eid);
+      pendingDeliveredItems.push({ kind: "trend", id: eid, summary: shortSum(instantEv.title || instantEv.sceneDirective || instantEv.content), isSpecialWindow: true, windowType: instantEv.triggerWindow });
+    }
+  }
+
+  // 1. Dual-slot active ticket: overt_ticket (max 1, in-scene NPC overt action OR active/handover arc)
+  //    Unaffected by scenePermeability === "sealed"!
+  let overtTicket = null;
+  if (allowEvents) {
+    const overtTrend = trends.find(
+      (t) =>
+        t &&
+        t.status === "active" &&
+        t.track !== "desire" &&
+        (t.triggerWindow || "standard") === "standard" &&
+        !t.mutedInMainChat &&
+        t.deliveryState !== "consumed" &&
+        t.exposure === "overt" &&
+        (!isRestrained || t.tierCap === "L3" || t.stage === "高潮") &&
+        Array.isArray(t.involvedNpcs) &&
+        t.involvedNpcs.some((n) => inSceneSet.has(n)) &&
+        matchesEventRadius(t, { playerLocation, inSceneNames })
+    );
+    if (overtTrend) {
+      const actor = overtTrend.involvedNpcs.find((n) => inSceneSet.has(n)) || overtTrend.involvedNpcs[0] || "";
+      const actionText = overtTrend.overtAction || overtTrend.content;
+      const eid = overtTrend.eventId || overtTrend.id;
+      overtTicket = {
+        kind: "trend",
+        id: eid,
+        tierCap: overtTrend.tierCap || "L2",
+        text: `[${overtTrend.tierCap || "L2"}] ${actor ? `${actor}：` : ""}${actionText}`
+      };
+      pendingDeliveredItems.push({ kind: "trend", id: eid, summary: shortSum(overtTrend.title || actionText) });
+      if (eid) {
+        dedupEventIds.push(eid);
+        usedIds.add(eid);
+      }
+    }
+  }
+  if (!overtTicket && allowArcs) {
+    const handoverArc = arcs.find((a) => {
+      if (!a || !a.npc || !npcs[a.npc] || isDeceased(chatState, a.npc)) return false;
+      if (a.mutedInMainChat || a.deliveryState === "consumed") return false;
+      const arcAncs = extractLocationAnchors(String(a.location || ""));
+      const visitingLoc = Boolean(latestUserText) && arcAncs.some((anc) => anc && latestUserText.includes(anc));
+      if (a.status === "active" && (inSceneSet.has(a.npc) || visitingLoc)) return true;
+      if (a.status === "handover" && inSceneSet.has(a.npc)) return true;
+      if (a.status === "done" && !a.surfacedOnStage && inSceneSet.has(a.npc) && (a.fallout || a.lastBeatSummary)) return true;
+      return false;
+    });
+    if (handoverArc) {
+      const pTag = handoverArc.partner ? `（牵涉${handoverArc.partner}）` : "";
+      const text =
+        handoverArc.status === "done"
+          ? `[支线余波] ${handoverArc.npc}${pTag} 刚经历「${handoverArc.title || handoverArc.motif}」${handoverArc.outcomeTone ? `[${handoverArc.outcomeTone}]` : ""}：${handoverArc.fallout || handoverArc.lastBeatSummary}`
+          : `[支线交棒] ${handoverArc.npc}${pTag} 正在进行「${handoverArc.title || handoverArc.motif}」（第${handoverArc.step}/${handoverArc.totalSteps}拍${handoverArc.location ? ` @${handoverArc.location}` : ""}）：${handoverArc.lastBeatSummary || "正值紧要关头"}`;
+      overtTicket = { kind: "arc", id: handoverArc.id, text };
+      pendingDeliveredItems.push({ kind: "arc", id: handoverArc.id, summary: shortSum(handoverArc.title || handoverArc.lastBeatSummary || handoverArc.fallout) });
+      if (handoverArc.id) usedIds.add(handoverArc.id);
+    }
+  }
+
+  // 2. Dual-slot active ticket: external_ticket (max 1, zeroed when scenePermeability === "sealed" or GM owns external stage!)
+  //    Priority: in-radius L3 > in-radius non-private rumor > in-radius public/network event > off-stage arc outreach
+  let externalTicket = null;
+  if (!isSealed && !gmBusyYield) {
+    if (allowEvents) {
+      const l3Trend = trends.find((t) => {
+        if (!t || t.status !== "active" || t.tierCap !== "L3") return false;
+        if (t.isPrivate || t.mutedInMainChat || t.deliveryState === "consumed" || t.exposure === "silent") return false;
+        const eid = t.eventId || t.id;
+        if (eid && (usedIds.has(eid) || (gmAcceptedId && gmAcceptedId === `nl_we_${eid}`))) return false;
+        return matchesEventRadius(t, { playerLocation, inSceneNames });
+      });
+      if (l3Trend) {
+        const eid = l3Trend.eventId || l3Trend.id;
+        externalTicket = {
+          kind: "trend",
+          id: eid,
+          tierCap: "L3",
+          text: `[L3·${l3Trend.stage || "发酵"}·${l3Trend.eventLocation || l3Trend.location || "全域"}] ${l3Trend.title ? `「${l3Trend.title}」` : ""}${l3Trend.overtAction || formatWorldEventMainVerdict(l3Trend)}`
+        };
+        pendingDeliveredItems.push({ kind: "trend", id: eid, summary: shortSum(l3Trend.title || l3Trend.content) });
+        if (eid) {
+          dedupEventIds.push(eid);
+          usedIds.add(eid);
+        }
+      }
+    }
+
+    // In restrained pace, also allow urgent stage==="高潮" public trends before skipping routine rumors/events.
+    if (!externalTicket && allowEvents && isRestrained) {
+      const climaxTrend = trends.find((t) => {
+        if (!t || t.status !== "active" || t.stage !== "高潮") return false;
+        if (t.isPrivate || t.visibility === "暗流" || t.mutedInMainChat || t.deliveryState === "consumed" || t.exposure === "silent") return false;
+        const eid = t.eventId || t.id;
+        if (eid && (usedIds.has(eid) || (gmAcceptedId && gmAcceptedId === `nl_we_${eid}`))) return false;
+        return matchesEventRadius(t, { playerLocation, inSceneNames });
+      });
+      if (climaxTrend) {
+        const eid = climaxTrend.eventId || climaxTrend.id;
+        externalTicket = {
+          kind: "trend",
+          id: eid,
+          tierCap: climaxTrend.tierCap || "L2",
+          text: `[${climaxTrend.tierCap || "L2"}·高潮·${climaxTrend.eventLocation || climaxTrend.location || "全域"}] ${climaxTrend.title ? `「${climaxTrend.title}」` : ""}${climaxTrend.overtAction || formatWorldEventMainVerdict(climaxTrend)}`
+        };
+        pendingDeliveredItems.push({ kind: "trend", id: eid, summary: shortSum(climaxTrend.title || climaxTrend.content) });
+        if (eid) {
+          dedupEventIds.push(eid);
+          usedIds.add(eid);
+        }
+      }
+    }
+
+    if (!externalTicket && allowRumors && !isRestrained) {
+      const trendById = new Map(trends.filter(Boolean).map((t) => [String(t.eventId || t.id || ""), t]));
+      const rumorCand = rumors.find((r) => {
+        if (!r || r.faded || r.isSecret || r.isPrivate || r.mutedInMainChat || r.deliveryState === "consumed") return false;
+        if (r.eventId && usedIds.has(String(r.eventId))) return false;
+        const linked = r.eventId ? trendById.get(String(r.eventId)) : null;
+        if (linked && (linked.isPrivate || linked.mutedInMainChat)) return false;
+        if (r.originNpc && inSceneSet.has(r.originNpc)) return false;
+        if (!String(r.content || "").trim()) return false;
+        return matchesEventRadius(r, { playerLocation, inSceneNames });
+      });
+      if (rumorCand) {
+        externalTicket = {
+          kind: "rumor",
+          id: rumorCand.id,
+          text: `[传闻${rumorCand.location ? `@${rumorCand.location}` : ""}] ${rumorCand.content}`
+        };
+        pendingDeliveredItems.push({ kind: "rumor", id: rumorCand.id, summary: shortSum(rumorCand.content) });
+        if (rumorCand.id) {
+          dedupRumorIds.push(rumorCand.id);
+          usedIds.add(rumorCand.id);
+        }
+        dedupRumorContents.push(String(rumorCand.content || "").trim());
+      }
+    }
+
+    if (!externalTicket && allowEvents && !isRestrained) {
+      const pubTrend = trends.find((t) => {
+        if (!t || t.status !== "active" || t.track === "desire" || (t.triggerWindow || "standard") !== "standard" || t.tierCap === "L3") return false;
+        if (t.isPrivate || t.visibility === "暗流" || t.mutedInMainChat || t.deliveryState === "consumed" || t.exposure === "silent") return false;
+        const eid = t.eventId || t.id;
+        if (eid && (usedIds.has(eid) || (gmAcceptedId && gmAcceptedId === `nl_we_${eid}`))) return false;
+        return matchesEventRadius(t, { playerLocation, inSceneNames });
+      });
+      if (pubTrend) {
+        const eid = pubTrend.eventId || pubTrend.id;
+        externalTicket = {
+          kind: "trend",
+          id: eid,
+          tierCap: pubTrend.tierCap || "L2",
+          text: `[${pubTrend.tierCap || "L2"}·${pubTrend.stage || "发酵"}·${pubTrend.eventLocation || pubTrend.location || "全域"}] ${pubTrend.title ? `「${pubTrend.title}」` : ""}${pubTrend.overtAction || formatWorldEventMainVerdict(pubTrend)}`
+        };
+        pendingDeliveredItems.push({ kind: "trend", id: eid, summary: shortSum(pubTrend.title || pubTrend.content) });
+        if (eid) {
+          dedupEventIds.push(eid);
+          usedIds.add(eid);
+        }
+      }
+    }
+
+    if (!externalTicket && allowArcs && !isRestrained && lw.proseSurfacingEnabled !== false) {
+      const outreachArc = arcs.find((a) => {
+        if (!a || a.status !== "done" || a.outreachSent || a.mutedInMainChat || a.deliveryState === "consumed" || a.isPrivate) return false;
+        if (a.id && usedIds.has(a.id)) return false;
+        if (!a.npc || inSceneSet.has(a.npc) || !npcs[a.npc] || isDeceased(chatState, a.npc)) return false;
+        const card = npcs[a.npc];
+        const stance = resolveNpcStance(card);
+        if (stance === "敌对") return false;
+        if (stance === "中立" && resolveNpcTier(card) !== "core") return false;
+        return Boolean(a.fallout || a.lastBeatSummary || a.title);
+      });
+      if (outreachArc) {
+        externalTicket = {
+          kind: "arc",
+          id: outreachArc.id,
+          text: `[隔空动态] 未在场的「${outreachArc.npc}」刚经历「${outreachArc.title || outreachArc.motif}」（${outreachArc.fallout || outreachArc.lastBeatSummary}），可按当前世界观媒介隔空递来 1 句联系。`
+        };
+        pendingDeliveredItems.push({ kind: "arc", id: outreachArc.id, summary: shortSum(outreachArc.title || outreachArc.fallout) });
+        if (outreachArc.id) usedIds.add(outreachArc.id);
+      }
+    }
+  }
+
+  // 3. Covert symptoms (visibleSymptom only — NEVER leaks panelRecord or truth; unaffected by sealed wall)
+  const covertSymptoms = [];
+  if (allowEvents && inSceneNames.length) {
+    for (const t of trends) {
+      if (covertSymptoms.length >= 2) break;
+      if (!t || t.status !== "active" || t.mutedInMainChat || t.exposure !== "covert") continue;
+      if (isRestrained && t.tierCap !== "L3") continue;
+      const symptom = String(t.visibleSymptom || "").trim();
+      if (!symptom) continue;
+      const actor = Array.isArray(t.involvedNpcs) ? t.involvedNpcs.find((n) => inSceneSet.has(n)) : "";
+      if (!actor) continue;
+      covertSymptoms.push({ id: t.eventId || t.id, npc: actor, text: `${actor}：${symptom}（仅流露表象，勿直接道破内情）` });
+    }
+  }
+
+  // 4. Temporarily away NPCs tied to active events
+  const awayNpcs = [];
+  const seenAway = new Set();
+  if (allowEvents) {
+    for (const t of trends) {
+      if (!t || t.status !== "active" || t.npcAvailability !== "temporarily_away") continue;
+      for (const n of t.involvedNpcs || []) {
+        if (!n || seenAway.has(n) || isDeceased(chatState, n)) continue;
+        seenAway.add(n);
+        awayNpcs.push(`${n}（因「${t.title || "事"}」暂离，当前不宜强行空降）`);
+      }
+    }
+  }
+
+  // 5. Hard Lock 7: Dynamic greenlight hot-loading (works even when sealed or deliveryState === "consumed"!)
+  const probeBlob = [latestUserText, recentReply.slice(-300), playerLocation].filter(Boolean).join(" ");
+  const hasGenericInquiry = GREENLIGHT_INQUIRY_RE.test(latestUserText);
+  const greenlightUnlocked = [];
+  if (allowEvents && probeBlob) {
+    for (const t of trends) {
+      if (!t || t.status !== "active" || t.mutedInMainChat) continue;
+      const trigs = Array.isArray(t.triggers) ? t.triggers.filter((k) => k && k.length >= 2) : [];
+      const kwHit = trigs.some((kw) => probeBlob.includes(kw));
+      const inSceneCovertHit =
+        hasGenericInquiry &&
+        t.exposure === "covert" &&
+        Array.isArray(t.involvedNpcs) &&
+        t.involvedNpcs.some((n) => inSceneSet.has(n));
+      if (!kwHit && !inSceneCovertHit) continue;
+      const anchor = t.revealAnchor || "被追问或撞破时按性格表露瞬间反应，严禁全知坦白无关机密";
+      greenlightUnlocked.push({
+        id: t.eventId || t.id,
+        title: t.title || "相关隐情",
+        text: `「${t.title || "相关隐情"}」反应锚点：${anchor}`
+      });
+      if (greenlightUnlocked.length >= 2) break;
+    }
+  }
+
+  // 6. Hard Lock 6: passive_knowledge_ledger ONLY for currently in-scene NPCs (topic-matched rumors, deduped peer entries)
+  const ledgerEntries = [];
+  if (allowKnows && inSceneNames.length) {
+    const allKnows = Array.isArray(chatState?.world?.ledger?.knows) ? chatState.world.ledger.knows : [];
+    const privateIds = new Set(
+      trends.filter((t) => t && t.isPrivate === true).map((t) => String(t.eventId || t.id || ""))
+    );
+    const topicBlob = [recentReply.slice(-500), latestUserText, playerLocation, ...inSceneNames].filter(Boolean).join(" ");
+    const topicTokens = Array.from(
+      new Set((topicBlob.match(/[\u4e00-\u9fa5]{2,4}|[a-zA-Z0-9]{3,}/g) || []).filter((t) => t.length >= 2))
+    );
+    const seenKeys = new Set();
+    for (const npc of inSceneNames) {
+      const card = npcs[npc];
+      if (!card || isDeceased(chatState, npc)) continue;
+      const isAnimal = isAnimalCompanion(card);
+      const mine = allKnows.filter(
+        (k) =>
+          k &&
+          knowsAppliesToNpc(k, npc) &&
+          k.status !== "done" &&
+          !(k.interactionId && dedupInteractionIds.has(k.interactionId)) &&
+          !(k.eventId && privateIds.has(String(k.eventId))) &&
+          !(isAnimal && k.source === "rumor") &&
+          !(
+            k.source === "rumor" &&
+            ((k.rumorId && dedupRumorIds.includes(k.rumorId)) ||
+              dedupRumorContents.some((rc) => rc && String(k.fact || "").includes(rc.slice(0, 18))))
+          ) &&
+          !(k.source === "rumor" && Number.isSafeInteger(Number(k.lastFloor)) && currentFloor - Number(k.lastFloor) >= HEARD_RUMOR_FADE_FLOORS)
+      );
+      if (!mine.length) continue;
+      const firsthand = mine.filter((k) => k.source !== "rumor").slice(-2);
+      const rumorsOnly = isAnimal ? [] : mine.filter((k) => k.source === "rumor");
+      let pickedRumor = null;
+      if (rumorsOnly.length) {
+        const matchedRumor = rumorsOnly.filter((k) =>
+          topicTokens.some((tk) => String(k.fact || "").includes(tk))
+        );
+        if (matchedRumor.length) pickedRumor = matchedRumor[matchedRumor.length - 1];
+        else if (firsthand.length === 0) pickedRumor = rumorsOnly[rumorsOnly.length - 1];
+      }
+      const perNpc = pickedRumor ? [...firsthand, pickedRumor].slice(-3) : firsthand;
+      for (const item of perNpc) {
+        const key = item.interactionId || item.id || `${item.npc}|${item.fact}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        const srcLabel = item.source === "rumor" ? "听闻" : item.source === "peer" ? "私下交集" : "亲见";
+        ledgerEntries.push(`- ${item.npc}（${srcLabel}）：${item.fact}`);
+        if (ledgerEntries.length >= 6) break;
+      }
+      if (ledgerEntries.length >= 6) break;
+    }
+  }
+
+  // Conditional XML assembly — completely omit empty blocks!
+  const xmlParts = [];
+  if (sleepInterceptBlock) {
+    xmlParts.push(
+      `# 今夜暗线截停（高优先级）\n` +
+        `- **严禁直接将时间快进到次日清晨**。请将镜头停在主角刚入睡不久或深夜半梦半醒的节点。\n` +
+        `- 场景引导：${sleepInterceptBlock.sceneDirective}\n` +
+        `- 反应锚点（若主角睁眼抓包或出声）：${sleepInterceptBlock.revealAnchor}\n` +
+        `- 留白原则：写出细微动静与氛围，将“睁眼抓包”或“继续闭眼装睡”的选择权交还主角。`
+    );
+  } else if (activeSceneBlock) {
+    xmlParts.push(
+      `# 进行中的私密/特殊场景（延续当前张力，勿草率切场）\n` +
+        `- 模式：[${activeSceneBlock.groupMode}] 涉事角色：${activeSceneBlock.involvedNpcs}\n` +
+        `- 推进引导：${activeSceneBlock.sceneDirective}\n` +
+        `- 若主角持续装睡或试探时的滑坡方向：${activeSceneBlock.passiveDrift}\n` +
+        `- 反应锚点：${activeSceneBlock.revealAnchor}`
+    );
+  } else if (instantWindowBlock) {
+    xmlParts.push(
+      `# 特殊窗口即时触发\n` +
+        `- 模式：[${instantWindowBlock.groupMode}] 涉事角色：${instantWindowBlock.involvedNpcs}\n` +
+        `- 场景引导：${instantWindowBlock.sceneDirective}\n` +
+        `- 瞬间反应锚点：${instantWindowBlock.revealAnchor}`
+    );
+  } else if (morningEvidenceBlock) {
+    xmlParts.push(
+      `# 昨夜暗线残留痕迹（仅写表象与物证，严禁旁白直泄昨夜真相）\n` +
+        `- 环境/身体残留细节：${morningEvidenceBlock.morningEvidence}\n` +
+        `- 在场涉事角色反差表象：${morningEvidenceBlock.visibleSymptom}\n` +
+        `- IF 主角主动追问痕迹、搜查或点破 THEN 结合真相（${morningEvidenceBlock.panelRecord}）与反应锚点（${morningEvidenceBlock.revealAnchor}）自然承接。\n` +
+        `- ELSE THEN 保持表面克制与暗中反差，绝不自爆。`
+    );
+  }
+  if (overtTicket) xmlParts.push(`<overt_ticket>\n${overtTicket.text}\n</overt_ticket>`);
+  if (externalTicket) xmlParts.push(`<external_ticket>\n${externalTicket.text}\n</external_ticket>`);
+  if (covertSymptoms.length) {
+    xmlParts.push(`<covert_symptoms>\n${covertSymptoms.map((c) => `- ${c.text}`).join("\n")}\n</covert_symptoms>`);
+  }
+  if (awayNpcs.length) {
+    xmlParts.push(`<away_npcs>\n${awayNpcs.map((x) => `- ${x}`).join("\n")}\n</away_npcs>`);
+  }
+  if (greenlightUnlocked.length) {
+    xmlParts.push(`<greenlight_unlocked>\n${greenlightUnlocked.map((g) => `- ${g.text}`).join("\n")}\n</greenlight_unlocked>`);
+  }
+  if (ledgerEntries.length) {
+    xmlParts.push(`<passive_knowledge_ledger>\n${ledgerEntries.join("\n")}\n</passive_knowledge_ledger>`);
+  }
+
+  const text = xmlParts.length ? `<living_world_context>\n${xmlParts.join("\n")}\n</living_world_context>` : "";
+  return {
+    text,
+    pendingDeliveredItems,
+    scenePermeability,
+    activeSceneBlock,
+    sleepInterceptBlock,
+    morningEvidenceBlock,
+    instantWindowBlock,
+    overtTicket,
+    externalTicket,
+    covertSymptoms,
+    awayNpcs,
+    greenlightUnlocked,
+    ledgerEntries,
+    dedup: {
+      eventIds: dedupEventIds,
+      rumorIds: dedupRumorIds,
+      rumorContents: dedupRumorContents
+    }
+  };
+}
+
+/**
+ * Hard Lock 5 + Phase 3 Anti-Deadlock:
+ * - Protects IDs in `inProgressEventIds` from burn-after-reading (up to 6 rounds max timeout breaker).
+ * - Hard-releases any delivered `track === "desire"` special-window event NOT kept in `inProgressEventIds`
+ *   by synchronously marking status="settled", recording desireHistory, and starting desireCooldown.
+ */
+export function commitDeliveredTickets(
+  chatState,
+  pendingItems = [],
+  { landedIds = [], playerIgnoredIds = [], inProgressEventIds = [], settings = null, floorId = 0 } = {}
+) {
+  if (!chatState?.world) return { updated: 0, consumed: 0, desireSettled: false };
+  const safeFloor = Number.isSafeInteger(Number(floorId)) ? Number(floorId) : 0;
+  const desireCdTurns = Number.isFinite(Number(settings?.livingWorld?.desireCooldownTurns))
+    ? Math.max(0, Math.min(20, Math.round(Number(settings.livingWorld.desireCooldownTurns))))
+    : 5;
+  const settleSet = new Set([
+    ...(Array.isArray(landedIds) ? landedIds : []),
+    ...(Array.isArray(playerIgnoredIds) ? playerIgnoredIds : [])
+  ].map((x) => String(x || "").trim()).filter(Boolean));
+  const inProgSet = new Set(
+    (Array.isArray(inProgressEventIds) ? inProgressEventIds : []).map((x) => String(x || "").trim()).filter(Boolean)
+  );
+  let updated = 0;
+  let consumed = 0;
+  let desireSettled = false;
+
+  for (const item of Array.isArray(pendingItems) ? pendingItems : []) {
+    if (!item || !item.id || !item.kind) continue;
+    const tid = String(item.id).trim();
+    let target = null;
+    if (item.kind === "trend") {
+      target = (chatState.world.trends || []).find((t) => t && (t.eventId === tid || t.id === tid));
+    } else if (item.kind === "arc") {
+      target = (chatState.world.arcs || []).find((a) => a && a.id === tid);
+    } else if (item.kind === "rumor") {
+      target = (chatState.world.rumors || []).find((r) => r && r.id === tid);
+    }
+    if (!target) continue;
+
+    // Multi-turn scene lock: keep active & exempt from deliveredCount >= 2 (with 6-turn timeout breaker)
+    if (item.kind === "trend" && inProgSet.has(tid) && target.status === "active") {
+      target.deliveryState = "in_progress";
+      target.inProgressRounds = (Number(target.inProgressRounds) || 0) + 1;
+      updated++;
+      if (target.inProgressRounds > 6) {
+        if (target.track === "desire") {
+          finalizeDesireEvent(chatState, target, safeFloor, desireCdTurns);
+          desireSettled = true;
+        } else {
+          target.status = "settled";
+          target.stage = "尾声";
+          target.deliveryState = "consumed";
+          target.settledFloor = safeFloor;
+        }
+        consumed++;
+      }
+      continue;
+    }
+
+    target.deliveredCount = Math.max(0, Math.round(Number(target.deliveredCount) || 0)) + 1;
+    updated++;
+
+    // Hard release: any delivered desire-track special window NOT kept in_progress settles synchronously!
+    if (item.kind === "trend" && item.isSpecialWindow === true && target.track === "desire" && target.status === "active") {
+      finalizeDesireEvent(chatState, target, safeFloor, desireCdTurns);
+      desireSettled = true;
+      consumed++;
+      continue;
+    }
+
+    if (settleSet.has(tid) || target.deliveredCount >= 2) {
+      target.deliveryState = "consumed";
+      consumed++;
+      if (item.kind === "arc" && target.status === "done") {
+        target.outreachSent = true;
+      }
+    }
+  }
+  return { updated, consumed, desireSettled };
+}
+
+/**
  * Compose the concise living-world prompt injection for the main model via ST setExtensionPrompt.
  * Supports:
  * - Native fallback NPC table with off-stage privacy masking + Encounter Anti-Blank Guard
@@ -4983,37 +6206,26 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
     });
     if (clockBlock) sections.push(clockBlock);
 
-    if (settings.livingWorld?.worldTrendsEnabled !== false && opts.worldbookHasPublicDigest !== true) {
-      const curFloor = Number.isFinite(Number(opts.currentFloor)) ? Number(opts.currentFloor) : 0;
-      const allTrends = Array.isArray(chatState.world?.trends) ? chatState.world.trends : [];
-      const publicActive = allTrends
-        .filter((t) => t && t.status === "active" && t.visibility !== "暗流" && t.scope !== "暗流" && !(t.id && dedupEventIds.has(t.id)))
-        .slice(0, 2);
-      const recentSettled = allTrends.filter(
-        (t) =>
-          t &&
-          t.status === "settled" &&
-          t.visibility !== "暗流" &&
-          !(t.id && dedupEventIds.has(t.id)) &&
-          Number.isSafeInteger(Number(t.settledFloor)) &&
-          t.settledFloor >= 0 &&
-          curFloor - t.settledFloor <= 3
-      );
-      const pickedEvents = [...publicActive];
-      if (pickedEvents.length < 2 && recentSettled.length) {
-        pickedEvents.push(recentSettled[0]);
-      }
-      if (pickedEvents.length) {
-        sections.push(
-          "【当前世界动向与环境氛围（供正文顺带体现环境与人声变化，未公开暗流已隔离，勿新闻播报）】\n" +
-            pickedEvents
-              .map((t) => `- [${t.stage || "发酵"}·${t.location || "全域"}] ${t.title ? `「${t.title}」` : ""}${formatWorldEventMainVerdict(t)}`)
-              .join("\n")
-        );
+    const inScene = resolveEffectiveInScene(chatState, recentText, { currentFloor: opts.currentFloor ?? null });
+    if (!opts.splitStage) {
+      // Phase 1 edge-case fix: splitStage===false MUST route through <living_world_context> + all 7 hard locks!
+      const lwCtx = buildLivingWorldContextBlock(chatState, settings, {
+        inSceneNames: inScene,
+        playerLocation: chatState.playerLocation || "",
+        latestUserText: opts.latestUserText || "",
+        recentReply: recentText,
+        currentFloor: opts.currentFloor ?? 0,
+        stagePace: "normal",
+        gmYield: opts.gmYield || null,
+        scenePermeability: chatState?.world?.scenePermeability || "semi_open",
+        worldbookHasPublicDigest: Boolean(opts.worldbookHasPublicDigest),
+        dedupInteractionIds: Array.from(dedupInteractionIds)
+      });
+      if (lwCtx.text) sections.push(lwCtx.text);
+      if (typeof opts.onPendingDelivered === "function") {
+        opts.onPendingDelivered(lwCtx.pendingDeliveredItems || []);
       }
     }
-
-    const inScene = resolveEffectiveInScene(chatState, recentText, { currentFloor: opts.currentFloor ?? null });
     if (!opts.splitStage && settings.livingWorld?.secretScriptEnabled !== false && inScene.length) {
       const secretLines = [];
       for (const name of inScene) {
@@ -5031,70 +6243,6 @@ export function buildMainPromptInjection(chatState, settings, recentText = "", o
             secretLines.join("\n")
         );
       }
-    }
-
-    const allKnows = Array.isArray(chatState.world?.ledger?.knows) ? chatState.world.ledger.knows : [];
-    const safeMainFloor = Number.isFinite(Number(opts.currentFloor)) ? Number(opts.currentFloor) : Math.max(0, Number(chatState?.lastProcessedFloor) || 0);
-    const topicBlob = [String(recentText || "").slice(-500), String(opts.latestUserText || ""), String(chatState?.playerLocation || ""), ...inScene]
-      .filter(Boolean)
-      .join(" ");
-    const topicTokens = Array.from(
-      new Set((topicBlob.match(/[\u4e00-\u9fa5]{2,4}|[a-zA-Z0-9]{3,}/g) || []).filter((t) => t.length >= 2))
-    );
-    const onSceneKnows = [];
-    const seenKnowKeys = new Set();
-    for (const npc of inScene) {
-      const npcCard = chatState.npcs?.[npc];
-      if (!npcCard || isDeceased(chatState, npc)) continue;
-      const isAnimal = isAnimalCompanion(npcCard);
-      const mine = allKnows.filter(
-        (k) =>
-          knowsAppliesToNpc(k, npc) &&
-          k.status !== "done" &&
-          !(k.interactionId && dedupInteractionIds.has(k.interactionId)) &&
-          !(
-            k.source === "rumor" &&
-            ((k.rumorId && dedupRumorIds.has(k.rumorId)) ||
-              dedupRumorContents.some((rc) => rc && String(k.fact || "").includes(rc.slice(0, 18))))
-          ) &&
-          !(isAnimal && k.source === "rumor") &&
-          !(k.source === "rumor" && Number.isSafeInteger(Number(k.lastFloor)) && safeMainFloor - Number(k.lastFloor) >= HEARD_RUMOR_FADE_FLOORS)
-      );
-      if (!mine.length) continue;
-      const firsthand = mine.filter((k) => k.source !== "rumor").slice(-2);
-      const rumorsOnly = isAnimal ? [] : mine.filter((k) => k.source === "rumor");
-      let pickedRumor = null;
-      if (rumorsOnly.length) {
-        const matchedRumor = rumorsOnly.filter((k) =>
-          topicTokens.some((tk) => String(k.fact || "").includes(tk))
-        );
-        if (matchedRumor.length) {
-          pickedRumor = matchedRumor[matchedRumor.length - 1];
-        } else if (firsthand.length === 0) {
-          pickedRumor = rumorsOnly[rumorsOnly.length - 1];
-        }
-      }
-      const perNpc = pickedRumor ? [...firsthand, pickedRumor].slice(-3) : firsthand;
-      for (const item of perNpc) {
-        const dedupKey = item.interactionId || item.id || `${item.npc}|${item.fact}`;
-        if (seenKnowKeys.has(dedupKey)) continue;
-        seenKnowKeys.add(dedupKey);
-        onSceneKnows.push(item);
-        if (onSceneKnows.length >= 6) break;
-      }
-      if (onSceneKnows.length >= 6) break;
-    }
-    if (onSceneKnows.length) {
-      sections.push(
-        "【在场 NPC 的信息边界（仅以下为其真实已知，未提及的幕后情报严禁全知）】\n" +
-          onSceneKnows
-            .slice(0, 6)
-            .map((k) => {
-              const srcLabel = k.source === "rumor" ? "听闻" : k.source === "peer" ? "私下交集" : "亲见";
-              return `- ${k.npc}（${srcLabel}）：${k.fact}`;
-            })
-            .join("\n")
-      );
     }
 
     if (!opts.splitStage) {
@@ -5833,39 +6981,8 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     }
   }
 
-  // 2.6 Off-stage Arc Handover & Long-Retention Concluded Arc Ripple
-  if (!isContinue && settings.livingWorld?.arcIntensity !== "off") {
-    const arcs = Array.isArray(chatState.world?.arcs) ? chatState.world.arcs : [];
-    for (const arc of arcs) {
-      if (!arc || !arc.npc || !chatState.npcs?.[arc.npc] || isDeceased(chatState, arc.npc)) continue;
-      if (arc.status === "active") {
-        const arcAncs = extractLocationAnchors(String(arc.location || ""));
-        const playerVisitingLoc =
-          Boolean(latestUserText) &&
-          Boolean(arcAncs.some((anc) => anc && latestUserText.includes(anc)));
-        if (inScene.includes(arc.npc) || playerVisitingLoc) {
-          const pTag = arc.partner ? `（牵涉${arc.partner}）` : "";
-          spotlightCandidates.push({
-            priority: 100,
-            npc: arc.npc,
-            text: `- [支线交棒] ${arc.npc}${pTag} 正在进行「${arc.title || arc.motif}」（第${arc.step}/${arc.totalSteps}拍${arc.location ? ` @${arc.location}` : ""}）：${arc.lastBeatSummary || "正值紧要关头"}。`
-          });
-        }
-      } else if (
-        arc.status === "done" &&
-        !arc.surfacedOnStage &&
-        inScene.includes(arc.npc) &&
-        (arc.fallout || arc.lastBeatSummary)
-      ) {
-        const pTag = arc.partner ? `（涉及${arc.partner}）` : "";
-        spotlightCandidates.push({
-          priority: 78,
-          npc: arc.npc,
-          text: `- [近期大事件余波] ${arc.npc}${pTag} 刚经历「${arc.title || arc.motif}」${arc.outcomeTone ? `[${arc.outcomeTone}]` : ""}：${arc.fallout || arc.lastBeatSummary}`
-        });
-      }
-    }
-  }
+  // 2.6 Off-stage Arc Handover & Long-Retention Concluded Arc Ripple are now consolidated into
+  //     buildLivingWorldContextBlock() dual-slot quotas (zero bypass backdoors).
 
   // 2.7 In-Scene & Third-Party Relation Undercurrents (enforces one-way secret boundaries)
   const relations = Array.isArray(chatState.world?.relations) ? chatState.world.relations : [];
@@ -6013,9 +7130,27 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   const useUrgentClockSlot = Boolean(!encounterTakesPriority && urgentClockLines.length);
   const encounter = useUrgentClockSlot ? null : rawEncounter;
 
-  // 4. Channels 4A / 4B / 5(rumor) / 3: Off-stage prose hint ONLY when neither encounter, urgent world clock, nor GM yield occupies Slot 3
+  // 4. Unified read-only <living_world_context> block (consolidates overt/external dual slots, arcs, rumors, covert symptoms, greenlight hot-load, in-scene ledger).
+  const lwCtxBlock = !isContinue && !hasOoc
+    ? buildLivingWorldContextBlock(chatState, settings, {
+        inSceneNames: inScene,
+        playerLocation: chatState.playerLocation || "",
+        latestUserText,
+        recentReply,
+        currentFloor,
+        stagePace,
+        gmYield,
+        scenePermeability: chatState?.world?.scenePermeability || "semi_open"
+      })
+    : {
+        text: "",
+        pendingDeliveredItems: [],
+        dedup: { eventIds: [], rumorIds: [], rumorContents: [] }
+      };
+
+  // Non-consolidated ambient hints (only peer_mention / delayed_echo / non-arc remote_outreach; world_event, ambient_rumor, arc outreach live in lwCtxBlock!)
   const candidateAmbientHint =
-    !hasOoc && !isContinue && !gmBusyYield && !encounter && !useUrgentClockSlot
+    !hasOoc && !isContinue && !gmBusyYield && !encounter && !useUrgentClockSlot && !lwCtxBlock.externalTicket
       ? selectAmbientProseHint(chatState, settings, {
           inSceneNames: inScene,
           sceneCtx,
@@ -6025,11 +7160,16 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       : null;
   const rawAmbientHint =
     candidateAmbientHint &&
-    gmAcceptedId &&
-    ((candidateAmbientHint.kind === "world_event" && gmAcceptedId === `nl_we_${candidateAmbientHint.id}`) ||
-      (candidateAmbientHint.kind === "delayed_echo" && gmAcceptedId === `nl_echo_${candidateAmbientHint.id}`))
-      ? null
-      : candidateAmbientHint;
+    candidateAmbientHint.kind !== "world_event" &&
+    candidateAmbientHint.kind !== "ambient_rumor" &&
+    !(candidateAmbientHint.kind === "remote_outreach" && candidateAmbientHint.arcId) &&
+    !(
+      gmAcceptedId &&
+      candidateAmbientHint.kind === "delayed_echo" &&
+      gmAcceptedId === `nl_echo_${candidateAmbientHint.id}`
+    )
+      ? candidateAmbientHint
+      : null;
   const ambientHint =
     stagePace === "restrained"
       ? rawAmbientHint && (rawAmbientHint.urgent || rawAmbientHint.kind === "delayed_echo")
@@ -6043,12 +7183,14 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     !encounter &&
     !useUrgentClockSlot &&
     !ambientHint &&
+    !lwCtxBlock.text &&
     !dirHints.doorwayLine
   ) {
     return {
       text: "",
       ambientHint: null,
       triggeredEchoIds: [],
+      pendingDeliveredItems: [],
       dedup: { eventIds: [], worldClockIds: [], rumorIds: [], rumorContents: [], interactionIds: [], hasStageRules: false }
     };
   }
@@ -6214,19 +7356,37 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     blocks.push(dirHints.doorwayLine);
   }
 
+  if (lwCtxBlock.text) {
+    blocks.push(lwCtxBlock.text);
+  }
+
   const emittedEchoIds = pickedSpotlight.map((x) => x.echoId).filter(Boolean);
   const stageDedup = {
-    eventIds: emittedAmbient?.kind === "world_event" && emittedAmbient.id ? [emittedAmbient.id] : [],
+    eventIds: Array.from(
+      new Set([
+        ...(lwCtxBlock.dedup?.eventIds || []),
+        ...(emittedAmbient?.kind === "world_event" && emittedAmbient.id ? [emittedAmbient.id] : [])
+      ])
+    ),
     worldClockIds: useUrgentClockSlot ? urgentWorldClockIds : [],
-    rumorIds: emittedAmbient?.rumorId
-      ? [emittedAmbient.rumorId]
-      : emittedAmbient?.kind === "ambient_rumor" && emittedAmbient.id
-        ? [emittedAmbient.id]
-        : [],
-    rumorContents:
-      emittedAmbient?.kind === "peer_mention" || emittedAmbient?.kind === "ambient_rumor"
-        ? [String(emittedAmbient.rumorContent || emittedAmbient.rumor?.content || "").trim()].filter(Boolean)
-        : [],
+    rumorIds: Array.from(
+      new Set([
+        ...(lwCtxBlock.dedup?.rumorIds || []),
+        ...(emittedAmbient?.rumorId
+          ? [emittedAmbient.rumorId]
+          : emittedAmbient?.kind === "ambient_rumor" && emittedAmbient.id
+            ? [emittedAmbient.id]
+            : [])
+      ])
+    ),
+    rumorContents: Array.from(
+      new Set([
+        ...(lwCtxBlock.dedup?.rumorContents || []),
+        ...(emittedAmbient?.kind === "peer_mention" || emittedAmbient?.kind === "ambient_rumor"
+          ? [String(emittedAmbient.rumorContent || emittedAmbient.rumor?.content || "").trim()].filter(Boolean)
+          : [])
+      ])
+    ),
     interactionIds: pickedSpotlight.map((x) => x.interactionId).filter(Boolean),
     hasStageRules: true
   };
@@ -6234,6 +7394,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     text: stripEjsTemplates(`<npc_life_stage>\n${blocks.join("\n\n")}\n</npc_life_stage>`),
     ambientHint: emittedAmbient,
     triggeredEchoIds: emittedEchoIds,
+    pendingDeliveredItems: lwCtxBlock.pendingDeliveredItems || [],
     dedup: stageDedup
   };
 }

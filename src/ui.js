@@ -1740,6 +1740,13 @@ export function mountUi(host, engine) {
                   <option value="animal" ${card.entityKind === "animal" ? "selected" : ""}>🐾 动物伙伴（不会说人话）</option>
                 </select>
               </label>
+              <label>欲念轨准入
+                <select class="nl4-input" data-edit="desireTrackMode" title="控制该角色是否可进入暗面欲念轨（自动判定会排除普通工具人与动物）">
+                  <option value="auto" ${(card.desireTrackMode || "auto") === "auto" ? "selected" : ""}>自动判定（推荐）</option>
+                  <option value="allow" ${card.desireTrackMode === "allow" ? "selected" : ""}>强制允许</option>
+                  <option value="block" ${card.desireTrackMode === "block" ? "selected" : ""}>禁止入池</option>
+                </select>
+              </label>
               <label>位置<input class="nl4-input" data-edit="位置" value="${esc(card["位置"])}"></label>
               <label>当前状态<input class="nl4-input" data-edit="当前状态" value="${esc(card["当前状态"])}"></label>
               <label class="nl4-span-2">当前在做<input class="nl4-input" data-edit="当前在做" value="${esc(card["当前在做"])}"></label>
@@ -1751,6 +1758,7 @@ export function mountUi(host, engine) {
               <label class="nl4-span-2">近期关键事件<textarea class="nl4-textarea" rows="2" data-edit="近期关键事件">${esc(card["近期关键事件"])}</textarea></label>
               <label class="nl4-span-2">日常小圈子（最多2个，顿号/逗号分隔）<input class="nl4-input" data-edit="圈子" value="${esc((card["圈子"] || []).join("、"))}" placeholder="如：酒馆常客、码头班组"></label>
               <label class="nl4-span-2">TA 心里怎么记的（每行1条，★开头=极难忘核心记忆，最多4条）<textarea class="nl4-textarea" rows="3" data-edit="主观小记">${esc((card["主观小记"] || []).map((n) => (n.core ? `★${n.text}` : n.text)).join("\n"))}</textarea></label>
+              <label class="nl4-span-2">🎬 后台导演倾向备注（仅喂后台导演，永不注入正文）<textarea class="nl4-textarea" rows="2" data-edit="backstageTendencyHint" maxlength="120" placeholder="可选：给后台导演参考的剧情推进倾向，绝不会直漏给主对话">${esc(card.backstageTendencyHint || "")}</textarea></label>
               ${getEnabledDetailFields(settings).length === 0 ? `<div class="nl4-span-2 nl4-muted" style="font-size:11.5px">💡 细碎状态栏（作息 / 衣着 / 伤势）当前未开后台自动采写；如需随正文自动更新，请在「设置 → 送入正文的档案详略 → 自定义勾选列」勾上对应项。</div>` : ""}
               <label>衣着/随身物<input class="nl4-input" data-edit="衣物/随身物" value="${esc(card["衣物/随身物"])}"></label>
               <label>伤势/体力<input class="nl4-input" data-edit="伤势/体力" value="${esc(card["伤势/体力"])}"></label>
@@ -2119,11 +2127,32 @@ export function mountUi(host, engine) {
       const stIcon = stageIcons[curStage] || "🌍";
       const invLine = Array.isArray(t.involvedNpcs) && t.involvedNpcs.length ? ` · 涉事：${esc(t.involvedNpcs.join("、"))}` : "";
       const stallLine = t.status === "active" && Number(t.stageRounds) > 0 ? ` · 停驻 ${t.stageRounds} 轮` : "";
+      const tierBadge = `<span class="nl4-badge">${esc(t.tierCap || "L2")}</span>`;
+      const expLabel = t.exposure === "covert" ? "隐蔽" : t.exposure === "silent" ? "静默" : "明牌";
+      const expBadge = `<span class="nl4-badge">${expLabel}</span>`;
+      const privBadge = t.isPrivate === true ? `<span class="nl4-badge">🔒 私密</span>` : "";
+      const isDesire = t.track === "desire";
+      const desireGroupLabels = { solo: "独处偷窥", clash: "修罗场", coop: "姐妹齐心", overpower: "合力控场" };
+      const trackBadge = isDesire
+        ? `<span class="nl4-badge" style="background:rgba(217,70,138,.2);border-color:rgba(217,70,138,.45)">🔥 ${esc(desireGroupLabels[t.groupMode] || "欲念轨")}</span>`
+        : "";
+      const unreadBadge = t.unreadDot
+        ? `<button type="button" class="nl4-badge" data-act="clear-trend-unread" data-id="${esc(tid)}" title="点击清除未读标记" style="background:rgba(239,68,68,.22);color:#f87171;cursor:pointer;border:1px solid rgba(239,68,68,.4)">● 未读</button>`
+        : "";
+      const delivLabel =
+        t.deliveryState === "in_progress"
+          ? `进行中 ${Number(t.inProgressRounds) || 1}/6`
+          : t.deliveryState === "consumed"
+            ? "已投递完"
+            : `待投递 ${Number(t.deliveredCount) || 0}/2`;
+      const delivBadge = `<span class="nl4-badge">${delivLabel}</span>`;
+      const muteBtnLabel = t.mutedInMainChat ? "🔊 已静音" : "🔇 静音";
       return `
         <div class="nl4-card">
           <div class="nl4-card-head">
-            <div><span class="nl4-badge">${stIcon} ${esc(curStage)}</span> <span class="nl4-badge">${esc(curVis)}</span> <b>${esc(t.title || t.location || "世界事件")}</b> <span class="nl4-muted">@${esc(t.location || "全域")}${invLine}${stallLine}</span></div>
+            <div><span class="nl4-badge">${stIcon} ${esc(curStage)}</span> ${trackBadge} ${unreadBadge} ${tierBadge} ${expBadge} ${privBadge} ${delivBadge} <span class="nl4-badge">${esc(curVis)}</span> <b>${esc(t.title || t.location || "世界事件")}</b> <span class="nl4-muted">@${esc(t.location || "全域")}${invLine}${stallLine}</span></div>
             <div class="nl4-row-gap">
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="toggle-trend-mute" data-id="${esc(tid)}" title="${t.mutedInMainChat ? "取消静音，恢复向主对话投递" : "静音：仅保留面板记录，不向主对话投递"}">${muteBtnLabel}</button>
               ${t.status === "active" ? `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="advance-trend" data-id="${esc(tid)}" title="推进到下一阶段或收尾">${curStage === "尾声" ? "收尾" : "推进"}</button>` : ""}
               <button type="button" class="nl4-btn nl4-btn-sm" data-act="edit-entry" data-kind="trend" data-id="${esc(tid)}">改</button>
               <button type="button" class="nl4-btn nl4-btn-sm" data-act="settle-trend" data-id="${esc(tid)}">${t.status === "active" ? "已平息" : "重新激活"}</button>
@@ -2238,10 +2267,28 @@ export function mountUi(host, engine) {
         </div>
       </div>`;
 
+    const wbIdxStats = engine.getWorldbookIndexStatus?.() || { total: 0, unmet: 0, met: 0, anchoredCount: 0, hash: "", indexing: false };
+    const wbIdxStatusText = wbIdxStats.indexing
+      ? "索引构建中…"
+      : wbIdxStats.total > 0 || wbIdxStats.hash
+        ? `已缓存 ${wbIdxStats.total} 个实体（未见锚点 ${wbIdxStats.unmet} · 已初见 ${wbIdxStats.met}${wbIdxStats.anchoredCount ? ` · 反向引流 ${wbIdxStats.anchoredCount}` : ""}）`
+        : "尚未建立探索索引（回合保存后会自动后台异步建索，也可点右侧手动重建）";
+    const wbIndexBoxHtml = `
+      <div class="nl4-box" id="nl4-sec-wb-index">
+        <div class="nl4-card-head">
+          <div>
+            <h3 class="nl4-h3">📚 世界书探索索引</h3>
+            <div class="nl4-muted" style="font-size:11.5px;margin-top:2px">${esc(wbIdxStatusText)}</div>
+          </div>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="rebuild-wb-index" ${wbIdxStats.indexing || busyText ? "disabled" : ""}>🔄 重建世界书探索索引</button>
+        </div>
+      </div>`;
+
     return `
       <div class="nl4-section">
         ${renderDirectionsSection(chatState)}
         ${metaBoxHtml}
+        ${wbIndexBoxHtml}
         ${flavorPanelHtml}
         <div class="nl4-box" id="nl4-sec-trends">
           <div class="nl4-card-head">
@@ -3047,6 +3094,27 @@ export function mountUi(host, engine) {
                 <option value="off" ${stagePace === "off" ? "selected" : ""}>关闭（仅靠角色表，不插嘴正文）</option>
               </select>`
             })}
+            ${renderControlRow({
+              title: "活世界动态注入深度 (Depth)",
+              desc: "控制本轮活世界动态（双槽事件、传闻、破绽、绿灯热加载与演出指令）插入深度（默认 1）",
+              controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw-depth="stageInjectDepth" value="${esc(lw.stageInjectDepth ?? 1)}">`
+            })}
+            ${renderControlRow({
+              title: "基础状态表 / 命运钟注入深度 (Depth)",
+              desc: "控制基础 NPC 状态表（无世界书时）、命运钟与世界阻力准则插入深度（默认 3）",
+              controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="10" data-wb-num="injectDepth" value="${esc(wb.injectDepth ?? 3)}">`
+            })}
+            ${renderToggleRow({ title: "向正文注入世界事件", desc: "控制活世界事件槽、外显破绽与绿灯热加载是否送入主对话（关闭仍保留面板记录）", attrs: 'data-lw="injectWorldEventsInMain"', checked: lw.injectWorldEventsInMain !== false })}
+            ${renderToggleRow({ title: "向正文注入传闻", desc: "控制外部传闻是否通过外部动态槽送入主对话（私密事件始终物理隔离）", attrs: 'data-lw="injectRumorsInMain"', checked: lw.injectRumorsInMain !== false })}
+            ${renderToggleRow({ title: "向正文注入在场知情账本", desc: "仅注入当前在场 NPC 的知情条目，降低无关 Token 干扰", attrs: 'data-lw="injectKnowsInMain"', checked: lw.injectKnowsInMain !== false })}
+            ${renderToggleRow({ title: "允许高危成人分支（实验 · 默认关）", desc: "关闭时后台导演绝不主动派发高危 NSFW 支线；开启后仍受冷静白描与冷却锁约束", attrs: 'data-lw="allowHighRiskNsfw"', checked: lw.allowHighRiskNsfw === true })}
+            ${renderToggleRow({ title: "🔥 暗面欲念轨（NSFW 专属 · 强制私密）", desc: "默认开启：复用事件表与隐私硬锁，筛选符合张力/好感/备注的角色演绎独处、修罗场、共谋或特殊窗口截停", attrs: 'data-lw="desireTrackEnabled"', checked: lw.desireTrackEnabled !== false })}
+            ${
+              lw.desireTrackEnabled !== false
+                ? `${renderToggleRow({ title: "允许合力控场强吃（overpower）", desc: "开启后执念拉满或 clash/coop 升级时允许反客为主锁门堵路强吃分支", attrs: 'data-lw="desireAllowOverpower"', checked: lw.desireAllowOverpower !== false })}
+                   ${renderControlRow({ title: "欲念轨结案冷却回合", desc: "欲念轨事件结案后隔几轮才允许生成下一条（0~20，默认 5）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="20" data-lw="desireCooldownTurns" value="${esc(lw.desireCooldownTurns ?? 5)}">` })}`
+                : ""
+            }
             ${
               hasExternalDb && !dbBridgeReady
                 ? `<div class="nl4-db-banner">
@@ -3131,7 +3199,6 @@ export function mountUi(host, engine) {
                 ${renderToggleRow({ title: "记录细碎状态栏（衣着 / 伤势体力 / 作息）", desc: "默认关闭，防副模型脑补乱改衣物或无视人设写体力见底，也避免与角色卡自带状态栏冲突；开启后在场变动仍须正文有据可查", attrs: 'data-lw="detailStatusFields"', checked: lw.detailStatusFields === true })}
                 ${renderToggleRow({ title: "在场 NPC 暗剧本（只演行动不剧透）", desc: "把在场角色的「藏起来的打算」以分步演出注给主模型（最多 3 人，防复读）", attrs: 'data-lw="secretScriptEnabled"', checked: lw.secretScriptEnabled !== false })}
                 ${renderToggleRow({ title: "启用独立即时演出通道（Depth 1）", desc: "关闭后等同于将上方正文演出节奏切为「关闭」", attrs: 'data-lw="stageInjectEnabled"', checked: lw.stageInjectEnabled !== false })}
-                ${renderControlRow({ title: "即时演出通道深度 (Depth)", desc: "默认 1（紧贴玩家最新输入上方，既防稀释又让位于 OOC）", controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="5" data-lw-depth="stageInjectDepth" value="${esc(lw.stageInjectDepth ?? 1)}">` })}
                 ${renderControlRow({
                   title: "即时演出通道注入角色",
                   desc: "默认 system；若所用中转站会吞中段 system，可切换为 user",
@@ -3288,11 +3355,6 @@ export function mountUi(host, engine) {
                     desc: "把公开世界事件、已落地的公开幕后交集/支线与传闻一并写入世界书（自动过滤暗流与隐藏打算，主模型不吃双份；建议写入目标选「角色卡主世界书」）",
                     attrs: 'data-wb="syncLivingWorldPublic"',
                     checked: wb.syncLivingWorldPublic === true
-                  })}
-                  ${renderControlRow({
-                    title: "原生提示词注入深度 (Depth)",
-                    desc: "活世界边界 / 死亡铁律 / 原生直注状态表在聊天历史中的插入深度（0~10，默认 3）",
-                    controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="10" data-wb-num="injectDepth" value="${esc(wb.injectDepth ?? 3)}">`
                   })}
                 </div>
                 <div class="nl4-field-chips" style="margin-top:10px">${renderFieldChipsHtml()}</div>
@@ -4032,6 +4094,9 @@ export function mountUi(host, engine) {
 
     if (act === "edit-entry") {
       editingNpc = null;
+      if (actBtn.dataset.kind === "trend" && actBtn.dataset.id) {
+        engine.clearTrendUnreadDot?.(actBtn.dataset.id).catch(() => {});
+      }
       editingEntry = { kind: actBtn.dataset.kind || "", id: actBtn.dataset.id || "" };
       render();
       focusFirstField(".nl4-inline-edit");
@@ -4154,6 +4219,30 @@ export function mountUi(host, engine) {
         upsertWorldTrend(cs, trendInput);
       }, { syncWb: false });
       notify("success", "已添加活世界事件");
+      return;
+    }
+    if (act === "rebuild-wb-index") {
+      busyText = "索引中…";
+      render();
+      try {
+        const res = await engine.rebuildWorldbookIndexNow();
+        if (res?.ok && !res.skipped) notify("success", `世界书探索索引已更新：共 ${res.total} 个实体`);
+        else if (res?.skipped) notify("info", res.reason === "hash_unchanged" ? "世界书候选无变化，无需重跑" : res.reason === "already_indexing" ? "正在后台建索中，请稍候" : (res.reason || "暂无可索引的世界书条目"));
+        else notify("warn", res?.reason || res?.error || "重建索引失败");
+      } finally {
+        busyText = "";
+        render();
+      }
+      return;
+    }
+    if (act === "clear-trend-unread") {
+      await engine.clearTrendUnreadDot(actBtn.dataset.id);
+      return;
+    }
+    if (act === "toggle-trend-mute") {
+      const trendId = actBtn.dataset.id;
+      const muted = await engine.toggleTrendMute(trendId);
+      notify("info", muted ? "已静音该事件（不再向主对话投递）" : "已取消静音，恢复投递");
       return;
     }
     if (act === "advance-trend") {
@@ -4936,12 +5025,15 @@ export function mountUi(host, engine) {
         } else if (k === "maxDynamicWorldClocks") {
           const val = Number(el.value);
           s.livingWorld.maxDynamicWorldClocks = Number.isFinite(val) ? Math.max(0, Math.min(5, Math.round(val))) : 1;
+        } else if (k === "desireCooldownTurns") {
+          const val = Number(el.value);
+          s.livingWorld.desireCooldownTurns = Number.isFinite(val) ? Math.max(0, Math.min(20, Math.round(val))) : 5;
         } else if (el.tagName === "SELECT") s.livingWorld[k] = el.value;
         else s.livingWorld[k] = Math.max(1, Math.min(10, Math.round(Number(el.value) || 3)));
         return s;
       };
       if (el.type === "checkbox") {
-        if (k === "godView" || k === "stageInjectEnabled" || k === "privateFacetEnabled") {
+        if (k === "godView" || k === "stageInjectEnabled" || k === "privateFacetEnabled" || k === "desireTrackEnabled") {
           engine.updateSettings(fn);
           scheduleDeferredPersist(false);
         } else {

@@ -17,6 +17,7 @@ import {
   NPC_STANCES,
   NPC_TIERS,
   PLACEHOLDER_NPC_NAMES,
+  SCENE_PERMEABILITIES,
   VERSION,
   createBlankNpcCard,
   getEnabledDetailFields
@@ -40,9 +41,11 @@ import {
   buildMainPromptInjection,
   buildStageDiagnostics,
   buildStagePromptInjectionDetailed,
+  commitDeliveredTickets,
   commitSurfacedProseHints,
   detectLikelyInSceneNpcs,
   diffuseRumorsLocal,
+  evaluateL3Availability,
   formatActiveEchoesForSubApi,
   formatActiveWorldTrends,
   formatEvolvedTraitsBlock,
@@ -63,6 +66,7 @@ import {
   resolveNpcStance,
   resolveNpcTier,
   runBackstageArbiter,
+  tickL3Cooldown,
   selectArbiterOffstageCandidates,
   selectNpcsForUpdateTurn,
   shouldAutoRunBackstageArbiter,
@@ -107,6 +111,7 @@ import {
   detectInSceneNpcs,
   estimateTokens,
   extractNarrativeForPresence,
+  extractLocationAnchors,
   extractNpcSnippetFromCard,
   extractGmMetaFromReply,
   extractStoryDate,
@@ -127,6 +132,12 @@ import {
   stepPrivateMask
 } from "./maskModulator.js";
 import { findNpcPersonaRef, formatPublicLivingWorldDigest, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
+import {
+  getWorldbookIndexStats,
+  isWorldbookIndexing,
+  markWorldbookEntitiesMet,
+  runWorldbookIndexAsync
+} from "./worldbookIndex.js";
 import {
   buildNpcLifeBridgeSnapshot,
   evaluateGmYield,
@@ -340,6 +351,7 @@ export function buildUpdateMessages({
   arbiterHandlesOffstage = false,
   dualPotMode = false,
   offstageKnownNames = [],
+  pendingDeliveredItems = [],
   expandMacro
 }) {
   const expand = typeof expandMacro === "function" ? expandMacro : (x) => x;
@@ -518,6 +530,25 @@ export function buildUpdateMessages({
     .join("\n\n");
   const trailingNonSys = trailingAll.filter((m) => m.role !== "system");
 
+  const pendingItemsBlock =
+    !dreamMode && Array.isArray(pendingDeliveredItems) && pendingDeliveredItems.length > 0
+      ? `【本轮待核对投递项（{{pending_items}}）】\n` +
+        pendingDeliveredItems
+          .map((it) => `- [id=${it.id} kind=${it.kind}] ${it.summary || it.id}`)
+          .join("\n") +
+        `\n若正文明确落地或互动填入 "landedIds"；若正文提及却被主角忽略填入 "playerIgnoredIds"。`
+      : "";
+  const causalFirewallHint = !dreamMode
+    ? `【因果防火墙与结算可选字段（无则省略）】"landedIds":[""], "playerIgnoredIds":[""], "directInterventions":[{"eventId":"","summary":""}], "rejectedExaggerations":["拦截的正文夸大或矛盾宣称（仅记审计日志，禁改事件主干）"], "scenePermeability":"sealed|semi_open|open", "metEntities":["本轮首次碰面的未见世界书实体名"]`
+    : "";
+  const hasActiveSpecialWindow = (chatState?.world?.trends || []).some(
+    (t) => t && t.status === "active" && (t.track === "desire" || (t.triggerWindow && t.triggerWindow !== "standard") || t.deliveryState === "in_progress")
+  );
+  const desireSettlementHint =
+    !dreamMode && (settings.livingWorld?.desireTrackEnabled !== false || hasActiveSpecialWindow)
+      ? `【特殊窗口与多回合结算（可选，无则省）】"overnightSkip":false, "inProgressEventIds":[""], "escalatedToOverpowerIds":[""], "overnightBackfills":[{"eventId":"","backfillRecord":"02:35..."}]`
+      : "";
+
   const userBody = stripEjsTemplates(
     [
       `【最近正文回复（共 ${replyCount} 条，最后一条为最新剧情）】\n${repliesText}`,
@@ -532,6 +563,9 @@ export function buildUpdateMessages({
       detailFieldsHint,
       animalHint,
       crossingHint,
+      pendingItemsBlock,
+      causalFirewallHint,
+      desireSettlementHint,
       dreamMode
         ? "【梦境防入真账铁律（本楼疑似梦境/夜梦/幻境）】严禁将梦中发生之事写入「近期关键事件 / 未完成事项 / 传闻 / 世界事件 / 幕后交集 / 命运钟 / 新建NPC / 移除NPC」；严禁改动剧情时间、位置、衣着、伤势或立场；最多仅允许对已建档在场角色在「心事」或「当前状态」里留 1 句带余韵的轻量感受。"
         : "",
@@ -891,6 +925,7 @@ export function mergeUpdateResponse(
 
   // Optional 0-extra-request Living World Events (supports both new "世界事件" & legacy "世界近况")
   let worldEventHighlights = [];
+  let desireSettledFromEvents = false;
   if (!dreamMode && settings.livingWorld?.worldTrendsEnabled !== false) {
     const evRes = applyWorldEventUpdates(chatState, parsedData["世界事件"], parsedData["世界近况"], {
       floorId,
@@ -899,6 +934,7 @@ export function mergeUpdateResponse(
       createdHintSeed
     });
     worldEventHighlights = Array.isArray(evRes?.highlights) ? evRes.highlights : [];
+    desireSettledFromEvents = Boolean(evRes?.desireSettled);
   }
 
   // Optional 0-extra-request delayed causal echoes & NPC psychological imprints
@@ -1355,6 +1391,84 @@ export function mergeUpdateResponse(
     }
   }
 
+  // Phase 2 Causal Firewall: strictly defensive parsing of 6 optional return fields (never throws!)
+  const sanitizeStrList = (raw, maxLen = 10) =>
+    Array.isArray(raw)
+      ? Array.from(new Set(raw.filter((x) => typeof x === "string").map((x) => x.trim()).filter(Boolean))).slice(0, maxLen)
+      : [];
+  const landedIds = !dreamMode ? sanitizeStrList(parsedData.landedIds, 10) : [];
+  const playerIgnoredIds = !dreamMode ? sanitizeStrList(parsedData.playerIgnoredIds, 10) : [];
+  const rejectedExaggerations = !dreamMode ? sanitizeStrList(parsedData.rejectedExaggerations, 8) : [];
+  const directInterventions = [];
+  if (!dreamMode && Array.isArray(parsedData.directInterventions)) {
+    for (const di of parsedData.directInterventions.slice(0, 6)) {
+      if (!di || typeof di !== "object") continue;
+      const eid = typeof di.eventId === "string" ? di.eventId.trim() : "";
+      const sum = typeof di.summary === "string" ? di.summary.trim().slice(0, 80) : "";
+      if (!eid || !sum) continue;
+      directInterventions.push({ eventId: eid, summary: sum });
+      const targetEv = (chatState.world?.trends || []).find((t) => t && (t.eventId === eid || t.id === eid));
+      if (targetEv) {
+        const note = `[介入] ${sum}`;
+        targetEv.panelRecord = targetEv.panelRecord
+          ? `${targetEv.panelRecord}；${note}`.slice(0, 240)
+          : note.slice(0, 240);
+      }
+    }
+  }
+  // Audit-only: NEVER mutate world.trends content or advance stage from rejectedExaggerations!
+  if (rejectedExaggerations.length) {
+    recordDiagnostic({
+      kind: "causal-firewall",
+      status: "ok",
+      detail: `已拦截 ${rejectedExaggerations.length} 条夸大/矛盾宣称：${rejectedExaggerations.join("；")}`.slice(0, 200)
+    });
+  }
+  if (!dreamMode && typeof parsedData.scenePermeability === "string") {
+    const perm = parsedData.scenePermeability.trim().toLowerCase();
+    if (SCENE_PERMEABILITIES.includes(perm)) {
+      chatState.world.scenePermeability = perm;
+    }
+  }
+  const metEntities = !dreamMode ? sanitizeStrList(parsedData.metEntities, 10) : [];
+  const newlyMetEntities = metEntities.length ? markWorldbookEntitiesMet(chatState, metEntities, { floorId }) : [];
+
+  // Phase 3 Special Window & Overnight Backfill settlement (strictly defensive; refusal/missing fields silently skip!)
+  const overnightSkip = !dreamMode && parsedData.overnightSkip === true;
+  const inProgressEventIds = !dreamMode ? sanitizeStrList(parsedData.inProgressEventIds, 6) : [];
+  const escalatedToOverpowerIds = !dreamMode ? sanitizeStrList(parsedData.escalatedToOverpowerIds, 4) : [];
+  if (!dreamMode && escalatedToOverpowerIds.length && settings.livingWorld?.desireAllowOverpower !== false) {
+    for (const eid of escalatedToOverpowerIds) {
+      const targetEv = (chatState.world?.trends || []).find((t) => t && t.status === "active" && (t.eventId === eid || t.id === eid));
+      if (targetEv && (targetEv.groupMode === "clash" || targetEv.groupMode === "coop" || targetEv.track === "desire")) {
+        targetEv.groupMode = "overpower";
+      }
+    }
+  }
+  if (overnightSkip && Array.isArray(chatState.world?.trends)) {
+    const backfillMap = new Map();
+    if (Array.isArray(parsedData.overnightBackfills)) {
+      for (const bf of parsedData.overnightBackfills.slice(0, 4)) {
+        if (!bf || typeof bf !== "object") continue;
+        const eid = typeof bf.eventId === "string" ? bf.eventId.trim() : "";
+        const rec = typeof bf.backfillRecord === "string" ? bf.backfillRecord.trim() : "";
+        if (eid && rec) backfillMap.set(eid, rec.slice(0, 240));
+      }
+    }
+    for (const ev of chatState.world.trends) {
+      if (!ev || ev.status !== "active" || ev.triggerWindow !== "sleep_intercept") continue;
+      if (ev.deliveryState !== "pending" || ev.backfilledOvernight) continue;
+      const eid = String(ev.eventId || ev.id || "").trim();
+      const rec = backfillMap.get(eid) || "";
+      // Non-empty guard: preserve original panelRecord if sub-API refused or omitted backfillRecord!
+      if (rec) ev.panelRecord = rec;
+      ev.backfilledOvernight = true;
+      ev.unreadDot = true;
+      ev.deliveryState = "pending";
+      ev.deliveredCount = 0;
+    }
+  }
+
   return {
     changedNpcs,
     addedNpcs,
@@ -1364,7 +1478,16 @@ export function mergeUpdateResponse(
     addedInteractionIds,
     worldEventHighlights,
     echoHighlights,
-    rawArcs: Array.isArray(parsedData["幕后支线"]) ? parsedData["幕后支线"] : []
+    rawArcs: Array.isArray(parsedData["幕后支线"]) ? parsedData["幕后支线"] : [],
+    landedIds,
+    playerIgnoredIds,
+    directInterventions,
+    rejectedExaggerations,
+    metEntities: newlyMetEntities,
+    overnightSkip,
+    inProgressEventIds,
+    escalatedToOverpowerIds,
+    desireSettled: desireSettledFromEvents
   };
 }
 
@@ -1398,6 +1521,10 @@ export function createNpcLifeEngine(host) {
   let runningBeforeGen = null;
   let pendingAmbientHint = null;
   let pendingTriggeredEchoIds = [];
+  let pendingDeliveredMeta = { floor: -1, items: [] };
+  const clearPendingDelivered = () => {
+    pendingDeliveredMeta = { floor: -1, items: [] };
+  };
   let pendingStageTrack = null;
   let lastTurnLanding = null;
   let latestWorldPulse = null;
@@ -1492,6 +1619,9 @@ export function createNpcLifeEngine(host) {
     gmBridgeSnap = null;
     lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
+    pendingAmbientHint = null;
+    pendingTriggeredEchoIds = [];
+    clearPendingDelivered();
     chatState = loadChatState(host);
     emitChange();
     return chatState;
@@ -1548,6 +1678,7 @@ export function createNpcLifeEngine(host) {
       if (trackPendingAmbient) {
         pendingAmbientHint = null;
         pendingTriggeredEchoIds = [];
+        clearPendingDelivered();
         pendingStageTrack = null;
       }
       await host.prompt.setInjection("", depth);
@@ -1569,17 +1700,24 @@ export function createNpcLifeEngine(host) {
         })
       : { text: "", ambientHint: null, triggeredEchoIds: [], dedup: null };
     const stageText = stageRes.text;
+    let fallbackPendingItems = [];
     const parallelText = buildMainPromptInjection(chatState, settings, recentText, {
       includeNpcTable,
       splitStage: stageEnabled,
       currentFloor,
       latestUserText,
+      gmYield,
       stageDedup: stageRes.dedup || null,
-      worldbookHasPublicDigest: wbActive && settings.worldbook?.syncLivingWorldPublic === true
+      worldbookHasPublicDigest: wbActive && settings.worldbook?.syncLivingWorldPublic === true,
+      onPendingDelivered: !stageEnabled ? (items) => { fallbackPendingItems = Array.isArray(items) ? items : []; } : null
     });
     if (trackPendingAmbient) {
       pendingAmbientHint = stageRes.ambientHint ? { ...stageRes.ambientHint, floor: currentFloor } : null;
       pendingTriggeredEchoIds = Array.isArray(stageRes.triggeredEchoIds) ? stageRes.triggeredEchoIds : [];
+      const activeDelivered = stageEnabled
+        ? Array.isArray(stageRes.pendingDeliveredItems) ? [...stageRes.pendingDeliveredItems] : []
+        : [...fallbackPendingItems];
+      pendingDeliveredMeta = { floor: currentFloor, items: activeDelivered };
       const tracked = extractStageTrackItems(stageText, chatState.npcs);
       pendingStageTrack = tracked.length ? { floor: currentFloor, items: tracked } : null;
     }
@@ -1778,7 +1916,7 @@ export function createNpcLifeEngine(host) {
   const MANUAL_EDIT_TRACK_FIELDS = [
     "playerDirective", "aliases", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
     "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点", "habits",
-    "scenePressure", "relationalStance", "privateMask"
+    "scenePressure", "relationalStance", "privateMask", "backstageTendencyHint", "desireTrackMode"
   ];
   const applyUpdateNpcToState = (targetState, name, fields, editFloorOverride = null) => {
     const prev = targetState?.npcs?.[name];
@@ -2453,6 +2591,7 @@ export function createNpcLifeEngine(host) {
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];
+    clearPendingDelivered();
     pendingStageTrack = null;
     // Prune all saved floor snapshots & roll guard so cleared NPCs cannot resurrect on future swipe/delete
     for (const floorId of chatState.snapshotFloors || []) {
@@ -2476,6 +2615,7 @@ export function createNpcLifeEngine(host) {
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];
+    clearPendingDelivered();
     pendingStageTrack = null;
     clearRollGuard(host);
     chatState = normalizeChatState(rawObj);
@@ -2803,6 +2943,10 @@ export function createNpcLifeEngine(host) {
         }
 
         const prevStoryTime = workingState.storyTime || "";
+        const prevPlayerLoc = String(workingState.playerLocation || "").trim();
+        const hadActiveDesireBeforeTurn = (workingState.world?.trends || []).some(
+          (t) => t && t.status === "active" && t.track === "desire"
+        );
         const activeGmSnap = resolveActiveGmSnap();
         if (!workingState.storyTime && activeGmSnap?.enabled && activeGmSnap.dateValid && activeGmSnap.storyDate) {
           workingState.storyTime = String(activeGmSnap.storyDate).trim();
@@ -3035,6 +3179,7 @@ export function createNpcLifeEngine(host) {
           arbiterHandlesOffstage: willAutoArbiter,
           dualPotMode: isDualPot,
           offstageKnownNames: offstageOnlyNames,
+          pendingDeliveredItems: isDreamTurn ? [] : pendingDeliveredMeta.items,
           expandMacro: host.prompt.expandMacros
         });
 
@@ -3179,8 +3324,17 @@ export function createNpcLifeEngine(host) {
           triggeredEchoIds: pendingTriggeredEchoIds,
           floorId
         });
+        const ticketRes = commitDeliveredTickets(workingState, pendingDeliveredMeta.items, {
+          landedIds: merged.landedIds || [],
+          playerIgnoredIds: merged.playerIgnoredIds || [],
+          inProgressEventIds: merged.inProgressEventIds || [],
+          settings,
+          floorId
+        });
+        const desireSettledThisTurn = Boolean(merged.desireSettled || ticketRes.desireSettled);
         pendingAmbientHint = null;
         pendingTriggeredEchoIds = [];
+        clearPendingDelivered();
         if (pendingStageTrack && Array.isArray(pendingStageTrack.items) && pendingStageTrack.items.length) {
           const landed = [];
           const missed = [];
@@ -3304,6 +3458,30 @@ export function createNpcLifeEngine(host) {
 
         // Diffuse rumors & refresh queue ONCE after both main update and arbiter finish
         if (!isDreamTurn) {
+          const nextPlayerLoc = String(workingState.playerLocation || "").trim();
+          const prevAnchors = prevPlayerLoc ? extractLocationAnchors(prevPlayerLoc) : [];
+          const nextAnchors = nextPlayerLoc ? extractLocationAnchors(nextPlayerLoc) : [];
+          const majorLocChanged = Boolean(
+            prevPlayerLoc &&
+              nextPlayerLoc &&
+              prevPlayerLoc !== nextPlayerLoc &&
+              !prevPlayerLoc.includes(nextPlayerLoc) &&
+              !nextPlayerLoc.includes(prevPlayerLoc) &&
+              !prevAnchors.some((a) => nextAnchors.includes(a))
+          );
+          const majorTransition = Boolean(
+            (clockTick.elapsedDays || 0) >= 1 ||
+              (postGap.explicit && (postGap.minutes ?? 0) >= 360) ||
+              majorLocChanged
+          );
+          if ((Number(workingState.world?.highRiskNsfwCooldown) || 0) > 0) {
+            workingState.world.highRiskNsfwCooldown = Math.max(0, Math.round(Number(workingState.world.highRiskNsfwCooldown)) - 1);
+          }
+          // Phase 3 cooldown rule: decrement desireCooldown ONLY when no active desire before turn & not settled this turn!
+          if (!hadActiveDesireBeforeTurn && !desireSettledThisTurn && (Number(workingState.world?.desireCooldown) || 0) > 0) {
+            workingState.world.desireCooldown = Math.max(0, Math.round(Number(workingState.world.desireCooldown)) - 1);
+          }
+          tickL3Cooldown(workingState, { majorTransition });
           diffuseRumorsLocal(workingState, floorId, {
             timeGapMin: postGap.minutes,
             explicitTimeGap: postGap.explicit
@@ -3349,6 +3527,13 @@ export function createNpcLifeEngine(host) {
         lastUpdateStatus = { state: "ok", floorId, error: "", at: Date.now() };
         await persistState(floorId, true);
         recordFloorHashSnap(host, floorId, latestHash, latestSwipe, chatState);
+        // Non-blocking background worldbook exploration indexing (never blocks runUpdateTurn save/return!)
+        if (!isDreamTurn && settings.worldbook?.readEnabled && Array.isArray(wbRes.rawEntries) && wbRes.rawEntries.length > 0) {
+          const capturedEntries = wbRes.rawEntries;
+          Promise.resolve()
+            .then(() => triggerBackgroundWorldbookIndex(capturedEntries, startChatId, startEpoch, { force: false }))
+            .catch(() => {});
+        }
         return {
           ok: true,
           floorId,
@@ -3463,15 +3648,24 @@ export function createNpcLifeEngine(host) {
   };
 
   // --- Pre-generation Reroll Guard (called BEFORE main AI starts on Regenerate or Swipe) ---
-  const prepareForFloorReroll = async (targetFloor = null) => {
+  const prepareForFloorReroll = async (targetFloor = null, { preservePendingIfAlreadyRolledBack = false } = {}) => {
     bumpChatEpoch();
     abortCurrentUpdate();
     const fl =
       targetFloor != null && Number.isSafeInteger(Number(targetFloor))
         ? Number(targetFloor)
         : host.chat.lastMessageId();
+    const shouldPreservePending = Boolean(
+      preservePendingIfAlreadyRolledBack &&
+        pendingDeliveredMeta.floor === fl &&
+        pendingDeliveredMeta.items.length > 0 &&
+        Number(chatState.lastProcessedFloor) < fl
+    );
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];
+    if (!shouldPreservePending) {
+      clearPendingDelivered();
+    }
     pendingStageTrack = null;
     latestWorldPulse = null;
     gmBridgeSnap = null;
@@ -3527,6 +3721,7 @@ export function createNpcLifeEngine(host) {
     if (!isGeneratingNewSwipe && targetHash && entry?.byHash?.[targetHash]?.snap) {
       pendingAmbientHint = null;
       pendingTriggeredEchoIds = [];
+      clearPendingDelivered();
       pendingStageTrack = null;
       latestWorldPulse = null;
       lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
@@ -3544,7 +3739,7 @@ export function createNpcLifeEngine(host) {
         state: chatState
       };
     }
-    return await prepareForFloorReroll(targetFloor);
+    return await prepareForFloorReroll(targetFloor, { preservePendingIfAlreadyRolledBack: true });
   };
 
   // --- Unified Rollback on Message Delete / Swipe ---
@@ -3553,6 +3748,7 @@ export function createNpcLifeEngine(host) {
     abortCurrentUpdate();
     pendingAmbientHint = null;
     pendingTriggeredEchoIds = [];
+    clearPendingDelivered();
     pendingStageTrack = null;
     lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
@@ -3602,7 +3798,7 @@ export function createNpcLifeEngine(host) {
       npcsPublic[name] = item;
     }
     const worldEvents = (chatState.world?.trends || [])
-      .filter((t) => t && t.visibility !== "暗流" && t.scope !== "暗流")
+      .filter((t) => t && t.visibility !== "暗流" && t.scope !== "暗流" && t.isPrivate !== true && t.track !== "desire")
       .map((t) => ({
         id: t.id,
         title: t.title || "",
@@ -3804,6 +4000,65 @@ export function createNpcLifeEngine(host) {
 
   const canUndoLastCatchUp = () => Boolean(lastCatchUpUndo?.preSnap);
 
+  const triggerBackgroundWorldbookIndex = async (rawEntries, startChatId, startEpoch, { force = false } = {}) => {
+    if (!settings.enabled || !settings.worldbook?.readEnabled) {
+      return { ok: false, skipped: true, reason: "worldbook_disabled" };
+    }
+    const res = await runWorldbookIndexAsync(host, chatState, settings, rawEntries, {
+      force,
+      budget,
+      isStillCurrent: () => host.chat.currentChatId() === startChatId && chatEpoch === startEpoch,
+      commitIndex: async (nextIndex) => {
+        if (host.chat.currentChatId() !== startChatId || chatEpoch !== startEpoch) return;
+        chatState.world.worldbookIndex = nextIndex;
+        saveChatState(host, chatState);
+        emitChange();
+      }
+    });
+    return res;
+  };
+
+  const rebuildWorldbookIndexNow = async () => {
+    const startChatId = host.chat.currentChatId();
+    const startEpoch = chatEpoch;
+    const wb = await readRelevantWorldbook(host, settings, "", [], Object.keys(chatState.npcs || {}));
+    if (!wb?.rawEntries?.length) {
+      return { ok: false, skipped: true, reason: "未读取到可用的世界书条目" };
+    }
+    return await triggerBackgroundWorldbookIndex(wb.rawEntries, startChatId, startEpoch, { force: true });
+  };
+
+  const getWorldbookIndexStatus = () => {
+    const curChatId = String(host.chat.currentChatId?.() || "");
+    return getWorldbookIndexStats(chatState, { indexing: isWorldbookIndexing(curChatId) });
+  };
+
+  const clearTrendUnreadDot = async (trendId) => {
+    const tid = String(trendId || "").trim();
+    if (!tid) return false;
+    let cleared = false;
+    await mutateWorldAndSync((cs) => {
+      const target = (cs.world?.trends || []).find((t) => t && (t.eventId === tid || t.id === tid));
+      if (!target || !target.unreadDot) return;
+      target.unreadDot = false;
+      cleared = true;
+    }, { syncWb: false });
+    return cleared;
+  };
+
+  const toggleTrendMute = async (trendId) => {
+    const tid = String(trendId || "").trim();
+    if (!tid) return false;
+    let nextMuted = false;
+    await mutateWorldAndSync((cs) => {
+      const target = (cs.world?.trends || []).find((t) => t && (t.eventId === tid || t.id === tid));
+      if (!target) return;
+      target.mutedInMainChat = !target.mutedInMainChat;
+      nextMuted = target.mutedInMainChat;
+    }, { syncWb: false });
+    return nextMuted;
+  };
+
   return {
     getSettings: () => settings,
     getChatState: () => chatState,
@@ -3832,6 +4087,10 @@ export function createNpcLifeEngine(host) {
     toggleBlockEncounterNpc,
     persistState,
     mutateWorldAndSync,
+    toggleTrendMute,
+    clearTrendUnreadDot,
+    rebuildWorldbookIndexNow,
+    getWorldbookIndexStatus,
     addDirection,
     updateDirection,
     nudgeDirection,
