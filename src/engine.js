@@ -107,6 +107,7 @@ import {
 import {
   attachPersonaRefSmart,
   cleanReplyText,
+  computeProseIdempotencyHash,
   computeTextSimilarity,
   detectInSceneNpcs,
   estimateTokens,
@@ -237,6 +238,126 @@ function renderCustomSegments(segments, position, expand) {
  * send only a stripped narrative tail (<= prevTailChars) of that floor + full latest reply;
  * whenever a floor was missed/aborted/edited or batching is active, expand cleanly to full multi-floor replies.
  */
+const IGNORED_GEN_TYPES = new Set(["quiet", "impersonate", "dryrun", "dry_run"]);
+
+/**
+ * Return true for background/non-story generations (e.g. third-party generateQuietPrompt, dryRun, impersonate)
+ * that must never trigger pre-generation hooks, extend render windows, or run living-world settlement.
+ */
+export function isIgnoredGenerationEvent(type, params = null, dryRun = false) {
+  if (dryRun) return true;
+  const normType = String(type || "").trim().toLowerCase();
+  if (IGNORED_GEN_TYPES.has(normType)) return true;
+  if (params && typeof params === "object") {
+    if (params.quiet_prompt || params.quietPrompt || params.isQuiet || params.dryRun || params.dry_run) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Tight state machine guarding CHARACTER_MESSAGE_RENDERED against third-party DOM re-renders
+ * and quiet LLM calls (no 3-minute stale startedAt leak after a generation ends, no quiet refresh of endedAt).
+ */
+export function createGenerationWindowGuard({ activeTtlMs = 180000, postEndWindowMs = 4000, ignoredTtlMs = 60000 } = {}) {
+  let state = {
+    active: false,
+    chatId: "",
+    startedAt: 0,
+    endedAt: 0,
+    type: "",
+    consumed: false,
+    ignoredDepth: 0,
+    lastIgnoredAt: 0
+  };
+  return {
+    onRealGenerationStart(chatId, type = "", now = Date.now()) {
+      state = {
+        active: true,
+        chatId: String(chatId || ""),
+        startedAt: now,
+        endedAt: 0,
+        type: String(type || ""),
+        consumed: false,
+        ignoredDepth: 0,
+        lastIgnoredAt: 0
+      };
+    },
+    onIgnoredGenerationStart(now = Date.now()) {
+      if (state.lastIgnoredAt > 0 && now - state.lastIgnoredAt > ignoredTtlMs) {
+        state.ignoredDepth = 0;
+      }
+      state.ignoredDepth += 1;
+      state.lastIgnoredAt = now;
+    },
+    onGenerationEnded(now = Date.now()) {
+      if (state.ignoredDepth > 0 && state.lastIgnoredAt > 0 && now - state.lastIgnoredAt <= ignoredTtlMs) {
+        state.ignoredDepth = Math.max(0, state.ignoredDepth - 1);
+        return;
+      }
+      if (state.active) {
+        state.active = false;
+        state.endedAt = now;
+      }
+    },
+    onMessageReceived(chatId, now = Date.now()) {
+      state.active = false;
+      state.consumed = true;
+      if (chatId && state.chatId === String(chatId)) {
+        state.endedAt = now;
+      }
+    },
+    canTriggerFromRendered(chatId, now = Date.now()) {
+      if (!chatId || state.chatId !== String(chatId) || state.consumed) return false;
+      if (state.active) {
+        return state.startedAt > 0 && now - state.startedAt <= activeTtlMs;
+      }
+      return state.endedAt > 0 && now - state.endedAt <= postEndWindowMs;
+    },
+    markConsumed() {
+      state.consumed = true;
+    },
+    reset() {
+      state = {
+        active: false,
+        chatId: "",
+        startedAt: 0,
+        endedAt: 0,
+        type: "",
+        consumed: false,
+        ignoredDepth: 0,
+        lastIgnoredAt: 0
+      };
+    },
+    getState() {
+      return { ...state };
+    }
+  };
+}
+
+/**
+ * Strict (floor, swipeId, cleanedProseHash) idempotency matcher for already-settled floors.
+ * Same floor + same swipe + same pure-prose hash skips; Continue edits or different swipes proceed.
+ */
+export function isSameSettledFloorProse(chatState, floorId, swipeId, cleanedProseHash) {
+  const lastFloor = Number(chatState?.lastProcessedFloor);
+  const curFloor = Number(floorId);
+  if (!Number.isSafeInteger(lastFloor) || lastFloor < 0 || !Number.isSafeInteger(curFloor)) return false;
+  if (curFloor !== lastFloor) return false;
+
+  const rawLastSwipe = chatState?.lastProcessedSwipe;
+  const lastSwipe = rawLastSwipe === undefined || rawLastSwipe === null || rawLastSwipe === "" ? -1 : Number(rawLastSwipe);
+  const curSwipe = Number.isSafeInteger(Number(swipeId)) ? Number(swipeId) : 0;
+  if (Number.isSafeInteger(lastSwipe) && lastSwipe >= 0 && curSwipe !== lastSwipe) return false;
+
+  const lastHash = String(chatState?.lastProcessedHash || "");
+  if (lastHash) {
+    return Boolean(cleanedProseHash) && String(cleanedProseHash) === lastHash;
+  }
+  return Number.isSafeInteger(lastSwipe) && lastSwipe >= 0 && curSwipe === lastSwipe;
+}
+
 export function buildAdaptiveRepliesPayload(
   recentMsgs,
   { lastProcessedFloor = -1, lastProcessedHash = "", replyCap = 0, tokenSlimMode = true, prevTailChars = 350 } = {}
@@ -258,12 +379,13 @@ export function buildAdaptiveRepliesPayload(
     const prevFloorId = Number(prevMsg?.message_id);
     const prevClean = cleanReplyText(prevMsg?.message || "", 0);
     const prevNarrative = extractNarrativeForPresence(prevClean);
-    const prevHash = fastHash(prevNarrative || prevClean);
+    const prevHash = computeProseIdempotencyHash(prevMsg?.message || "");
+    const legacyPrevHash = fastHash(prevNarrative || prevClean);
     const prevAlreadyProcessed =
       Number.isSafeInteger(prevFloorId) &&
       Number.isSafeInteger(Number(lastProcessedFloor)) &&
       Number(lastProcessedFloor) === prevFloorId &&
-      (!lastProcessedHash || lastProcessedHash === prevHash);
+      (!lastProcessedHash || lastProcessedHash === prevHash || lastProcessedHash === legacyPrevHash);
 
     if (prevAlreadyProcessed) {
       const source = String(prevNarrative || prevClean || "").trim();
@@ -2810,7 +2932,7 @@ export function createNpcLifeEngine(host) {
         const isDreamTurn = Boolean(gmReplyMeta.isDreamFloor);
         const latestClean = cleanReplyText(latestMsg.message, 0);
         const narrativeLatest = extractNarrativeForPresence(latestClean);
-        const latestHash = fastHash(narrativeLatest || latestClean);
+        const latestHash = computeProseIdempotencyHash(latestMsg.message);
 
         // Non-canon side floors (【IF】 / 【小剧场】 / 【画外】) skip auto-tracking to prevent polluting canon history
         if (!force && gmReplyMeta.isNonCanonSideFloor) {
@@ -2820,14 +2942,10 @@ export function createNpcLifeEngine(host) {
           return { ok: false, skipped: true, reason: msg };
         }
 
-        // Persistent idempotency gate: hash-first on same floor so preset switches/reloads skip, while Regenerate/Continue auto-update!
-        if (!force && Number(chatState.lastProcessedFloor) >= 0) {
-          const sameFloor = floorId === Number(chatState.lastProcessedFloor);
-          const sameHash = Boolean(chatState.lastProcessedHash) && latestHash === chatState.lastProcessedHash;
-          const sameSwipeNoHash = !chatState.lastProcessedHash && latestSwipe === Number(chatState.lastProcessedSwipe);
-          if (sameFloor && (sameHash || sameSwipeNoHash)) {
-            return { ok: false, skipped: true, reason: "当前楼层正文未变化，跳过重复自动更新" };
-          }
+        // Persistent (floor, swipeId, cleanedProseHash) idempotency gate:
+        // image/plugin tag injections skip, while Continue/Regenerate/Swipe or manual force:true proceed!
+        if (!force && isSameSettledFloorProse(chatState, floorId, latestSwipe, latestHash)) {
+          return { ok: false, skipped: true, reason: "当前楼层纯正文未变化，跳过重复自动更新" };
         }
 
         if (!force && interval > 1 && Number(chatState.lastProcessedFloor) >= 0) {
@@ -3571,7 +3689,7 @@ export function createNpcLifeEngine(host) {
 
   // --- Before Main Generation (single-flight & strictly read-only on chatState!) ---
   const handleBeforeGeneration = async (genOpts = {}) => {
-    if (genOpts.dryRun || genOpts.type === "quiet" || genOpts.type === "impersonate") {
+    if (isIgnoredGenerationEvent(genOpts.type, genOpts.params, genOpts.dryRun)) {
       return;
     }
     if (!settings.enabled) {
@@ -3715,17 +3833,24 @@ export function createNpcLifeEngine(host) {
     const targetMsg = msgList[0] || (rawMsg ? { message_id: targetFloor, message: String(rawMsg.mes ?? rawMsg.message ?? ""), swipe_id: Number(rawMsg.swipe_id ?? 0) } : null);
     const targetClean = cleanReplyText(targetMsg?.message || "", 0);
     const targetNarrative = extractNarrativeForPresence(targetClean);
-    const targetHash = targetClean && targetClean !== "..." ? fastHash(targetNarrative || targetClean) : "";
+    const targetHash = computeProseIdempotencyHash(targetMsg?.message || "");
+    const legacyHash = targetClean && targetClean !== "..." ? fastHash(targetNarrative || targetClean) : "";
 
     const entry = getFloorRollEntry(host, targetFloor);
-    if (!isGeneratingNewSwipe && targetHash && entry?.byHash?.[targetHash]?.snap) {
+    const matchedHash =
+      targetHash && entry?.byHash?.[targetHash]?.snap
+        ? targetHash
+        : legacyHash && entry?.byHash?.[legacyHash]?.snap
+          ? legacyHash
+          : "";
+    if (!isGeneratingNewSwipe && matchedHash) {
       pendingAmbientHint = null;
       pendingTriggeredEchoIds = [];
       clearPendingDelivered();
       pendingStageTrack = null;
       latestWorldPulse = null;
       lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
-      const cached = entry.byHash[targetHash];
+      const cached = entry.byHash[matchedHash];
       const savedManualEdits = captureFloorManualEdits(chatState, targetFloor);
       const restored = restoreStateFromSnap(chatState, cached.snap, targetFloor);
       reapplyFloorManualEdits(restored, savedManualEdits);
@@ -3735,7 +3860,7 @@ export function createNpcLifeEngine(host) {
         rolledBack: true,
         restoredFromCache: true,
         floor: targetFloor,
-        hash: targetHash,
+        hash: matchedHash,
         state: chatState
       };
     }

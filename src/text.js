@@ -286,12 +286,83 @@ export function stripEjsTemplates(text) {
     .trim();
 }
 
+const IMAGE_PLUGIN_TAG_GROUP =
+  "pic|picture|image|img|image_prompt|img_prompt|imagegen|image_gen|img_gen|draw|drawing|paint|painting|illust|illustration|cg|sd|sd_prompt|comfy|comfyui|novelai|nai|photo|media_img|zhihuiji|生图|配图|插图|画图|图像|图片";
+const IMAGE_PLUGIN_PAIRED_RE = new RegExp(
+  `<\\s*(${IMAGE_PLUGIN_TAG_GROUP})(?=[\\s>/])[^>]*>[\\s\\S]*?<\\s*\\/\\s*\\1\\s*>`,
+  "gi"
+);
+const IMAGE_PLUGIN_VOID_RE = /<\s*(?:img|source|picture|pic|image)(?=[\s>/])[^>]*\/?>/gi;
+const IMAGE_PLUGIN_ORPHAN_CLOSE_RE = /<\s*\/\s*(?:img|source|picture|pic|image)\s*>/gi;
+const STYLE_SCRIPT_PAIRED_RE = /<\s*(style|script)(?=[\s>/])[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const MD_CLICKABLE_IMAGE_RE =
+  /\[\s*!\[[^\]]*\]\((?:[^()\s]|\([^()]*\))*(?:\s+(?:"[^"]*"|'[^']*'))?\)\s*\]\([^)]*\)/g;
+const MD_INLINE_IMAGE_RE =
+  /!\[[^\]]*\]\((?:[^()\s]|\([^()]*\))*(?:\s+(?:"[^"]*"|'[^']*'))?\)/g;
+const MD_REF_IMAGE_RE = /!\[[^\]]*\]\[[^\]]*\]/g;
+const BBCODE_IMAGE_BLOCK_RE =
+  /\[\s*(img|image|pic|draw|paint|cg|sd|illust)(?:\s*=[^\]]*|\s+[^\]]*)?\][\s\S]*?\[\s*\/\s*\1\s*\]/gi;
+const BRACKET_IMAGE_DIRECTIVE_RE =
+  /\[\s*(?:img|image|pic|draw|paint|cg|sd|illust|image_prompt|img_prompt|生图|配图|插图)\s*[:：=][^\]]*\]/gi;
+const CURLY_IMAGE_DIRECTIVE_RE =
+  /\{\{\s*(?:img|image|pic|draw|paint|cg|sd|illust|image_prompt|生图|配图)\s*::[\s\S]*?\}\}/gi;
+const GENERIC_HTML_TAG_SHELL_RE =
+  /<\/?[a-zA-Z\u4e00-\u9fff][a-zA-Z0-9_\-:\u4e00-\u9fff]*(?:\s+[^<>]*)?\/?>/g;
+
+/**
+ * Strip ONLY image / image-gen plugin tags, HTML comments, and inline style/script blocks.
+ * Never strips inner prose of generic HTML/XML container tags (<details>, <content>, <div>, <p>, <section>, etc.).
+ */
+export function stripImageAndPluginMediaTags(rawText) {
+  let out = String(rawText || "");
+  if (!out) return "";
+  out = out.replace(HTML_COMMENT_RE, " ").replace(STYLE_SCRIPT_PAIRED_RE, " ");
+  for (let i = 0; i < 2; i++) {
+    out = out.replace(IMAGE_PLUGIN_PAIRED_RE, " ");
+  }
+  out = out
+    .replace(IMAGE_PLUGIN_VOID_RE, " ")
+    .replace(IMAGE_PLUGIN_ORPHAN_CLOSE_RE, " ")
+    .replace(MD_CLICKABLE_IMAGE_RE, " ")
+    .replace(MD_INLINE_IMAGE_RE, " ")
+    .replace(MD_REF_IMAGE_RE, " ")
+    .replace(BBCODE_IMAGE_BLOCK_RE, " ")
+    .replace(BRACKET_IMAGE_DIRECTIVE_RE, " ")
+    .replace(CURLY_IMAGE_DIRECTIVE_RE, " ");
+  return out;
+}
+
+/**
+ * Extract normalized pure prose for the (floor, swipeId, cleanedProseHash) idempotency lock.
+ * Strips CoT/GM tags, EJS, image/image-gen plugin blocks, and HTML tag shells ONLY —
+ * preserving all inner prose text inside <details>, <content>, <div>, <p>, etc.
+ */
+export function extractProseForIdempotencyHash(rawText) {
+  const cleaned = cleanReplyText(rawText, 0);
+  if (!cleaned) return "";
+  let out = stripEjsTemplates(cleaned);
+  out = stripImageAndPluginMediaTags(out);
+  out = out.replace(GENERIC_HTML_TAG_SHELL_RE, " ");
+  return out.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Compute deterministic idempotency hash of pure story prose, invariant under third-party image injections
+ * while remaining sensitive to genuine prose edits or Continue expansions.
+ */
+export function computeProseIdempotencyHash(rawText) {
+  const prose = extractProseForIdempotencyHash(rawText);
+  if (!prose || prose === "...") return "";
+  return fastHash(prose);
+}
+
 /**
  * Strip status bars, MVU/variable blocks, custom system tags, details, code blocks, and HTML comments
  * for local in-scene & location detection so off-stage cards listed inside UI panels never cause false-positive presence.
  */
 export function extractNarrativeForPresence(text) {
-  let out = stripEjsTemplates(cleanReplyText(text, 0));
+  let out = stripImageAndPluginMediaTags(stripEjsTemplates(cleanReplyText(text, 0)));
   if (!out) return "";
   out = out
     .replace(/```[\s\S]*?```/g, "")

@@ -14,6 +14,7 @@ import { normalizeChatState, sanitizeNpcCard } from "./storage.js";
 import {
   buildEntityMatchKeys,
   cleanReplyText,
+  computeProseIdempotencyHash,
   extractGmMetaFromReply,
   extractNarrativeForPresence,
   fastHash,
@@ -110,12 +111,10 @@ function computeFloorFingerprint(msg) {
   if (!msg) return { targetFloor: -1, targetSwipe: -1, targetHash: "" };
   const targetFloor = Number.isSafeInteger(Number(msg.message_id)) ? Number(msg.message_id) : -1;
   const targetSwipe = Number.isSafeInteger(Number(msg.swipe_id)) ? Number(msg.swipe_id) : 0;
-  const clean = cleanReplyText(msg.message || "", 0);
-  const hashSrc = extractNarrativeForPresence(clean) || clean;
   return {
     targetFloor,
     targetSwipe,
-    targetHash: hashSrc ? fastHash(hashSrc) : ""
+    targetHash: computeProseIdempotencyHash(msg.message || "")
   };
 }
 
