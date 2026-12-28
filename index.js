@@ -149,6 +149,7 @@ async function boot() {
     ui.syncOrbStatus?.();
     const s = engine.getSettings();
     if (!s.enabled || !s.autoUpdate) return;
+    if (engine.isPackDormant?.()) return;
     const curChatId = host.chat.currentChatId();
     // Block DOM re-renders caused by preset switch, regex refresh, third-party image plugins, background tab restore, or edits
     if (source === "CHARACTER_MESSAGE_RENDERED" && !genWindowGuard.canTriggerFromRendered(curChatId)) {
@@ -157,6 +158,7 @@ async function boot() {
     if (autoTimer) clearTimeout(autoTimer);
     autoTimer = setTimeout(async () => {
       autoTimer = null;
+      if (engine.isPackDormant?.()) return;
       const latest = host.chat.getRecentAssistantMessages(1)[0];
       if (!latest) return;
       if (
@@ -169,7 +171,9 @@ async function boot() {
       }
       const activeChatId = host.chat.currentChatId();
       const swipeId = Number.isSafeInteger(Number(latest.swipe_id)) ? Number(latest.swipe_id) : 0;
-      const contentHash = computeProseIdempotencyHash(latest.message);
+      const contentHash = computeProseIdempotencyHash(latest.message, {
+        extraCleanPatterns: engine.getActivePackCleanPatterns?.() || []
+      });
 
       const cs = engine.getChatState();
       if (Number(cs?.lastProcessedFloor) >= 0) {
@@ -235,6 +239,10 @@ async function boot() {
       lastAutoTriggeredKey = "";
       await engine.prepareForFloorReroll(host.chat.lastMessageId());
     }
+    if (engine.isPackDormant?.()) {
+      await engine.refreshPromptInjections?.();
+      return;
+    }
     await engine.handleBeforeGeneration({ type: genType, params, dryRun: Boolean(dryRun) });
   });
 
@@ -270,7 +278,7 @@ async function boot() {
       ui.ensureMounted?.();
       const cs = engine.reloadForCurrentChat();
       lastAutoTriggeredKey = buildProcessedKeyFromState(host.chat.currentChatId(), cs);
-      engine.refreshPromptInjections().catch(() => {});
+      engine.reloadActiveWorkshop?.({ applyCharBinding: true }).catch(() => {});
     });
   }
 
@@ -279,8 +287,11 @@ async function boot() {
     ui.ensureMounted?.();
     const cs = engine.reloadForCurrentChat();
     lastAutoTriggeredKey = buildProcessedKeyFromState(host.chat.currentChatId(), cs);
-    engine.refreshPromptInjections().catch(() => {});
+    engine.reloadActiveWorkshop?.({ applyCharBinding: true }).catch(() => {});
   });
+
+  // Hot-load persisted workshop packs immediately on boot (non-blocking)
+  engine.reloadActiveWorkshop?.({ applyCharBinding: true }).catch(() => {});
 
   globalThis.__npcLifeV4 = {
     version: VERSION,
