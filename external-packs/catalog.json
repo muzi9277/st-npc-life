@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "title": "NPC Life 官方联动适配包清单",
+  "description": "供插件本体在本地零开销自动识别当前角色卡并支持一键启用；新增合作卡只需放入脚本并在此新增一项，无需改动本体源码。",
+  "packs": [
+    {
+      "id": "old-names",
+      "name": "《旧名之下》门内生态模式",
+      "version": "1.8.4",
+      "compatVersion": "v1.8.3",
+      "description": "对齐工坊 v3：提供红线槽位锁定（event_intensity / canon_guard）、4 项可切换功能开关、建教休眠门控、12 类标签清洗、双轨名册同步、外界视线看板、桌面按钮及副 API 一键复用。",
+      "entry": "./external-packs/old-names/pack.js",
+      "match": {
+        "cardNames": ["旧名之下"],
+        "nameKeywords": ["旧名之下"],
+        "descriptionKeywords": ["立教之书", "旧名之下"],
+        "worldbookKeywords": ["旧名之下"],
+        "windowGlobals": ["OldNamesM1"]
+      },
+      "tags": ["卡包", "门内暗流", "外界视线"]
+    }
+  ]
+}
