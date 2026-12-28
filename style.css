@@ -2132,6 +2132,35 @@ select.nl4-input:focus {
   min-width: 85px;
 }
 
+.nl4-habit-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 5px;
+}
+
+.nl4-habit-chip {
+  appearance: none;
+  border: 1px solid var(--SmartThemeBorderColor, var(--nl4-line-strong));
+  background: var(--SmartThemeBlurTintColor, var(--nl4-input-bg));
+  color: var(--SmartThemeBodyColor, var(--nl4-ink-soft));
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 100%;
+  transition: opacity 0.12s ease, border-color 0.12s ease;
+}
+
+.nl4-habit-chip:hover,
+.nl4-habit-chip:focus-visible {
+  opacity: 1;
+  border-color: var(--SmartThemeEmColor, var(--nl4-accent, #6ea8fe));
+}
+
 /* ===== Dynamic Mask Modulator (Restrained Native-Theme UI) ===== */
 .nl4-seg-group {
   display: inline-flex;
