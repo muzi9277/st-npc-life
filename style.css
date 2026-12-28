@@ -3560,6 +3560,42 @@ select.nl4-input:focus {
   flex-shrink: 0;
 }
 
+.nl4-catalog-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(114, 196, 152, 0.45);
+  background: rgba(114, 196, 152, 0.14);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.nl4-catalog-banner-info {
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.nl4-ws-catalog-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--SmartThemeBorderColor, var(--nl4-line));
+}
+
+.nl4-ws-catalog-item {
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--SmartThemeBorderColor, var(--nl4-line));
+  background: var(--SmartThemeBlurTintColor, var(--nl4-surface-2));
+  min-width: 0;
+}
+
+.nl4-ws-catalog-item.is-matched {
+  border-color: rgba(114, 196, 152, 0.55);
+}
+
 .nl4-ws-confirm-summary {
   display: flex;
   flex-direction: column;
