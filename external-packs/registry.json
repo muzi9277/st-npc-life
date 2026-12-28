@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "title": "NPC Life 外挂卡包示例清单",
+  "description": "可托管于独立仓库或社区分享页，供工坊链接导入。",
+  "packs": [
+    {
+      "id": "old-names",
+      "name": "《旧名之下》门内生态模式",
+      "type": "pack",
+      "version": "1.8.4",
+      "compatVersion": "v1.8.3",
+      "file": "old-names/pack.js",
+      "description": "对齐工坊 v3：为《旧名之下》v1.8.3 提供红线槽位锁定（event_intensity / canon_guard）、4 项可切换功能开关、建教休眠门控、12 类标签清洗、双轨名册同步（含离教回滚恢复）、外界视线三栏看板、8 个暗面词条、桌面防挤压「活世界」按钮及副 API 一键复用。",
+      "tags": ["卡包", "旧名之下", "门内暗流", "外界视线"]
+    }
+  ]
+}
