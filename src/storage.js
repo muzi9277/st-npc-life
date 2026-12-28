@@ -28,6 +28,7 @@ import {
   NPC_ENTITY_KINDS,
   NPC_STANCES,
   NPC_TIERS,
+  PACK_OVERRIDE_MODES,
   REASONING_EFFORT_LEVELS,
   SCENE_PERMEABILITIES,
   STAGE_INJECT_PACES,
@@ -441,9 +442,10 @@ export function sanitizeNpcCard(name, raw = {}) {
   }
   const rawStance = String(src["对主角立场"] || src["对主角态度"] || src.stance || "").trim();
   card["对主角立场"] = NPC_STANCES.includes(rawStance) ? rawStance : "";
-  const rawBondKind = String(src["关系性质"] || src.bondKind || "").trim();
-  card["关系性质"] = NPC_BOND_KINDS.includes(rawBondKind) ? rawBondKind : "";
+  const rawBondKind = String(src["关系性质"] || src.bondKind || "").trim().slice(0, 16);
+  card["关系性质"] = rawBondKind;
   if (src.bondKindLocked) card.bondKindLocked = true;
+  if (src.nonRomanticLock) card.nonRomanticLock = true;
   const rawActivityMode = String(src["活动模式"] || src.activityMode || "").trim();
   card["活动模式"] = NPC_ACTIVITY_MODES.includes(rawActivityMode) ? rawActivityMode : "";
   if (src.activityModeLocked) card.activityModeLocked = true;
@@ -497,12 +499,22 @@ export function sanitizeNpcCard(name, raw = {}) {
   card.backstageTendencyHint = String(src.backstageTendencyHint || "").trim().slice(0, 120);
   const rawDesireMode = String(src.desireTrackMode || "").trim().toLowerCase();
   card.desireTrackMode = DESIRE_TRACK_MODES.includes(rawDesireMode) ? rawDesireMode : "auto";
+  const rawAff = String(src.affiliationTag || "").trim();
+  card.affiliationTag = rawAff === "在册信徒" || rawAff === "门外人" ? rawAff : "";
+  card.hostStanding = String(src.hostStanding || "").trim().slice(0, 20);
+  card.archivedByPack = Boolean(src.archivedByPack);
   if (typeof src.stanceShiftHint === "string" && src.stanceShiftHint.trim()) {
     card.stanceShiftHint = src.stanceShiftHint.trim().slice(0, 40);
   }
 
   if (src.lastSeenFloor != null && Number.isSafeInteger(Number(src.lastSeenFloor))) {
     card.lastSeenFloor = Number(src.lastSeenFloor);
+  }
+  if (src.lastContactFloor != null && Number.isSafeInteger(Number(src.lastContactFloor))) {
+    card.lastContactFloor = Number(src.lastContactFloor);
+  }
+  if (typeof src.lastContactTime === "string" && src.lastContactTime.trim()) {
+    card.lastContactTime = src.lastContactTime.trim();
   }
   if (src.lastLeftFloor != null && Number.isSafeInteger(Number(src.lastLeftFloor))) {
     card.lastLeftFloor = Number(src.lastLeftFloor);
@@ -563,6 +575,10 @@ export function sanitizeNpcCard(name, raw = {}) {
   }
   if (src.relProfile && typeof src.relProfile === "object") {
     card.relProfile = sanitizeRelProfile(src.relProfile);
+  }
+  if (card.nonRomanticLock) {
+    if (card.relProfile) card.relProfile.romance = 0;
+    delete card.intimateTurns;
   }
   return card;
 }
@@ -991,6 +1007,15 @@ export function sanitizeLegacyRumorsAndKnows(state) {
   return state;
 }
 
+function normalizePackData(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  try {
+    return JSON.parse(JSON.stringify(raw));
+  } catch {
+    return {};
+  }
+}
+
 export function normalizeChatState(raw) {
   const base = createEmptyChatState();
   if (!raw || typeof raw !== "object") return base;
@@ -1008,6 +1033,28 @@ export function normalizeChatState(raw) {
   if (em.cooldowns && typeof em.cooldowns === "object") {
     for (const [k, v] of Object.entries(em.cooldowns)) {
       if (k && Number.isFinite(Number(v))) cleanCooldowns[k] = Number(v);
+    }
+  }
+  const cleanCooldownTimes = {};
+  if (em.cooldownTimes && typeof em.cooldownTimes === "object") {
+    for (const [k, v] of Object.entries(em.cooldownTimes)) {
+      const sv = String(v || "").trim();
+      if (k && sv) cleanCooldownTimes[k] = sv;
+    }
+  }
+  const cleanDoorRejects = {};
+  if (em.doorRejects && typeof em.doorRejects === "object") {
+    for (const [k, v] of Object.entries(em.doorRejects)) {
+      if (!k || !v || typeof v !== "object") continue;
+      const fl = toSafeInt(v.floor);
+      const cnt = Math.max(0, Math.round(toFiniteNumber(v.count) || 0));
+      if (Number.isSafeInteger(fl) && cnt > 0) {
+        cleanDoorRejects[k] = {
+          floor: fl,
+          storyTime: String(v.storyTime || "").trim(),
+          count: cnt
+        };
+      }
     }
   }
   const cleanStreak = {};
@@ -1184,6 +1231,8 @@ export function normalizeChatState(raw) {
           ? Array.from(new Set(em.blockedNpcs.map((n) => String(n || "").trim()).filter(Boolean)))
           : [],
         cooldowns: cleanCooldowns,
+        cooldownTimes: cleanCooldownTimes,
+        doorRejects: cleanDoorRejects,
         inSceneStreak: cleanStreak,
         naturalLeaveDeferUntil: cleanLeaveDefer,
         lastInScene: Array.isArray(em.lastInScene)
@@ -1303,6 +1352,15 @@ export function normalizeChatState(raw) {
       desireHistory: Array.isArray(w.desireHistory)
         ? Array.from(new Set(w.desireHistory.map((x) => String(x || "").trim().slice(0, 48)).filter(Boolean))).slice(-MAX_DESIRE_HISTORY)
         : [],
+      packOverrideMode: PACK_OVERRIDE_MODES.includes(String(w.packOverrideMode || "").trim().toLowerCase())
+        ? String(w.packOverrideMode).trim().toLowerCase()
+        : "auto",
+      packData: normalizePackData(w.packData),
+      activePresetId: String(w.activePresetId || "").trim().slice(0, 80),
+      lastPresetId: String(w.lastPresetId || "").trim().slice(0, 80),
+      workshopAutoPaused: Boolean(w.workshopAutoPaused),
+      workshopFailStreak: Math.max(0, Math.round(toFiniteNumber(w.workshopFailStreak) || 0)),
+      workshopLastFallback: String(w.workshopLastFallback || "").trim().slice(0, 160),
       worldbookIndex: (() => {
         const wi = w.worldbookIndex && typeof w.worldbookIndex === "object" ? w.worldbookIndex : {};
         return {

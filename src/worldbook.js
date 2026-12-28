@@ -260,10 +260,17 @@ export function formatWorldbookEntry(chatState, settings, opts = {}) {
       );
     }
 
+    const suppressSectStatic = Boolean(
+      opts?.packOverrides?.suppressStaticRosterInjection ||
+        settings?._packOverrides?.suppressStaticRosterInjection
+    );
+    const STATIC_SECT_FIELDS = new Set(["身份锚点", "衣物/随身物", "生活状态"]);
     const rows = entries.map(([name, card]) => {
       const isFocused = !focusSet || focusSet.has(name);
+      const isSectRosterMember = suppressSectStatic && card.affiliationTag === "在册信徒";
       const vals = fieldDefs.map((f) => {
         if (!isFocused && !OFFSTAGE_PUBLIC_FIELDS.has(f.key)) return "";
+        if (isSectRosterMember && STATIC_SECT_FIELDS.has(f.key)) return "";
         if (f.key === "未完成事项") return formatUnfinishedItems(card["未完成事项"]);
         return String(card[f.key] || "").trim();
       });

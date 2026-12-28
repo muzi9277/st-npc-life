@@ -10,6 +10,7 @@ import {
   MAX_WORLD_DIRECTIONS,
   NPC_ACTIVITY_MODES,
   NPC_BOND_KINDS,
+  NPC_REL_QUICK_PICKS,
   NPC_STANCES,
   NPC_TIERS,
   PLUGIN_NAME,
@@ -42,7 +43,43 @@ import {
   trimLedger,
   upsertWorldTrend
 } from "./livingWorld.js";
-import { describeRelationshipNuance } from "./relationship.js";
+import { describeRelationshipNuance, isRomanticBondLabel } from "./relationship.js";
+import {
+  DEFAULT_PRESET_NAME,
+  PROMPT_SLOTS,
+  PROMPT_SLOT_IDS,
+  WORKSHOP_GUIDES,
+  WORKSHOP_L3_CAPS,
+  WORKSHOP_WANT_GUIDES,
+  comparePresetSlots,
+  decodeWorkshopShareCode,
+  deleteWorkshopPack,
+  deleteWorkshopPreset,
+  detectPreferenceConflicts,
+  encodeWorkshopShareCode,
+  fetchWorkshopResource,
+  fuseWorkshopPreset,
+  getCardAutoDraft,
+  getCharPresetBinding,
+  getPreviousRevisionSlots,
+  hasSlotOverride,
+  identifyCardProfile,
+  isOfficialWorkshopUrl,
+  lintSlotText,
+  loadWorkshopStore,
+  normalizeCanonNames,
+  normalizeEventTiers,
+  normalizeL3IntensityCap,
+  normalizeWorkshopPreset,
+  renameWorkshopItem,
+  resolveHardL3Cap,
+  resolveSlotText,
+  restorePresetRevision,
+  revertSingleSlotToPrev,
+  setWorkshopPackEnabled,
+  upsertWorkshopPack,
+  upsertWorkshopPreset
+} from "./workshop.js";
 import {
   getActiveMaskCapsules,
   getArousalTier,
@@ -183,6 +220,60 @@ export function mountUi(host, engine) {
   let updateCheckInFlight = false;
   let sessionDismissedUpdate = false;
   let catchUpModal = null;
+  let wsDraft = null;
+  let wsStagedPresetId = "";
+  let wsDraftDirty = false;
+  let wsDraftOrigin = "blank"; // "blank" | "saved" | "card_cache" | "ai_fused" | "import"
+  let wsDraftBoundChatKey = "";
+  let wsStep = 1; // 1 | 2 | 3 | 4
+  let wsCustomCache = {
+    customGenre: "",
+    customIntensity: "",
+    customIntimacy: "",
+    customScope: ""
+  };
+  let wsSelection = {
+    genre: "",
+    customGenre: "",
+    intensityId: "normal",
+    l3Cap: "normal",
+    customIntensity: "",
+    customIntensityMildGate: false,
+    eventTiers: {
+      l1: { tags: [], custom: "" },
+      l2: { tags: [], custom: "" },
+      l3: { tags: [], custom: "" }
+    },
+    intimacyLevel: "suggestive",
+    customIntimacy: "",
+    intimacyScope: "foreshadowed",
+    customScope: "",
+    canonMode: "off",
+    canonWork: "",
+    canonNames: []
+  };
+  let wsNote = "";
+  let wsCardProfile = null;
+  let wsCardProfileMeta = { generatedAt: 0, fromCache: false };
+  let wsIdentifyInFlight = false;
+  let wsFuseInFlight = false;
+  let wsAsyncReqSeq = 0;
+  let wsLastFuseResult = null;
+  let wsStep4View = "changes"; // "changes" | "full"
+  let wsDiffMode = "prev"; // "prev" | "default"
+  let wsEditingSlots = new Set();
+  let wsExpandedGuideIds = new Set();
+  let wsImportModalOpen = false;
+  let wsConfirmModalOpen = false;
+  let wsConfirmBindChar = false;
+  let wsHistoryModalOpen = false;
+  let wsAppliedFlashUntil = 0;
+  let wsAppliedFlashTimer = null;
+  let wsUrlVal = "";
+  let wsPasteVal = "";
+  let wsHelpOpen = false;
+  let wsPendingScript = null; // { name, code, sourceUrl }
+  let wsRenaming = null; // { kind: "preset"|"pack", id, name }
   const persistedOpenDetails = new Set();
   let theme = readJsonLS(THEME_KEY, "dark") === "light" ? "light" : "dark";
 
@@ -229,6 +320,23 @@ export function mountUi(host, engine) {
   panel.setAttribute("role", "dialog");
   panel.setAttribute("aria-label", PLUGIN_NAME);
   root.appendChild(panel);
+
+  engine.bindUiHooks?.({
+    togglePanel: () => {
+      if (isOpen) close();
+      else {
+        activeTab = "world";
+        open();
+      }
+    },
+    openPanel: (tab = "world") => {
+      if (tab) activeTab = tab;
+      open();
+    },
+    isPanelOpen: () => isOpen,
+    notify: (type, text) => notify(type, text),
+    getPanelEl: () => panel
+  });
 
   const applyEdgeDockState = (side) => {
     orb.classList.remove("docked-left", "docked-right");
@@ -648,6 +756,7 @@ export function mountUi(host, engine) {
     hideOrbPulse();
     panel.classList.remove("nl4-hidden");
     render();
+    engine.syncActivePackDom?.();
     maybeAutoCheckUpdate();
   };
 
@@ -663,11 +772,15 @@ export function mountUi(host, engine) {
     if (catchUpModal && !catchUpModal.committing) {
       catchUpModal = null;
     }
+    wsImportModalOpen = false;
+    wsConfirmModalOpen = false;
+    wsHistoryModalOpen = false;
     if (noticeTimer) {
       clearTimeout(noticeTimer);
       noticeTimer = null;
     }
     panel.classList.add("nl4-hidden");
+    engine.syncActivePackDom?.();
   };
 
   const toggle = () => (isOpen ? close() : open());
@@ -733,12 +846,25 @@ export function mountUi(host, engine) {
     } else {
       primaryBtnHtml = `<button type="button" class="nl4-btn nl4-btn-primary ${isMob ? "nl4-btn-sm" : ""}" data-act="run-now" ${isAnyBusy ? "disabled" : ""}>${isMob ? "更新" : "手动更新"}</button>`;
     }
+    const ws = engine.getActiveWorkshopStatus?.() || { hasActive: false, activeName: "", autoPaused: false };
+    const wsFlashCls = Date.now() < wsAppliedFlashUntil ? " is-flash" : "";
+    let wsTopPillHtml = "";
+    if (ws.autoPaused) {
+      wsTopPillHtml = `<button type="button" class="nl4-ws-top-pill is-warn" data-act="ws-jump-workshop" title="当前预设已触发托底保护暂停，点此去工坊查看">⚠ 托底中</button>`;
+    } else if (ws.hasActive) {
+      wsTopPillHtml = `<span class="nl4-ws-top-pill is-active${wsFlashCls}" title="当前聊天正在使用：${esc(ws.activeName)}">🧪 ${esc(ws.activeName)}<button type="button" class="nl4-ws-top-x" data-act="ws-topbar-clear" title="切回默认模式" aria-label="切回默认模式">✕</button></span>`;
+    } else if (!isMob) {
+      wsTopPillHtml = `<span class="nl4-ws-top-pill">活世界 · 默认</span>`;
+    }
     return `
       <div class="nl4-topbar" title="按住标题栏自由拖动，双击居中复位">
         <div class="nl4-brand">
           <div class="nl4-brand-globe">${renderGlobeSvg("nl4GlobeTop")}</div>
-          <div>
-            <h2 class="nl4-title">${esc(PLUGIN_NAME)}</h2>
+          <div class="nl4-brand-text">
+            <div class="nl4-title-row">
+              <h2 class="nl4-title">${esc(PLUGIN_NAME)}</h2>
+              ${wsTopPillHtml}
+            </div>
             <p class="nl4-subtitle">v${esc(VERSION)}${syncBadgeHtml}${chatState.storyTime ? ` · ${isMob ? "" : "剧情时间 "}${esc(chatState.storyTime)}` : isMob ? "" : " · 独立活世界引擎"}</p>
           </div>
         </div>
@@ -748,6 +874,7 @@ export function mountUi(host, engine) {
             ${isMob ? "仅核心" : "⭐ 仅更核心"}
           </button>
           <button type="button" class="nl4-btn nl4-btn-sm" data-act="toggle-theme" title="切换墨砚/宣纸主题">${isMob ? (theme === "dark" ? "☀" : "🌙") : theme === "dark" ? "☀ 宣纸" : "🌙 墨砚"}</button>
+          <button type="button" class="nl4-btn nl4-btn-sm nl4-help-btn" data-act="toggle-wiki" title="常见问答与上手指引（内置离线，不耗 Token）" aria-label="帮助">?</button>
           <button type="button" class="nl4-btn nl4-btn-sm nl4-desktop-only" data-act="center-win" title="窗口居中复位">复位</button>
           <button type="button" class="nl4-btn nl4-btn-sm" data-act="close" aria-label="关闭">✕</button>
         </div>
@@ -760,6 +887,7 @@ export function mountUi(host, engine) {
     const tabs = [
       { id: "npcs", label: "人物", badge: livingCount || "" },
       { id: "world", label: "活世界", badge: activeClocks || "" },
+      { id: "workshop", label: "工坊", badge: "" },
       { id: "api", label: "接口", badge: "" },
       { id: "settings", label: "设置", badge: "" }
     ];
@@ -910,6 +1038,7 @@ export function mountUi(host, engine) {
 
   const hasUnsavedPanelDraft = () => {
     if (editingNpc != null || editingEntry != null || editingDirId != null) return true;
+    if (activeTab === "workshop" && (wsDraftDirty || wsIdentifyInFlight || wsFuseInFlight)) return true;
     const dirInp = panel.querySelector("#nl4-dir-input");
     if (dirInp && String(dirInp.value || "").trim()) return true;
     for (const d of panel.querySelectorAll("details[data-details-id][open]")) {
@@ -1619,6 +1748,18 @@ export function mountUi(host, engine) {
     );
     const deadNames = allNames.filter((n) => isDeceased(chatState, n) && matchesFilter(n));
 
+    const renderAffiliationBadge = (card) => {
+      if (!card?.affiliationTag) return "";
+      if (card.affiliationTag === "在册信徒") {
+        const stLabel = card.hostStanding ? ` · ${card.hostStanding}` : "";
+        return `<span class="nl4-badge nl4-pack-badge-sect">🏛️ 在册信徒${esc(stLabel)}</span>`;
+      }
+      if (card.affiliationTag === "门外人") {
+        return `<span class="nl4-badge nl4-pack-badge-outsider">🚪 门外人</span>`;
+      }
+      return "";
+    };
+
     const renderRosterItem = (name, isDeadRow) => {
       const card = chatState.npcs[name];
       const deadInfo = chatState.world?.deceased?.[name];
@@ -1632,6 +1773,7 @@ export function mountUi(host, engine) {
             <span class="nl4-roster-name">${esc(name)}</span>
             <span>
               ${inScene.has(name) && !isDeadRow ? '<span class="nl4-badge nl4-badge-scene">在场</span>' : ""}
+              ${renderAffiliationBadge(card)}
               ${renderTierBadge(card, isDeadRow)}
               ${isDeadRow && !hideSpoiler ? '<span class="nl4-badge nl4-badge-dead">已故</span>' : ""}
               ${card.tracked === false ? '<span class="nl4-badge">暂停</span>' : ""}
@@ -1728,11 +1870,15 @@ export function mountUi(host, engine) {
                   ${NPC_ACTIVITY_MODES.map((m) => `<option value="${esc(m)}" ${card["活动模式"] === m ? "selected" : ""}>${esc(m)}</option>`).join("")}
                 </select>
               </label>
-              <label>关系性质
-                <select class="nl4-input" data-edit="关系性质">
-                  <option value="">自动识别${resolveNpcBondKind(card) ? `（当前：${esc(resolveNpcBondKind(card))}）` : ""}</option>
-                  ${NPC_BOND_KINDS.map((b) => `<option value="${esc(b)}" ${card["关系性质"] === b ? "selected" : ""}>${esc(b)}</option>`).join("")}
-                </select>
+              <label class="nl4-span-2">关系性质
+                <input class="nl4-input" data-edit="关系性质" maxlength="16" value="${esc(card["关系性质"] || "")}" placeholder="自由输入（选填，留空自动识别${resolveNpcBondKind(card) ? `；当前：${esc(resolveNpcBondKind(card))}` : ""}）">
+                <div class="nl4-habit-chips" style="margin-top:4px" aria-label="关系性质快捷标签">
+                  ${NPC_REL_QUICK_PICKS.map((b) => `<button type="button" class="nl4-habit-chip" data-act="pick-rel-chip" data-val="${esc(b)}">${esc(b)}</button>`).join("")}
+                </div>
+              </label>
+              <label class="nl4-span-2" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
+                <input type="checkbox" data-edit="nonRomanticLock" ${card.nonRomanticLock ? "checked" : ""}>
+                <span>🔒 锁定非恋爱线（清零浪漫值、禁止自动判恋与进入欲念轨）</span>
               </label>
               <label>角色形态
                 <select class="nl4-input" data-edit="entityKind" title="普通背景宠物不建档；重要但不会说人话的动物伙伴可切为动物模式防串台">
@@ -1759,6 +1905,14 @@ export function mountUi(host, engine) {
               <label class="nl4-span-2">日常小圈子（最多2个，顿号/逗号分隔）<input class="nl4-input" data-edit="圈子" value="${esc((card["圈子"] || []).join("、"))}" placeholder="如：酒馆常客、码头班组"></label>
               <label class="nl4-span-2">TA 心里怎么记的（每行1条，★开头=极难忘核心记忆，最多4条）<textarea class="nl4-textarea" rows="3" data-edit="主观小记">${esc((card["主观小记"] || []).map((n) => (n.core ? `★${n.text}` : n.text)).join("\n"))}</textarea></label>
               <label class="nl4-span-2">🎬 后台导演倾向备注（仅喂后台导演，永不注入正文）<textarea class="nl4-textarea" rows="2" data-edit="backstageTendencyHint" maxlength="120" placeholder="选填：给后台导演参考的剧情推进倾向，绝不会直漏给主对话">${esc(card.backstageTendencyHint || "")}</textarea></label>
+              ${(() => {
+                const tags = engine.getActiveDarkSideTags?.() || [];
+                if (!tags.length) return "";
+                return `<div class="nl4-span-2 nl4-habit-chips" aria-label="专属暗面快捷词条">
+                  <span class="nl4-muted" style="font-size:10.5px">专属暗面词条（点击追加）：</span>
+                  ${tags.map((tg) => `<button type="button" class="nl4-habit-chip" data-act="append-dark-tag" data-val="${esc(tg)}">＋${esc(tg)}</button>`).join("")}
+                </div>`;
+              })()}
               ${getEnabledDetailFields(settings).length === 0 ? `<div class="nl4-span-2 nl4-muted" style="font-size:11.5px">💡 细碎状态栏（作息 / 衣着 / 伤势）当前未开后台自动采写；如需随正文自动更新，请在「设置 → 送入正文的档案详略 → 自定义勾选列」勾上对应项。</div>` : ""}
               <label>衣着/随身物<input class="nl4-input" data-edit="衣物/随身物" value="${esc(card["衣物/随身物"])}"></label>
               <label>伤势/体力<input class="nl4-input" data-edit="伤势/体力" value="${esc(card["伤势/体力"])}"></label>
@@ -1854,7 +2008,9 @@ export function mountUi(host, engine) {
               <div class="nl4-row-gap">
                 <h3 class="nl4-h3">${esc(name)}</h3>
                 ${inScene.has(name) && !deadInfo ? '<span class="nl4-badge nl4-badge-scene">在场</span>' : ""}
+                ${card.affiliationTag === "在册信徒" ? `<span class="nl4-badge nl4-pack-badge-sect">🏛️ 在册信徒${card.hostStanding ? ` · ${esc(card.hostStanding)}` : ""}</span>` : card.affiliationTag === "门外人" ? '<span class="nl4-badge nl4-pack-badge-outsider">🚪 门外人</span>' : ""}
                 ${card.entityKind === "animal" ? '<span class="nl4-badge">🐾 动物伙伴</span>' : ""}
+                ${card.nonRomanticLock ? '<span class="nl4-badge">🔒 非恋爱线</span>' : ""}
                 ${deadInfo && !hideSpoiler ? '<span class="nl4-badge nl4-badge-dead">已故</span>' : ""}
                 ${!tracked ? '<span class="nl4-badge">已暂停</span>' : ""}
                 ${(card["圈子"] || []).map((c) => `<span class="nl4-badge nl4-circle-tag">🫧 ${esc(c)}</span>`).join("")}
@@ -2292,12 +2448,44 @@ export function mountUi(host, engine) {
         </div>
       </div>`;
 
+    const ws = engine.getActiveWorkshopStatus?.() || { hasActive: false, dormant: false, overriddenOff: false, activeName: "", lastPausedName: "", autoPaused: false, lastFallback: "" };
+    let packBannerHtml = "";
+    if (ws.hasActive) {
+      const label = ws.dormant
+        ? `💤 「${ws.activeName || ws.shortName}」休眠中 · ${ws.dormantReason || "等待前置条件完成"}`
+        : `🧩 已启用「${ws.activeName}」模式`;
+      packBannerHtml = `<div class="nl4-pack-banner ${ws.dormant ? "nl4-pack-banner-dormant" : ""}">
+        <span>${esc(label)}</span>
+        <div class="nl4-row-gap">
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-normal-mode">切回普通模式</button>
+        </div>
+      </div>`;
+    } else if (ws.lastPausedName || ws.overriddenOff) {
+      const rName = ws.lastPausedName || ws.name || "专属";
+      packBannerHtml = `<div class="nl4-pack-banner nl4-pack-banner-off">
+        <span>已切回普通模式</span>
+        <div class="nl4-row-gap">
+          <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-restore-mode">恢复「${esc(rName)}」模式</button>
+        </div>
+      </div>`;
+    }
+    const wsFallbackHtml =
+      ws.lastFallback || ws.autoPaused
+        ? `<div class="nl4-pack-banner nl4-pack-banner-warn">
+            <span>⚠️ ${esc(ws.lastFallback || "当前预设已触发托底保护暂停")}</span>
+            ${ws.autoPaused ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-resume-paused">恢复预设</button>` : ""}
+          </div>`
+        : "";
+
     return `
       <div class="nl4-section">
+        ${packBannerHtml}
+        ${wsFallbackHtml}
         ${renderDirectionsSection(chatState)}
         ${metaBoxHtml}
         ${wbIndexBoxHtml}
         ${flavorPanelHtml}
+        <div id="nl4-pack-live-widgets" class="nl4-pack-live-widgets"></div>
         <div class="nl4-box" id="nl4-sec-trends">
           <div class="nl4-card-head">
             <h3 class="nl4-h3">🌍 活世界事件（自动创造 & 推演 · 0 额外请求）</h3>
@@ -2946,14 +3134,7 @@ export function mountUi(host, engine) {
             ${renderToggleRow({ title: "精简快跑提示词", desc: "约 1100 字高信噪比核心规则，更快更省 Token；关闭可切完整经典详规", attrs: 'data-setting="compactPrompt"', checked: settings.compactPrompt !== false })}
             ${renderToggleRow({ title: "启用 JSON 预填充（Prefill）", desc: "在请求末尾预填 { 引导模型直接出纯 JSON，减少废话与拒答", attrs: 'data-setting="prefillJson"', checked: settings.prefillJson === true })}
           </div>
-          <details style="margin-top:8px" data-details-id="api-sysprompt">
-            <summary class="nl4-muted" style="cursor:pointer">查看 / 自定义主系统提示词（当前：${settings.customSystemPrompt ? "已自定义" : settings.compactPrompt !== false ? "内置精简版" : "内置完整经典版"}）</summary>
-            <textarea class="nl4-textarea" id="nl4-sys-prompt-edit" rows="8" style="margin-top:6px">${esc(getEffectiveSystemPrompt(settings))}</textarea>
-            <div class="nl4-row-gap" style="margin-top:6px">
-              <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="save-sys-prompt">保存为主系统提示词</button>
-              <button type="button" class="nl4-btn nl4-btn-sm" data-act="reset-sys-prompt">恢复内置默认</button>
-            </div>
-          </details>
+          <div class="nl4-muted" style="font-size:11.5px;margin-top:8px">日常题材与口味调整请去「工坊」页；如需整段替换系统提示词（专家项），请前往「设置 → 高级专家项」。</div>
         </div>
 
         <div class="nl4-box">
@@ -3398,6 +3579,20 @@ export function mountUi(host, engine) {
                 })}
               </div>
             </details>
+            <details class="nl4-adv-group" data-details-id="set-adv-expert" ${persistedOpenDetails.has("set-adv-expert") ? "open" : ""}>
+              <summary>🧪 高级专家项（整段替换主系统提示词）${settings.customSystemPrompt ? ' <span class="nl4-badge nl4-badge-warn">已启用</span>' : ""}</summary>
+              <div style="margin-top:8px">
+                <div class="nl4-ws-custom-warn" style="margin-bottom:8px">
+                  ⚠️ <b>专家功能：</b>填写后将整段替换主推演系统提示词，工坊槽位对主推演将不再生效，且改坏协议可能导致解析失败。日常调教请优先使用「工坊」页。
+                </div>
+                <textarea class="nl4-textarea" id="nl4-sys-prompt-edit" rows="8" placeholder="留空使用内置模板（当前若已填写则原样保留）">${esc(settings.customSystemPrompt ? settings.customSystemPrompt : getEffectiveSystemPrompt(settings))}</textarea>
+                <div class="nl4-row-gap" style="margin-top:6px;flex-wrap:wrap">
+                  <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="save-sys-prompt">保存为主系统提示词</button>
+                  <button type="button" class="nl4-btn nl4-btn-sm" data-act="copy-sys-prompt">📋 复制当前提示词</button>
+                  <button type="button" class="nl4-btn nl4-btn-sm" data-act="reset-sys-prompt">恢复内置默认</button>
+                </div>
+              </div>
+            </details>
           </div>
         </div>
 
@@ -3414,6 +3609,1234 @@ export function mountUi(host, engine) {
             <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="clear-chat">${Date.now() <= clearArmedUntil ? "再点一次确认清空（4秒内）" : "清空当前聊天 NPC 数据"}</button>
           </div>
           <input type="file" id="nl4-import-file" accept=".json,application/json" class="nl4-hidden">
+        </div>
+      </div>`;
+  };
+
+  const buildWsUrlTrustHtml = (rawUrl) => {
+    const clean = String(rawUrl || "").trim();
+    if (!clean) return "";
+    if (isOfficialWorkshopUrl(clean)) {
+      return `<div class="nl4-ws-official-badge">🛡️ 官方维护联动包（来自 muzi9277/st-npc-life 仓库，可放心导入）</div>`;
+    }
+    if (/\.m?js(?:[?#]|$)/i.test(clean)) {
+      return `<div class="nl4-ws-script-warn">⚠️ 第三方未知来源的 <code>.js</code> 脚本会执行代码，请仅安装信任作者发布的版本。</div>`;
+    }
+    return "";
+  };
+
+  const renderWorkshopSecurityModalHtml = () => {
+    if (!wsPendingScript) return "";
+    const isOfficial =
+      isOfficialWorkshopUrl(wsPendingScript.sourceUrl) || isOfficialWorkshopUrl(wsPendingScript.originalUrl);
+    if (isOfficial) {
+      return `<div class="nl4-modal-backdrop" role="dialog" aria-label="官方联动包安装确认">
+      <div class="nl4-box nl4-ws-security-modal">
+        <h3 class="nl4-h3">🛡️ 安装官方维护联动包</h3>
+        <div class="nl4-ws-official-badge" style="margin:8px 0">官方维护联动包 · muzi9277/st-npc-life</div>
+        <p class="nl4-muted" style="font-size:12.5px;margin:8px 0">
+          即将安装并启用 <b>${esc(wsPendingScript.name || "官方联动包")}</b>${wsPendingScript.sourceUrl ? `（来源：${esc(wsPendingScript.sourceUrl)}）` : ""}。该文件来自官方维护仓库，安装后热生效且不会改动插件本体。
+        </p>
+        <div class="nl4-row-gap" style="justify-content:flex-end;margin-top:12px">
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-cancel-script">取消</button>
+          <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-confirm-script">确认安装并热生效</button>
+        </div>
+      </div>
+    </div>`;
+    }
+    return `<div class="nl4-modal-backdrop" role="dialog" aria-label="外挂脚本安全确认">
+      <div class="nl4-box nl4-ws-security-modal">
+        <h3 class="nl4-h3">⚠️ 安装可执行外挂脚本（.js）</h3>
+        <div class="nl4-ws-script-warn" style="margin:8px 0">⚠️ 第三方未知来源的 <code>.js</code> 脚本具有与网页同等的执行权限，请谨慎核实作者与代码来源。</div>
+        <p class="nl4-muted" style="font-size:12.5px;margin:8px 0">
+          即将导入并动态执行脚本 <b>${esc(wsPendingScript.name || "外部卡包")}</b>${wsPendingScript.sourceUrl ? `（来源：${esc(wsPendingScript.sourceUrl)}）` : ""}。仅在确认来源完全可信时继续安装。
+        </p>
+        <div class="nl4-row-gap" style="justify-content:flex-end;margin-top:12px">
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-cancel-script">取消</button>
+          <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-confirm-script">我信任此来源，安装并热生效</button>
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const renderWikiDrawerHtml = () => {
+    if (!wsHelpOpen) return "";
+    const items = [
+      {
+        q: "怎么调校园日常、都市、奇幻或 NSFW 等不同题材与尺度？",
+        a: "打开「工坊」页，可直接点击「🔍 识别当前角色卡」按卡生成建议底子，或在输入框写一句话/同人作品名点击「✨ AI 改写以上提示词」整段改写，也可以点选口味胶囊叠加。改完先看「本次提示词改动检查」和默认原文对比，满意再点确定生效。",
+        tab: "workshop",
+        btn: "前往工坊调整 →"
+      },
+      {
+        q: "为什么在工坊点选、起草或导入预设后没有立刻生效？",
+        a: "为了防止误触改乱当前存档，打开工坊不会自动发请求；点击「🔍 识别当前角色卡」、AI 改写、载入缓存草稿、点选列表或导入分享码都只会进入「待确认预览态」。你核对无误后点击底部的「确定并应用到当前聊天 / 保存修改并确定应用」，才会真正写入当前聊天生效。",
+        tab: "workshop",
+        btn: "前往工坊确认应用 →"
+      },
+      {
+        q: "「平行宇宙 / OC 模式」和「大事件烈度上限」怎么选？",
+        a: "如果只是借某作品的世界观背景、但卡里没有原著角色，请勾上「平行宇宙 / OC 模式」，防止后台乱刷出原作角色；校园或日常卡建议把「大事件烈度上限」选成「平淡日常」，硬性禁止凶杀、绑架、超自然或破产等出戏大事件。",
+        tab: "workshop",
+        btn: "前往工坊配置 →"
+      },
+      {
+        q: "副 API 报错、乱码或触发安全拒答怎么办？",
+        a: "只有在你确认启用了工坊预设时，遇到接口报错、返回格式损坏或常见软拒答套话（如「抱歉/无法生成」），本轮会自动剥离自定义规则用内置中性默认重跑 1 次；如果同一聊天连续 2 轮触发兜底，会自动暂停该预设防止双倍扣费。",
+        tab: "api",
+        btn: "前往接口页检查 →"
+      },
+      {
+        q: "切回普通模式或切换角色卡时会串味吗？",
+        a: "预设按当前聊天隔离。点活世界页顶部的「切回普通模式」即可立刻恢复默认（原地留有恢复按钮）；切到其他没有勾选记住偏好的角色卡时，也会自动恢复纯净默认设置，不会串味。",
+        tab: "world",
+        btn: "前往活世界查看状态条 →"
+      }
+    ];
+    return `<div class="nl4-modal-backdrop" role="dialog" aria-label="使用指引与常见问答">
+      <div class="nl4-box nl4-wiki-modal">
+        <div class="nl4-card-head">
+          <h3 class="nl4-h3">❓ 使用指引与常见问答（内置离线 · 0 Token）</h3>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="close-wiki" aria-label="关闭帮助">✕</button>
+        </div>
+        <div class="nl4-wiki-list">
+          ${items
+            .map(
+              (it, i) => `<details class="nl4-wiki-item" ${i === 0 ? "open" : ""}>
+                <summary>${esc(it.q)}</summary>
+                <p class="nl4-muted">${esc(it.a)}</p>
+                <button type="button" class="nl4-btn nl4-btn-sm nl4-wiki-jump" data-act="wiki-jump" data-jump-tab="${esc(it.tab)}">${esc(it.btn)}</button>
+              </details>`
+            )
+            .join("")}
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const cloneWsPreset = (p) => {
+    const rawTiers = p?.knobs?.eventTiers;
+    const clonedTiers = normalizeEventTiers(rawTiers, p?.knobs?.flavors || p?.knobs?.eventFlavors || []);
+    return normalizeWorkshopPreset({
+      ...p,
+      darkSideTags: Array.isArray(p?.darkSideTags) ? [...p.darkSideTags] : [],
+      slots: p?.slots && typeof p.slots === "object" ? { ...p.slots } : {},
+      knobs:
+        p?.knobs && typeof p.knobs === "object"
+          ? {
+              ...p.knobs,
+              canonNames: Array.isArray(p.knobs.canonNames) ? [...p.knobs.canonNames] : [],
+              eventTiers: {
+                l1: { tags: [...clonedTiers.l1.tags], custom: clonedTiers.l1.custom },
+                l2: { tags: [...clonedTiers.l2.tags], custom: clonedTiers.l2.custom },
+                l3: { tags: [...clonedTiers.l3.tags], custom: clonedTiers.l3.custom }
+              }
+            }
+          : {},
+      layers: Array.isArray(p?.layers) ? p.layers.map((x) => ({ ...x })) : [],
+      history: Array.isArray(p?.history) ? p.history.map((h) => ({ ...h, slots: { ...(h.slots || {}) }, changes: Array.isArray(h.changes) ? h.changes.map((c) => ({ ...c })) : [] })) : [],
+      cardProfile: p?.cardProfile && typeof p.cardProfile === "object" ? { ...p.cardProfile, canonNames: Array.isArray(p.cardProfile.canonNames) ? [...p.cardProfile.canonNames] : [] } : undefined
+    });
+  };
+
+  const makeDefaultWsSelection = (preset = null, { preserveCustomCache = false } = {}) => {
+    const k = preset?.knobs || {};
+    const intensityId = String(k.intensityId || normalizeL3IntensityCap(k.l3Cap || "normal")).trim();
+    const l3Cap = resolveHardL3Cap(intensityId, k.l3Cap || "normal");
+    const tiers = normalizeEventTiers(k.eventTiers, k.flavors || k.eventFlavors || []);
+    const pickCustom = (presetVal, cacheKey) => {
+      const pv = String(presetVal || "").trim();
+      if (pv) return pv;
+      return preserveCustomCache ? String(wsCustomCache[cacheKey] || "") : "";
+    };
+    return {
+      genre: String(k.genre || "").trim(),
+      customGenre: pickCustom(k.customGenre, "customGenre"),
+      intensityId,
+      l3Cap,
+      customIntensity: pickCustom(k.customIntensity, "customIntensity"),
+      customIntensityMildGate: intensityId === "custom" && l3Cap === "mild",
+      eventTiers: {
+        l1: { tags: [...tiers.l1.tags], custom: tiers.l1.custom },
+        l2: { tags: [...tiers.l2.tags], custom: tiers.l2.custom },
+        l3: { tags: [...tiers.l3.tags], custom: tiers.l3.custom }
+      },
+      intimacyLevel: String(k.intimacyLevel || "suggestive").trim() || "suggestive",
+      customIntimacy: pickCustom(k.customIntimacy, "customIntimacy"),
+      intimacyScope: String(k.intimacyScope || "foreshadowed").trim() || "foreshadowed",
+      customScope: pickCustom(k.customScope, "customScope"),
+      canonMode: k.canonMode === "parallel" ? "parallel" : "off",
+      canonWork: String(k.canonWork || "").trim(),
+      canonNames: normalizeCanonNames(k.canonNames || [])
+    };
+  };
+
+  const getWsContextKey = () => {
+    const cid = String(host.chat.currentChatId?.() || "");
+    const cname = String(host.chat.getCharacterCardInfo?.()?.name || "");
+    return `${cid}::${cname}`;
+  };
+
+  const loadBaselineWsDraft = (chatState) => {
+    const store = loadWorkshopStore();
+    const activePresetId = String(chatState?.world?.activePresetId || "");
+    if (activePresetId) {
+      const hit = store.presets.find((p) => p.id === activePresetId);
+      if (hit) {
+        wsStagedPresetId = hit.id;
+        wsDraft = cloneWsPreset(hit);
+        wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+        wsDraftOrigin = "saved";
+        wsDraftDirty = false;
+        return;
+      }
+    }
+    wsStagedPresetId = "";
+    wsDraft = normalizeWorkshopPreset({
+      id: "",
+      name: "默认自定义方案",
+      knobs: { l3Cap: "normal", canonMode: "off" },
+      slots: {}
+    });
+    wsSelection = makeDefaultWsSelection(wsDraft);
+    wsDraftOrigin = "blank";
+    wsDraftDirty = false;
+  };
+
+  const syncWorkshopPreviewContext = (chatState) => {
+    const nextKey = getWsContextKey();
+    if (nextKey !== wsDraftBoundChatKey) {
+      wsDraftBoundChatKey = nextKey;
+      // Invalidate any in-flight async workshop requests from the previous chat/card
+      wsAsyncReqSeq++;
+      wsIdentifyInFlight = false;
+      wsFuseInFlight = false;
+      wsDraft = null;
+      wsStagedPresetId = "";
+      wsDraftDirty = false;
+      wsDraftOrigin = "blank";
+      wsStep = 1;
+      wsNote = "";
+      wsCustomCache = { customGenre: "", customIntensity: "", customIntimacy: "", customScope: "" };
+      wsCardProfile = null;
+      wsCardProfileMeta = { generatedAt: 0, fromCache: false };
+      wsLastFuseResult = null;
+      wsStep4View = "changes";
+      wsDiffMode = "prev";
+      wsEditingSlots = new Set();
+      wsImportModalOpen = false;
+      wsConfirmModalOpen = false;
+      wsConfirmBindChar = false;
+      wsHistoryModalOpen = false;
+    }
+    if (!wsDraft) {
+      loadBaselineWsDraft(chatState);
+    }
+  };
+
+  const getWsDraftObj = () => {
+    if (!wsDraft) {
+      loadBaselineWsDraft(engine.getChatState());
+    }
+    return wsDraft;
+  };
+
+  const countWsOverriddenSlots = (draft) =>
+    PROMPT_SLOT_IDS.filter((id) => hasSlotOverride(id, draft)).length;
+
+  const isWsDraftSyncedWithActive = (chatState) => {
+    const activePresetId = String(chatState?.world?.activePresetId || "");
+    return Boolean(activePresetId && wsStagedPresetId === activePresetId && !wsDraftDirty);
+  };
+
+  const refreshWsStickyLabelsInDom = () => {
+    const chatState = engine.getChatState();
+    const draft = getWsDraftObj();
+    const ovCount = countWsOverriddenSlots(draft);
+    const isSynced = isWsDraftSyncedWithActive(chatState);
+    const nameEl = panel.querySelector("#nl4-ws-sticky-name");
+    if (nameEl) nameEl.textContent = draft.name || DEFAULT_PRESET_NAME;
+    const metaEl = panel.querySelector("#nl4-ws-sticky-meta");
+    if (metaEl) {
+      const parts = [];
+      if (wsDraftDirty) parts.push("未保存改动");
+      else if (isSynced) parts.push("已与当前聊天同步");
+      parts.push(`已改 ${ovCount} 个槽位`);
+      metaEl.textContent = parts.join(" · ");
+    }
+    const confirmBtn = panel.querySelector("#nl4-ws-confirm-btn");
+    if (confirmBtn) {
+      if (Date.now() < wsAppliedFlashUntil) {
+        confirmBtn.textContent = "✅ 已启用";
+        confirmBtn.disabled = false;
+        confirmBtn.classList.add("is-flash");
+      } else if (isSynced) {
+        confirmBtn.textContent = "当前已生效";
+        confirmBtn.disabled = true;
+        confirmBtn.classList.remove("is-flash");
+      } else {
+        confirmBtn.textContent = "✅ 确定启用";
+        confirmBtn.disabled = false;
+        confirmBtn.classList.remove("is-flash");
+      }
+    }
+  };
+
+  const triggerAppliedFlash = () => {
+    wsAppliedFlashUntil = Date.now() + 2600;
+    if (wsAppliedFlashTimer) clearTimeout(wsAppliedFlashTimer);
+    wsAppliedFlashTimer = setTimeout(() => {
+      wsAppliedFlashTimer = null;
+      if (isOpen) render();
+    }, 2650);
+  };
+
+  const runManualCardIdentify = async () => {
+    if (wsIdentifyInFlight || wsFuseInFlight) return;
+    const reqId = ++wsAsyncReqSeq;
+    const startKey = getWsContextKey();
+    wsIdentifyInFlight = true;
+    render();
+    try {
+      const cardCtx = (await engine.collectCardContextForWorkshop?.()) || {};
+      if (reqId !== wsAsyncReqSeq || getWsContextKey() !== startKey) return;
+      const res = await identifyCardProfile(host, engine.getSettings(), cardCtx);
+      if (reqId !== wsAsyncReqSeq || getWsContextKey() !== startKey) return;
+      if (!res?.ok) {
+        notify(res?.refused ? "warn" : "error", res?.error || "识别失败，请稍后再试");
+        return;
+      }
+      wsCardProfile = { ...res.profile, canonNames: normalizeCanonNames(res.profile.canonNames || []) };
+      wsCardProfileMeta = { generatedAt: Date.now(), fromCache: false };
+      wsStep = 1;
+      notify("success", "已整理出卡面档案（仅写入预览，尚未生效），请核对后进入下一步");
+    } catch (err) {
+      if (reqId !== wsAsyncReqSeq || getWsContextKey() !== startKey) return;
+      notify("error", `识别出错：${err?.message || err}`);
+    } finally {
+      if (reqId === wsAsyncReqSeq) {
+        wsIdentifyInFlight = false;
+        render();
+      }
+    }
+  };
+
+  const runWorkshopFusion = async () => {
+    if (wsFuseInFlight || wsIdentifyInFlight) return;
+    const reqId = ++wsAsyncReqSeq;
+    const startKey = getWsContextKey();
+    const baseDraft = cloneWsPreset(getWsDraftObj());
+    const tiersSnap = normalizeEventTiers(wsSelection.eventTiers);
+    const selSnap = {
+      ...wsSelection,
+      eventTiers: {
+        l1: { tags: [...tiersSnap.l1.tags], custom: tiersSnap.l1.custom },
+        l2: { tags: [...tiersSnap.l2.tags], custom: tiersSnap.l2.custom },
+        l3: { tags: [...tiersSnap.l3.tags], custom: tiersSnap.l3.custom }
+      },
+      l3Cap: resolveHardL3Cap(wsSelection.intensityId, wsSelection.customIntensityMildGate ? "mild" : wsSelection.l3Cap),
+      canonNames: normalizeCanonNames(wsSelection.canonNames || [])
+    };
+    const noteSnap = String(wsNote || "").trim();
+    const profileSnap = wsCardProfile ? { ...wsCardProfile, canonNames: [...(wsCardProfile.canonNames || [])] } : null;
+
+    wsFuseInFlight = true;
+    wsLastFuseResult = null;
+    wsStep = 3;
+    render();
+    try {
+      const activeLockedSlots = engine.getActiveWorkshopStatus?.()?.lockedSlots || null;
+      const res = await fuseWorkshopPreset(host, engine.getSettings(), {
+        preset: baseDraft,
+        selection: selSnap,
+        note: noteSnap,
+        cardProfile: profileSnap,
+        lockedSlots: activeLockedSlots
+      });
+      if (reqId !== wsAsyncReqSeq || getWsContextKey() !== startKey) return;
+      wsLastFuseResult = res;
+      if (!res?.ok) {
+        notify(res?.refused ? "warn" : "error", res?.error || "AI 融写失败，原草稿未改动");
+        wsStep = 3;
+        return;
+      }
+      wsDraft = cloneWsPreset(res.preset);
+      wsDraftDirty = true;
+      wsDraftOrigin = "ai_fused";
+      wsDiffMode = "prev";
+      wsStep4View = "changes";
+      wsStep = 4;
+      wsEditingSlots = new Set();
+      notify("success", `融写完成（改动 ${res.updatedSlotIds?.length || 0} 个槽位，尚未生效），请逐条检查后点「确定启用」`);
+    } catch (err) {
+      if (reqId !== wsAsyncReqSeq || getWsContextKey() !== startKey) return;
+      wsLastFuseResult = { ok: false, refused: false, error: `AI 融写异常：${err?.message || err}。当前草稿与历史记录未受影响。` };
+      notify("error", wsLastFuseResult.error);
+      wsStep = 3;
+    } finally {
+      if (reqId === wsAsyncReqSeq) {
+        wsFuseInFlight = false;
+        render();
+      }
+    }
+  };
+
+  const renderWorkshopImportModalHtml = () => {
+    if (!wsImportModalOpen) return "";
+    return `<div class="nl4-modal-backdrop" role="dialog" aria-label="导入预设或强化包">
+      <div class="nl4-box nl4-ws-modal">
+        <div class="nl4-card-head">
+          <h3 class="nl4-h3">📥 导入预设 / 强化包</h3>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-close-import" aria-label="关闭">✕</button>
+        </div>
+        <div class="nl4-muted" style="font-size:11.5px;margin:4px 0 8px">所有导入都会先载入预览草稿，点击「确定启用」后才会在当前聊天生效。</div>
+
+        <div class="nl4-ws-import-sec">
+          <div class="nl4-ws-import-title">方式 1：选择本地文件（.json 预设 / .js 强化包）</div>
+          <div class="nl4-ws-script-warn">⚠️ <code>.js</code> 是会执行代码的扩展包，只装你信任的作者发布的。</div>
+          <label class="nl4-btn nl4-btn-sm" style="cursor:pointer;margin-top:6px;display:inline-flex">
+            📂 选择 .json / .js 文件
+            <input type="file" id="nl4-ws-file" accept=".json,.js" style="display:none">
+          </label>
+        </div>
+
+        <div class="nl4-ws-import-sec">
+          <div class="nl4-ws-import-title">方式 2：粘贴分享码或 JSON 文本（支持 STNPCLIFE3: 与旧版 STNPCLIFE1:）</div>
+          <textarea class="nl4-textarea" id="nl4-ws-paste" rows="3" placeholder="粘贴 STNPCLIFE3:... 分享码或 JSON 预设文本">${esc(wsPasteVal)}</textarea>
+          <div class="nl4-row-gap" style="justify-content:flex-end;margin-top:6px">
+            <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-import-paste">导入到预览</button>
+          </div>
+        </div>
+
+        <div class="nl4-ws-import-sec">
+          <div class="nl4-ws-import-title">方式 3：链接下载（GitHub 自动走国内镜像降级）</div>
+          <div class="nl4-row-gap" style="flex-wrap:wrap">
+            <input class="nl4-input" style="flex:1 1 180px" id="nl4-ws-url" value="${esc(wsUrlVal)}" placeholder="GitHub / jsDelivr / 直链（.json 或 .js）">
+            <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-fetch-url" ${busyText ? "disabled" : ""}>${busyText ? esc(busyText) : "下载并导入"}</button>
+          </div>
+          <div id="nl4-ws-url-trust" style="margin-top:6px">${buildWsUrlTrustHtml(wsUrlVal)}</div>
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const renderWorkshopConfirmModalHtml = () => {
+    if (!wsConfirmModalOpen) return "";
+    const draft = getWsDraftObj();
+    const curCharName = String(host.chat.getCharacterCardInfo?.()?.name || "").trim();
+    const modSlotLabels = PROMPT_SLOT_IDS.filter((id) => hasSlotOverride(id, draft)).map((id) => PROMPT_SLOTS[id].label);
+    const intenMeta =
+      WORKSHOP_GUIDES.intensities.find((c) => c.id === (draft.knobs?.intensityId || normalizeL3IntensityCap(draft.knobs?.l3Cap))) ||
+      WORKSHOP_GUIDES.intensities[1];
+    const intenLabel =
+      draft.knobs?.intensityId === "custom"
+        ? `自定义（${draft.knobs?.l3Cap === "mild" ? "已开防暴力硬闸" : "常规兜底"}）`
+        : intenMeta.label;
+    const intObj = WORKSHOP_GUIDES.intimacyLevels.find((x) => x.id === draft.knobs?.intimacyLevel);
+    const intLabel = draft.knobs?.intimacyLevel === "custom" ? `自定义${draft.knobs?.customIntimacy ? `：${draft.knobs.customIntimacy.slice(0, 14)}` : ""}` : (intObj?.label || "暧昧拉扯");
+    const scopeObj = WORKSHOP_GUIDES.intimacyScopes.find((x) => x.id === draft.knobs?.intimacyScope);
+    const scopeLabel = draft.knobs?.intimacyScope === "custom" ? `自定义${draft.knobs?.customScope ? `：${draft.knobs.customScope.slice(0, 14)}` : ""}` : (scopeObj?.label || "只对有铺垫的角色");
+    let lintWarnCount = 0;
+    const lintCtx = { canonMode: draft.knobs?.canonMode, canonNames: draft.knobs?.canonNames || [] };
+    for (const id of PROMPT_SLOT_IDS) {
+      if (hasSlotOverride(id, draft)) lintWarnCount += lintSlotText(id, resolveSlotText(id, draft), lintCtx).issues.length;
+    }
+    return `<div class="nl4-modal-backdrop" role="dialog" aria-label="确认启用工坊版本">
+      <div class="nl4-box nl4-ws-modal">
+        <div class="nl4-card-head">
+          <h3 class="nl4-h3">✅ 确认启用到当前聊天</h3>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-close-confirm" aria-label="关闭">✕</button>
+        </div>
+        <div class="nl4-ws-confirm-summary">
+          <div><b>版本名称：</b>${esc(draft.name || DEFAULT_PRESET_NAME)}</div>
+          <div><b>改动槽位：</b>${modSlotLabels.length ? esc(modSlotLabels.join("、")) : "无（等同出厂默认）"}</div>
+          <div><b>事件烈度：</b>${esc(intenLabel)}</div>
+          <div><b>私密尺度：</b>${esc(intLabel)}（范围：${esc(scopeLabel)}）</div>
+          <div><b>同人防串戏：</b>${draft.knobs?.canonMode === "parallel" ? `开启（拦截 ${draft.knobs?.canonNames?.length || 0} 人）` : "关闭"}</div>
+          <div><b>检查器提醒：</b>${lintWarnCount > 0 ? `<span style="color:var(--nl4-warn,#e5a857)">${lintWarnCount} 条</span>` : "0 条"}</div>
+        </div>
+        <label class="nl4-ws-parallel-row" style="margin-top:10px">
+          <input type="checkbox" id="nl4-ws-confirm-bind" ${wsConfirmBindChar ? "checked" : ""} ${curCharName ? "" : "disabled"}>
+          <span>记住：这张卡默认用此版本${curCharName ? `（${esc(curCharName)}）` : ""}（默认不勾）</span>
+        </label>
+        <div class="nl4-row-gap" style="justify-content:flex-end;margin-top:12px">
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-close-confirm">取消</button>
+          <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-confirm-apply">确认启用到当前聊天</button>
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const renderWorkshopHistoryModalHtml = () => {
+    if (!wsHistoryModalOpen) return "";
+    const draft = getWsDraftObj();
+    const hist = Array.isArray(draft.history) ? [...draft.history].reverse() : [];
+    const srcLabel = (s) => (s === "ai" ? "AI 融写" : s === "import" ? "导入" : "手动修改");
+    return `<div class="nl4-modal-backdrop" role="dialog" aria-label="修订历史">
+      <div class="nl4-box nl4-ws-modal">
+        <div class="nl4-card-head">
+          <h3 class="nl4-h3">🕒 修订历史（最多保留 10 版）</h3>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-close-history" aria-label="关闭">✕</button>
+        </div>
+        <div class="nl4-muted" style="font-size:11.5px;margin:4px 0 8px">回退只改变当前草稿，不会自动改动正在生效的聊天设置。</div>
+        <div class="nl4-ws-list" style="max-height:55vh;overflow-y:auto">
+          ${
+            hist.length
+              ? hist
+                  .map(
+                    (h) => `<div class="nl4-ws-hist-row">
+                      <div style="min-width:0;flex:1">
+                        <div class="nl4-row-gap" style="flex-wrap:wrap">
+                          <b>第 ${esc(h.rev)} 版</b>
+                          <span class="nl4-badge">${esc(srcLabel(h.source))}</span>
+                          <span class="nl4-muted" style="font-size:11px">${esc(fmtTime(h.at))}</span>
+                        </div>
+                        <div class="nl4-muted" style="font-size:11.5px;margin-top:2px">${esc(h.note || "无备注")} · ${Array.isArray(h.changes) ? h.changes.length : 0} 条变动记录</div>
+                      </div>
+                      <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-restore-rev" data-rev="${esc(h.rev)}">回退到此版</button>
+                    </div>`
+                  )
+                  .join("")
+              : `<div class="nl4-muted" style="font-size:12px">暂无修订记录。做一次 AI 融写或回退操作后会自动记录。</div>`
+          }
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const renderWsStep1Html = (curCharName, store, cachedCardDraft) => {
+    const prof = wsCardProfile;
+    const profileHtml = prof
+      ? `<div class="nl4-ws-profile-card">
+          <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+            <b style="font-size:12.5px">📋 卡面档案（事实层 · 可直接修改）</b>
+            <span class="nl4-muted" style="font-size:11px">${wsCardProfileMeta.fromCache ? "来自上次缓存" : "刚刚识别"}${wsCardProfileMeta.generatedAt ? ` · ${esc(fmtTime(wsCardProfileMeta.generatedAt))}` : ""}</span>
+          </div>
+          <div class="nl4-ws-profile-grid">
+            <label>题材
+              <select class="nl4-input nl4-input-sm" id="nl4-ws-prof-genre">
+                ${WORKSHOP_GUIDES.genres.map((g) => `<option value="${esc(g.id)}" ${prof.genre === g.id ? "selected" : ""}>${esc(g.label)}</option>`).join("")}
+                <option value="other" ${!WORKSHOP_GUIDES.genres.some((g) => g.id === prof.genre) ? "selected" : ""}>其他</option>
+              </select>
+            </label>
+            <label>时代
+              <input class="nl4-input nl4-input-sm" id="nl4-ws-prof-era" value="${esc(prof.era || "")}" placeholder="如：现代 / 古代 / 架空">
+            </label>
+            <label>建议烈度
+              <select class="nl4-input nl4-input-sm" id="nl4-ws-prof-l3">
+                ${WORKSHOP_L3_CAPS.map((c) => `<option value="${esc(c.id)}" ${(prof.suggestedL3Cap || "normal") === c.id ? "selected" : ""}>${esc(c.label)}</option>`).join("")}
+              </select>
+            </label>
+            <label>私密基调
+              <select class="nl4-input nl4-input-sm" id="nl4-ws-prof-tone">
+                <option value="clean" ${prof.intimacyTone === "clean" ? "selected" : ""}>清水</option>
+                <option value="suggestive" ${!prof.intimacyTone || prof.intimacyTone === "suggestive" ? "selected" : ""}>暧昧向</option>
+                <option value="adult" ${prof.intimacyTone === "adult" ? "selected" : ""}>成人向</option>
+              </select>
+            </label>
+          </div>
+          <label class="nl4-ws-parallel-row">
+            <input type="checkbox" id="nl4-ws-prof-fanwork" ${prof.isFanwork ? "checked" : ""}>
+            <span>借用已有作品背景（同人）</span>
+          </label>
+          ${
+            prof.isFanwork
+              ? `<div class="nl4-ws-profile-grid" style="margin-top:6px">
+                  <label>作品名<input class="nl4-input nl4-input-sm" id="nl4-ws-prof-work" value="${esc(prof.work || "")}" placeholder="作品名称"></label>
+                  <label>模式
+                    <select class="nl4-input nl4-input-sm" id="nl4-ws-prof-canonmode">
+                      <option value="original" ${prof.canonMode === "original" ? "selected" : ""}>原作角色卡</option>
+                      <option value="parallel" ${prof.canonMode === "parallel" ? "selected" : ""}>平行宇宙 / OC</option>
+                    </select>
+                  </label>
+                </div>
+                <div style="margin-top:8px">
+                  <div class="nl4-muted" style="font-size:11.5px;margin-bottom:4px">原作角色拦截名单（平行宇宙模式下落账拦截，点 × 移除）</div>
+                  <div class="nl4-ws-pill-row">
+                    ${(prof.canonNames || [])
+                      .map(
+                        (nm) => `<span class="nl4-mask-pill">${esc(nm)}<button type="button" class="nl4-mask-x" data-act="ws-profile-del-canon" data-val="${esc(nm)}" aria-label="移除">×</button></span>`
+                      )
+                      .join("") || '<span class="nl4-muted" style="font-size:11px">暂无名单</span>'}
+                  </div>
+                  <div class="nl4-row-gap" style="margin-top:5px;flex-wrap:wrap">
+                    <input class="nl4-input nl4-input-sm" style="flex:1 1 130px" id="nl4-ws-prof-canon-add" placeholder="手动添加原作角色名">
+                    <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-profile-add-canon">＋ 添加</button>
+                  </div>
+                </div>`
+              : ""
+          }
+          ${prof.genreNote ? `<div class="nl4-muted" style="font-size:11px;margin-top:6px">题材依据：${esc(prof.genreNote)}</div>` : ""}
+          ${prof.intimacyEvidence ? `<div class="nl4-muted" style="font-size:11px;margin-top:2px">尺度依据：${esc(prof.intimacyEvidence)}</div>` : ""}
+          <div class="nl4-row-gap" style="justify-content:flex-end;margin-top:10px">
+            <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-apply-profile-next">这些没问题，下一步 →</button>
+          </div>
+        </div>`
+      : "";
+
+    const cacheHint =
+      cachedCardDraft?.profile && !wsCardProfile
+        ? `<div class="nl4-ws-auto-hint nl4-card-head" style="gap:8px;flex-wrap:wrap;margin-top:8px">
+            <span>💾 上次为「${esc(curCharName)}」识别于 ${esc(fmtTime(cachedCardDraft.generatedAt))}（未自动载入）</span>
+            <div class="nl4-row-gap">
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-load-card-cache">载入档案</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-detect-card" ${wsIdentifyInFlight || wsFuseInFlight ? "disabled" : ""}>${wsIdentifyInFlight ? "识别中…" : "重新识别"}</button>
+            </div>
+          </div>`
+        : "";
+
+    return `<div class="nl4-ws-step-body">
+      <label class="nl4-ws-field-label">版本名称（会显示在顶栏、分享码和导出文件中）
+        <input class="nl4-input" id="nl4-ws-name" value="${esc(getWsDraftObj().name || DEFAULT_PRESET_NAME)}" maxlength="48" placeholder="例如：我的江湖夜话 / 校园清水版">
+      </label>
+
+      <div class="nl4-ws-base-grid">
+        <button type="button" class="nl4-ws-base-card" data-act="ws-base-default">
+          <b>从默认开始</b>
+          <span class="nl4-muted">插件出厂的中性设定，什么题材都能跑，但不会特别贴合你的卡。</span>
+        </button>
+        <button type="button" class="nl4-ws-base-card" data-act="ws-detect-card" ${wsIdentifyInFlight || wsFuseInFlight ? "disabled" : ""}>
+          <b>${wsIdentifyInFlight ? "⏳ 识别中…" : "🔍 识别当前角色卡"}</b>
+          <span class="nl4-muted">会调用 1 次副 API，读取角色卡、核心世界书与最近几楼。只在点击时调用。</span>
+        </button>
+        ${
+          store.presets.length
+            ? `<button type="button" class="nl4-ws-base-card" data-act="ws-base-saved">
+                <b>从我的版本继续</b>
+                <span class="nl4-muted">当前已保存 ${store.presets.length} 个版本，可直接进入叠偏好。</span>
+              </button>`
+            : ""
+        }
+      </div>
+
+      ${cacheHint}
+      ${profileHtml}
+    </div>`;
+  };
+
+  const buildWsSummaryParts = (sel, noteText) => {
+    const parts = [];
+    if (sel.genre === "custom") {
+      parts.push(sel.customGenre ? `题材「${sel.customGenre.slice(0, 12)}」` : "自定义题材");
+    } else {
+      const g = WORKSHOP_GUIDES.genres.find((x) => x.id === sel.genre);
+      if (g) parts.push(`${g.label}底色`);
+    }
+    if (sel.intensityId === "custom") {
+      parts.push(`自定义烈度${sel.customIntensityMildGate ? "（开防暴力硬闸）" : ""}`);
+    } else {
+      const inten = WORKSHOP_GUIDES.intensities.find((x) => x.id === (sel.intensityId || normalizeL3IntensityCap(sel.l3Cap)));
+      if (inten) parts.push(inten.label);
+    }
+    const tiers = normalizeEventTiers(sel.eventTiers);
+    for (const tk of ["l1", "l2", "l3"]) {
+      const def = WORKSHOP_GUIDES.eventTiers[tk];
+      const node = tiers[tk];
+      const labels = node.tags.map((tid) => def.tags.find((t) => t.id === tid)?.label).filter(Boolean);
+      if (labels.length || node.custom) {
+        parts.push(`${tk.toUpperCase()}:${[...labels, node.custom ? "自定义XP" : ""].filter(Boolean).join("/")}`);
+      }
+    }
+    const intLabel =
+      sel.intimacyLevel === "custom"
+        ? (sel.customIntimacy ? `自定义尺度「${sel.customIntimacy.slice(0, 10)}」` : "自定义尺度")
+        : (WORKSHOP_GUIDES.intimacyLevels.find((x) => x.id === sel.intimacyLevel)?.label || "");
+    const scopeLabel =
+      sel.intimacyScope === "custom"
+        ? "自定义范围"
+        : (WORKSHOP_GUIDES.intimacyScopes.find((x) => x.id === sel.intimacyScope)?.label || "");
+    if (intLabel) parts.push(scopeLabel ? `${intLabel}（${scopeLabel}）` : intLabel);
+    if (sel.canonMode === "parallel") parts.push("同人平行/OC");
+    if (String(noteText || "").trim()) parts.push("补充 1 句");
+    return parts;
+  };
+
+  const renderWsStep2Html = () => {
+    const sel = wsSelection;
+    const genreObj = WORKSHOP_GUIDES.genres.find((g) => g.id === sel.genre) || null;
+    const curIntensityId = sel.intensityId || normalizeL3IntensityCap(sel.l3Cap);
+    const l3Obj = WORKSHOP_GUIDES.intensities.find((x) => x.id === curIntensityId) || null;
+    const exText = l3Obj ? (l3Obj.examplesByGenre?.[genreObj?.id || "urban"] || l3Obj.examplesByGenre?.urban || "") : "";
+    const intObj = WORKSHOP_GUIDES.intimacyLevels.find((x) => x.id === sel.intimacyLevel) || null;
+    const scopeObj = WORKSHOP_GUIDES.intimacyScopes.find((x) => x.id === sel.intimacyScope) || null;
+    const tiers = normalizeEventTiers(sel.eventTiers);
+    const conflicts = detectPreferenceConflicts({
+      knobs: getWsDraftObj().knobs,
+      cardProfile: wsCardProfile,
+      selection: {
+        ...sel,
+        eventTiers: tiers,
+        l3Cap: resolveHardL3Cap(curIntensityId, sel.customIntensityMildGate ? "mild" : sel.l3Cap)
+      }
+    });
+    const summaryParts = buildWsSummaryParts(sel, wsNote);
+
+    const toggleGuideHtml = (gid, text) => {
+      const open = wsExpandedGuideIds.has(gid);
+      return `<button type="button" class="nl4-ws-info-btn" data-act="ws-toggle-guide" data-guide-id="${esc(gid)}">${open ? "收起指导语" : "查看指导语"}</button>` +
+        (open ? `<div class="nl4-ws-guide-preview">${esc(text)}</div>` : "");
+    };
+
+    const tierRowsHtml = ["l1", "l2", "l3"]
+      .map((tk) => {
+        const def = WORKSHOP_GUIDES.eventTiers[tk];
+        const node = tiers[tk];
+        return `<div class="nl4-ws-tier-row">
+          <div class="nl4-ws-tier-head">
+            <b>${esc(def.title)}</b>
+            <span class="nl4-muted">${esc(def.subtitle)}</span>
+          </div>
+          <div class="nl4-ws-tier-controls">
+            <div class="nl4-ws-pill-row">
+              ${def.tags
+                .map(
+                  (tag) => `<button type="button" class="nl4-ws-pill ${node.tags.includes(tag.id) ? "active" : ""}" data-act="ws-sel-tier-tag" data-tier="${esc(tk)}" data-val="${esc(tag.id)}">${esc(tag.label)}</button>`
+                )
+                .join("")}
+            </div>
+            <input class="nl4-input nl4-input-sm nl4-ws-tier-input" data-ws-tier-custom="${esc(tk)}" value="${esc(node.custom || "")}" maxlength="120" placeholder="${esc(def.placeholder)}">
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    return `<div class="nl4-ws-step-body">
+      <div class="nl4-ws-group">
+        <div class="nl4-ws-group-head">
+          <b>题材底色（单选 · 17 项）</b>
+          ${genreObj ? toggleGuideHtml(`g:${genreObj.id}`, genreObj.guide) : ""}
+        </div>
+        <div class="nl4-muted nl4-ws-group-help">影响世界的日常常识与冲突来源；不会改动任何角色卡原文。</div>
+        <div class="nl4-ws-pill-row">
+          ${WORKSHOP_GUIDES.genres
+            .map(
+              (g) => `<button type="button" class="nl4-ws-pill ${sel.genre === g.id ? "active" : ""}" data-act="ws-sel-genre" data-val="${esc(g.id)}">${esc(g.label)}</button>`
+            )
+            .join("")}
+          <button type="button" class="nl4-ws-pill nl4-ws-pill-custom ${sel.genre === "custom" ? "active" : ""}" data-act="ws-sel-genre" data-val="custom">+ 自定义</button>
+        </div>
+        ${
+          sel.genre === "custom"
+            ? `<div class="nl4-ws-custom-box">
+                <input class="nl4-input nl4-input-sm" id="nl4-ws-custom-genre" value="${esc(sel.customGenre || "")}" maxlength="80" placeholder="自定义题材，如：蒸汽朋克、星际歌剧、种田基建">
+              </div>`
+            : ""
+        }
+      </div>
+
+      <div class="nl4-ws-group">
+        <div class="nl4-ws-group-head">
+          <b>事件烈度（单选 · 5 档）</b>
+          ${l3Obj ? toggleGuideHtml(`i:${l3Obj.id}`, l3Obj.guide) : ""}
+        </div>
+        <div class="nl4-ws-pill-row">
+          ${WORKSHOP_GUIDES.intensities
+            .map(
+              (it) => `<button type="button" class="nl4-ws-pill ${curIntensityId === it.id ? "active" : ""}" data-act="ws-sel-l3cap" data-val="${esc(it.id)}">${esc(it.label)}</button>`
+            )
+            .join("")}
+          <button type="button" class="nl4-ws-pill nl4-ws-pill-custom ${curIntensityId === "custom" ? "active" : ""}" data-act="ws-sel-l3cap" data-val="custom">+ 自定义</button>
+        </div>
+        ${
+          curIntensityId === "custom"
+            ? `<div class="nl4-ws-custom-box">
+                <input class="nl4-input nl4-input-sm" id="nl4-ws-custom-intensity" value="${esc(sel.customIntensity || "")}" maxlength="120" placeholder="自定义大事件上限与禁区，如：允许商战破产，禁止黑帮枪战">
+                <label class="nl4-ws-parallel-row" style="margin-top:6px">
+                  <input type="checkbox" id="nl4-ws-custom-mild-gate" ${sel.customIntensityMildGate ? "checked" : ""}>
+                  <span>同时开启日常防暴力硬闸（L3 降级并拦截强暴力犯罪）</span>
+                </label>
+              </div>`
+            : `<div class="nl4-muted" style="font-size:11.5px;margin-top:5px;line-height:1.45">本题材示例：${esc(exText)}</div>`
+        }
+      </div>
+
+      <div class="nl4-ws-group">
+        <div class="nl4-ws-group-head">
+          <b>各层级事件倾向与 XP（L1 / L2 / L3 · 可多选）</b>
+        </div>
+        <div class="nl4-muted nl4-ws-group-help">只提供叙事引力与演化方向，绝不写死具体桥段或强制每轮触发；具体发生什么交给角色自己长出来。</div>
+        <div class="nl4-ws-tier-list">${tierRowsHtml}</div>
+      </div>
+
+      <div class="nl4-ws-group">
+        <div class="nl4-ws-group-head">
+          <b>心理与私密尺度（单选 · 6 级）</b>
+          ${intObj ? toggleGuideHtml(`m:${intObj.id}`, intObj.guide) : ""}
+        </div>
+        <div class="nl4-ws-pill-row">
+          ${WORKSHOP_GUIDES.intimacyLevels
+            .map(
+              (m) => `<button type="button" class="nl4-ws-pill ${sel.intimacyLevel === m.id ? "active" : ""}" data-act="ws-sel-intimacy" data-val="${esc(m.id)}">${esc(m.label)}</button>`
+            )
+            .join("")}
+          <button type="button" class="nl4-ws-pill nl4-ws-pill-custom ${sel.intimacyLevel === "custom" ? "active" : ""}" data-act="ws-sel-intimacy" data-val="custom">+ 自定义</button>
+        </div>
+        ${
+          sel.intimacyLevel === "custom"
+            ? `<div class="nl4-ws-custom-box">
+                <input class="nl4-input nl4-input-sm" id="nl4-ws-custom-intimacy" value="${esc(sel.customIntimacy || "")}" maxlength="120" placeholder="自定义心理暗流或亲密尺度倾向（不含破限词）">
+              </div>`
+            : ""
+        }
+        <div class="nl4-muted" style="font-size:11.5px;margin:8px 0 4px">作用范围（默认只对有铺垫的角色，防 OOC）：</div>
+        <div class="nl4-ws-pill-row">
+          ${WORKSHOP_GUIDES.intimacyScopes
+            .map(
+              (sc) => `<button type="button" class="nl4-ws-pill ${sel.intimacyScope === sc.id ? "active" : ""}" data-act="ws-sel-scope" data-val="${esc(sc.id)}">${esc(sc.label)}</button>`
+            )
+            .join("")}
+          <button type="button" class="nl4-ws-pill nl4-ws-pill-custom ${sel.intimacyScope === "custom" ? "active" : ""}" data-act="ws-sel-scope" data-val="custom">+ 自定义</button>
+        </div>
+        ${
+          sel.intimacyScope === "custom"
+            ? `<div class="nl4-ws-custom-box">
+                <input class="nl4-input nl4-input-sm" id="nl4-ws-custom-scope" value="${esc(sel.customScope || "")}" maxlength="120" placeholder="自定义作用对象，如：仅反派阵营、仅同门师姐弟、排除特定角色">
+              </div>`
+            : scopeObj?.warn
+              ? `<div class="nl4-ws-inline-warn">⚠️ ${esc(scopeObj.warn)}</div>`
+              : ""
+        }
+      </div>
+
+      <details class="nl4-ws-group-details" data-details-id="ws-canon-box" ${sel.genre === "fanwork" || sel.canonMode === "parallel" || persistedOpenDetails.has("ws-canon-box") ? "open" : ""}>
+        <summary>同人防串戏设置（选填 · 当前：${sel.canonMode === "parallel" ? `平行宇宙，拦截 ${sel.canonNames?.length || 0} 人` : "关闭"}）</summary>
+        <div style="margin-top:6px">
+          <label class="nl4-ws-parallel-row">
+            <input type="checkbox" id="nl4-ws-sel-parallel" ${sel.canonMode === "parallel" ? "checked" : ""}>
+            <span>启用平行宇宙 / OC 模式（只借常识与势力，落账拦截未登场原作角色）</span>
+          </label>
+          <input class="nl4-input nl4-input-sm" style="margin-top:6px" id="nl4-ws-sel-work" value="${esc(sel.canonWork || "")}" placeholder="借用的作品名（选填）">
+          <div class="nl4-ws-pill-row" style="margin-top:6px">
+            ${(sel.canonNames || [])
+              .map(
+                (nm) => `<span class="nl4-mask-pill">${esc(nm)}<button type="button" class="nl4-mask-x" data-act="ws-sel-del-canon" data-val="${esc(nm)}" aria-label="移除">×</button></span>`
+              )
+              .join("")}
+          </div>
+          <div class="nl4-row-gap" style="margin-top:5px;flex-wrap:wrap">
+            <input class="nl4-input nl4-input-sm" style="flex:1 1 130px" id="nl4-ws-sel-canon-add" placeholder="添加要拦截的原作角色名">
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-sel-add-canon">＋ 添加</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="nl4-ws-group">
+        <label class="nl4-ws-field-label">一句话补充（选填）
+          <input class="nl4-input" id="nl4-ws-note" value="${esc(wsNote)}" maxlength="240" placeholder="如：门派之间多点暗中较劲，但别动不动死人">
+        </label>
+      </div>
+
+      ${
+        conflicts.length
+          ? `<div class="nl4-ws-conflict-box">${conflicts.map((c) => `<div>⚠️ ${esc(c.message)}</div>`).join("")}</div>`
+          : ""
+      }
+
+      <div class="nl4-ws-fuse-summary">
+        <div class="nl4-muted" style="font-size:12px">这次会加上：<b id="nl4-ws-fuse-summary-text">${esc(summaryParts.join("、") || "暂未选择偏好")}</b></div>
+        <div class="nl4-row-gap" style="flex-wrap:wrap;margin-top:8px">
+          <button type="button" class="nl4-btn nl4-btn-primary" data-act="ws-fuse-run" ${wsFuseInFlight || wsIdentifyInFlight ? "disabled" : ""}>${wsFuseInFlight ? "⏳ 融写中…" : "✨ 让 AI 融写进提示词"}</button>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-goto-step" data-step="4">跳过融写，直接手改槽位 →</button>
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const renderWsStep3Html = () => {
+    if (wsFuseInFlight) {
+      return `<div class="nl4-ws-step-body nl4-ws-center-card">
+        <div style="font-size:14px;font-weight:700">⏳ 正在执行 AI 融写…</div>
+        <div class="nl4-muted" style="font-size:12px;margin-top:6px">只调用 1 次副 API，不会修改当前聊天或覆盖原有历史。请稍候…</div>
+      </div>`;
+    }
+    if (wsLastFuseResult && !wsLastFuseResult.ok) {
+      return `<div class="nl4-ws-step-body nl4-ws-error-card">
+        <div style="font-size:13.5px;font-weight:700">${wsLastFuseResult.refused ? "⚠️ 副 API 拒绝了本次改写" : "⚠️ 本次融写未成功"}</div>
+        <div style="font-size:12px;margin-top:6px;line-height:1.5">${esc(wsLastFuseResult.error || "请求失败，当前草稿与历史记录未受影响。")}</div>
+        <div class="nl4-row-gap" style="flex-wrap:wrap;margin-top:10px">
+          <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-fuse-run">重试融写</button>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-goto-step" data-step="2">返回第 2 步调温和一点</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="nl4-ws-step-body nl4-ws-center-card">
+      <div class="nl4-muted" style="font-size:12.5px">尚未执行 AI 融写。先在第 2 步选好偏好再点「让 AI 融写进提示词」。</div>
+      <div class="nl4-row-gap" style="justify-content:center;margin-top:10px">
+        <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-goto-step" data-step="2">去第 2 步叠偏好</button>
+        <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-goto-step" data-step="4">直接去第 4 步检查</button>
+      </div>
+    </div>`;
+  };
+
+  const renderWsSlotLintHtml = (slotId, draft) => {
+    const text = resolveSlotText(slotId, draft);
+    if (!text) return "";
+    const lintRes = lintSlotText(slotId, text, {
+      canonMode: draft.knobs?.canonMode,
+      canonNames: draft.knobs?.canonNames || []
+    });
+    if (!lintRes.issues.length) return `<div class="nl4-ws-lint-ok">✓ 检查通过</div>`;
+    return `<div class="nl4-ws-lint-list">${lintRes.issues
+      .map((it) => `<div class="nl4-ws-lint-item is-${esc(it.severity)}">${it.severity === "error" ? "⛔" : "⚠"} ${esc(it.message)}</div>`)
+      .join("")}</div>`;
+  };
+
+  const renderWsStep4Html = (draft) => {
+    const activeLockedSlots = engine.getActiveWorkshopStatus?.()?.lockedSlots || {};
+    const cmp = comparePresetSlots(draft, { mode: wsDiffMode });
+    const modifiedIds = [];
+    const untouchedIds = [];
+    for (const id of PROMPT_SLOT_IDS) {
+      if (activeLockedSlots[id] || hasSlotOverride(id, draft) || cmp.perSlot[id]?.changed || wsEditingSlots.has(id)) {
+        modifiedIds.push(id);
+      } else {
+        untouchedIds.push(id);
+      }
+    }
+
+    const changeNoteBySlot = new Map();
+    if (wsLastFuseResult?.ok && Array.isArray(wsLastFuseResult.changes)) {
+      for (const ch of wsLastFuseResult.changes) {
+        if (ch?.module && ch?.summary) changeNoteBySlot.set(ch.module, ch.summary);
+      }
+    }
+
+    const renderSlotCard = (slotId, { compact = false } = {}) => {
+      const def = PROMPT_SLOTS[slotId];
+      const lockInfo = activeLockedSlots[slotId] || null;
+      const entry = cmp.perSlot[slotId];
+      const isEditing = !lockInfo && wsEditingSlots.has(slotId);
+      const curText = lockInfo ? (lockInfo.text || def.default || "") : resolveSlotText(slotId, draft);
+      const overridden = !lockInfo && hasSlotOverride(slotId, draft);
+      const aiNote = !lockInfo ? (changeNoteBySlot.get(def.label) || changeNoteBySlot.get(slotId) || "") : "";
+      const diffLinesHtml = entry?.diff?.changed
+        ? `<div class="nl4-diff-lines">${entry.diff.lines
+            .map((ln) => {
+              const cls = ln.type === "del" ? "nl4-diff-del" : ln.type === "add" ? "nl4-diff-add" : "nl4-diff-same";
+              const prefix = ln.type === "del" ? "－ " : ln.type === "add" ? "＋ " : "   ";
+              return `<div class="nl4-diff-line ${cls}">${esc(prefix + ln.text)}</div>`;
+            })
+            .join("")}</div>`
+        : `<div class="nl4-muted" style="font-size:11.5px">与${wsDiffMode === "default" ? "出厂默认" : "上一版"}一致。</div>`;
+
+      if (lockInfo) {
+        return `<div class="nl4-ws-slot-card is-locked" data-slot-card="${esc(slotId)}">
+          <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+            <div class="nl4-row-gap" style="flex-wrap:wrap">
+              <b style="font-size:12.5px">${esc(def.label)}</b>
+              <span class="nl4-badge">🔒 联动包已锁定</span>
+              <span class="nl4-muted" style="font-size:11px">${curText.length}/${def.maxChars} 字</span>
+            </div>
+          </div>
+          <div class="nl4-muted" style="font-size:11px;margin:3px 0">${esc(lockInfo.reason || "该槽位涉及联动包硬红线，不可手动修改或被 AI 融写覆盖。")}</div>
+          <div class="nl4-ws-locked-preview" aria-readonly="true">${esc(curText || "（锁定为出厂默认留空）")}</div>
+        </div>`;
+      }
+
+      return `<div class="nl4-ws-slot-card ${overridden ? "is-modified" : ""}" data-slot-card="${esc(slotId)}">
+        <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+          <div class="nl4-row-gap" style="flex-wrap:wrap">
+            <b style="font-size:12.5px">${esc(def.label)}</b>
+            <span class="nl4-badge ${overridden ? "nl4-badge-warn" : ""}">${overridden ? "已改动" : "出厂默认"}</span>
+            <span class="nl4-muted" style="font-size:11px" id="nl4-ws-cnt-${esc(slotId)}">${curText.length}/${def.maxChars} 字</span>
+            ${entry?.changed ? `<span class="nl4-muted" style="font-size:11px">+${entry.addedCount} / -${entry.removedCount}</span>` : ""}
+          </div>
+          <div class="nl4-row-gap" style="flex-wrap:wrap">
+            ${!compact && entry?.changed ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-revert-slot" data-slot="${esc(slotId)}">↶ 撤回</button>` : ""}
+            ${overridden ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-reset-slot" data-slot="${esc(slotId)}">恢复默认</button>` : ""}
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-toggle-edit-slot" data-slot="${esc(slotId)}">${isEditing ? "完成编辑" : "✎ 手改"}</button>
+          </div>
+        </div>
+        <div class="nl4-muted" style="font-size:11px;margin:3px 0">${esc(def.help)}</div>
+        ${aiNote ? `<div class="nl4-ws-ai-note">AI 说明：${esc(aiNote)}</div>` : ""}
+        ${!compact && !isEditing ? diffLinesHtml : ""}
+        ${
+          isEditing
+            ? `<textarea class="nl4-textarea nl4-ws-slot-ta" data-ws-slot-edit="${esc(slotId)}" rows="4" maxlength="${def.maxChars + 40}" placeholder="留空表示恢复出厂默认">${esc(curText)}</textarea>`
+            : ""
+        }
+        <div id="nl4-ws-lint-${esc(slotId)}">${overridden || isEditing ? renderWsSlotLintHtml(slotId, draft) : ""}</div>
+      </div>`;
+    };
+
+    const fuseBannerHtml =
+      wsLastFuseResult?.ok &&
+      (wsLastFuseResult.droppedKeys?.length || wsLastFuseResult.warnings?.length || wsLastFuseResult.lintWarnings?.length)
+        ? `<div class="nl4-ws-changes-card" style="margin-bottom:8px">
+            <b style="font-size:12px">📋 本次融写检查摘要</b>
+            <div class="nl4-muted" style="font-size:11.5px;margin-top:3px">已更新 ${wsLastFuseResult.updatedSlotIds?.length || 0} 个槽位${wsLastFuseResult.droppedKeys?.length ? ` · 已自动丢弃越权字段 ${esc(wsLastFuseResult.droppedKeys.join("、"))}` : ""}。</div>
+            ${(wsLastFuseResult.warnings || []).map((w) => `<div style="font-size:11.5px;margin-top:2px;color:var(--nl4-warn,#e5a857)">⚠️ ${esc(w)}</div>`).join("")}
+          </div>`
+        : "";
+
+    const assembly = engine.getWorkshopPromptAssemblyPreview
+      ? engine.getWorkshopPromptAssemblyPreview(draft)
+      : { sections: [] };
+
+    const viewAHtml = `
+      <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
+        <span class="nl4-muted" style="font-size:11.5px">默认只展开改过的槽位（${modifiedIds.length} 项）</span>
+        <div class="nl4-seg-group" role="group" aria-label="对比基准">
+          <button type="button" class="nl4-seg-btn ${wsDiffMode === "prev" ? "active" : ""}" data-act="ws-diff-mode" data-val="prev">对比上一版</button>
+          <button type="button" class="nl4-seg-btn ${wsDiffMode === "default" ? "active" : ""}" data-act="ws-diff-mode" data-val="default">对比出厂默认</button>
+        </div>
+      </div>
+      ${fuseBannerHtml}
+      <div class="nl4-ws-sections">
+        ${
+          modifiedIds.length
+            ? modifiedIds.map((id) => renderSlotCard(id)).join("")
+            : `<div class="nl4-muted" style="font-size:12px;padding:8px;text-align:center">当前没有任何改动，等同于出厂默认模式。可以回第 2 步叠偏好，或展开下方未改动项手改。</div>`
+        }
+      </div>
+      ${
+        untouchedIds.length
+          ? `<details class="nl4-ws-untouched" data-details-id="ws-untouched-slots" ${persistedOpenDetails.has("ws-untouched-slots") ? "open" : ""}>
+              <summary>未改动的 ${untouchedIds.length} 项（点此展开查看或手改）</summary>
+              <div class="nl4-ws-sections" style="margin-top:8px">
+                ${untouchedIds.map((id) => renderSlotCard(id, { compact: true })).join("")}
+              </div>
+            </details>`
+          : ""
+      }
+      <details class="nl4-ws-untouched" data-details-id="ws-tags-box" ${persistedOpenDetails.has("ws-tags-box") ? "open" : ""}>
+        <summary>角色私心快捷标签（选填）</summary>
+        <div style="margin-top:6px">
+          <div class="nl4-muted" style="font-size:11px;margin-bottom:4px">逗号分隔，启用后同步至人物编辑页供一键点选</div>
+          <textarea class="nl4-textarea" id="nl4-ws-tags" rows="2" placeholder="如：嘴硬护短、暗中记账、试探底线、吃醋不直说">${esc((draft.darkSideTags || []).join("、"))}</textarea>
+        </div>
+      </details>`;
+
+    const viewBHtml = `
+      <div class="nl4-muted" style="font-size:11.5px;margin-bottom:8px">灰底表示引擎锁死的骨架规则（不可改）；高亮块为可改槽位，<b>点击任意高亮块可直接跳去手改</b>。</div>
+      <div class="nl4-ws-full-prompt-wrap">
+        ${(assembly.sections || [])
+          .map(
+            (sec) => `<div class="nl4-ws-full-sec">
+              <div class="nl4-ws-full-sec-title">${esc(sec.title)}</div>
+              <div class="nl4-ws-full-prompt-box">${(sec.segments || [])
+                .map((seg) =>
+                  seg.kind === "slot"
+                    ? seg.locked
+                      ? `<span class="nl4-ws-slot-span is-locked" title="🔒 ${esc(seg.lockReason || "联动包红线锁定")}">${esc(seg.text)}</span>`
+                      : `<span class="nl4-ws-slot-span ${seg.overridden ? "is-overridden" : ""}" data-act="ws-jump-slot" data-slot="${esc(seg.slotId)}" title="点击编辑「${esc(seg.label)}」槽位">${esc(seg.text)}</span>`
+                    : `<span class="nl4-ws-skel-span" title="🔒 骨架锁定">${esc(seg.text)}</span>`
+                )
+                .join("")}</div>
+            </div>`
+          )
+          .join("")}
+      </div>`;
+
+    return `<div class="nl4-ws-step-body">
+      <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
+        <div class="nl4-seg-group" role="group" aria-label="检查视图">
+          <button type="button" class="nl4-seg-btn ${wsStep4View === "changes" ? "active" : ""}" data-act="ws-step4-view" data-val="changes">📋 改动清单</button>
+          <button type="button" class="nl4-seg-btn ${wsStep4View === "full" ? "active" : ""}" data-act="ws-step4-view" data-val="full">🔎 完整提示词视图</button>
+        </div>
+        <div class="nl4-row-gap" style="flex-wrap:wrap">
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-goto-step" data-step="2">← 继续叠偏好</button>
+          <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-open-history">🕒 修订历史 (${Array.isArray(draft.history) ? draft.history.length : 0})</button>
+        </div>
+      </div>
+      ${wsStep4View === "full" ? viewBHtml : viewAHtml}
+    </div>`;
+  };
+
+  const renderWorkshopTab = (settings, chatState) => {
+    syncWorkshopPreviewContext(chatState);
+    const store = loadWorkshopStore();
+    const ws = engine.getActiveWorkshopStatus?.() || { hasActive: false, activeName: "", autoPaused: false, lastFallback: "" };
+    const curCharName = String(host.chat.getCharacterCardInfo?.()?.name || "").trim();
+    const activePresetId = String(chatState.world?.activePresetId || "");
+    const draft = getWsDraftObj();
+    const isSynced = isWsDraftSyncedWithActive(chatState);
+    const ovCount = countWsOverriddenSlots(draft);
+    const cachedCardDraft = curCharName ? getCardAutoDraft(curCharName) : null;
+    const hasCustomSysPrompt = Boolean(String(settings?.customSystemPrompt || "").trim());
+    const wsFlashCls = Date.now() < wsAppliedFlashUntil ? " is-flash" : "";
+
+    const sortedPresets = [...store.presets].sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+    const versionCardsHtml = sortedPresets.length
+      ? `<div class="nl4-ws-version-grid">${sortedPresets
+          .map((p) => {
+            const isAct = activePresetId === p.id;
+            const isStaged = wsStagedPresetId === p.id;
+            const isRen = wsRenaming && wsRenaming.kind === "preset" && wsRenaming.id === p.id;
+            const capMeta =
+              WORKSHOP_GUIDES.intensities.find((c) => c.id === (p.knobs?.intensityId || normalizeL3IntensityCap(p.knobs?.l3Cap))) ||
+              WORKSHOP_GUIDES.intensities[1];
+            const capLabel = p.knobs?.intensityId === "custom" ? "自定义烈度" : capMeta.label;
+            const genreMeta = WORKSHOP_GUIDES.genres.find((g) => g.id === p.knobs?.genre);
+            const genreLabel = p.knobs?.genre === "custom" ? (p.knobs?.customGenre || "自定义题材") : (genreMeta?.label || "");
+            return `<div class="nl4-ws-ver-card ${isStaged ? "is-staged" : ""} ${isAct ? "is-active" : ""}" ${isRen ? "" : `data-act="ws-stage-preset" data-id="${esc(p.id)}"`}>
+              <div class="nl4-card-head" style="gap:4px">
+                ${
+                  isRen
+                    ? `<input class="nl4-input nl4-ws-rename-in" id="nl4-ws-rename-input" value="${esc(wsRenaming.name)}" maxlength="48">`
+                    : `<b class="nl4-ws-ver-name">${esc(p.name)}</b>`
+                }
+                ${isAct ? '<span class="nl4-badge nl4-badge-scene">● 生效</span>' : ""}
+              </div>
+              <div class="nl4-row-gap" style="flex-wrap:wrap;margin-top:4px;gap:4px">
+                ${genreLabel ? `<span class="nl4-badge">${esc(genreLabel)}</span>` : ""}
+                <span class="nl4-badge">${esc(capLabel)}</span>
+                ${isStaged && (!isAct || wsDraftDirty) ? '<span class="nl4-badge nl4-badge-warn">预览中</span>' : ""}
+              </div>
+              <div class="nl4-muted" style="font-size:10.5px;margin-top:4px">改 ${countWsOverriddenSlots(p)} 项 · ${esc(fmtTime(p.updatedAt))}</div>
+              <div class="nl4-ws-ver-actions">
+                ${
+                  isRen
+                    ? `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-rename-save">保存</button>
+                       <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-rename-cancel">取消</button>`
+                    : `<button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-dup-preset" data-id="${esc(p.id)}">复制</button>
+                       <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-copy-share-id" data-id="${esc(p.id)}">分享码</button>
+                       <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-export-preset" data-id="${esc(p.id)}">导出</button>
+                       <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-rename-start" data-kind="preset" data-id="${esc(p.id)}">改名</button>
+                       <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="ws-del-preset" data-id="${esc(p.id)}">删</button>`
+                }
+              </div>
+            </div>`;
+          })
+          .join("")}</div>`
+      : `<div class="nl4-muted" style="font-size:12px;margin-top:6px">暂无已保存版本。点下方「选底子 → 叠偏好 → AI 融写」调好后保存即可。</div>`;
+
+    const renderPackToggleListHtml = (packId, items = []) => {
+      if (!packId || !Array.isArray(items) || !items.length) return "";
+      return `<div class="nl4-ws-pack-toggles" aria-label="联动包功能开关">
+        ${items
+          .map(
+            (tg) => `<label class="nl4-ws-pack-toggle-row">
+              <input type="checkbox" data-pack-toggle="1" data-pack-id="${esc(packId)}" data-toggle-id="${esc(tg.id)}" data-toggle-label="${esc(tg.label)}" ${tg.enabled ? "checked" : ""}>
+              <span><b>${esc(tg.label)}</b>${tg.desc ? `<span class="nl4-muted" style="display:block;font-size:11px">${esc(tg.desc)}</span>` : ""}</span>
+            </label>`
+          )
+          .join("")}
+      </div>`;
+    };
+
+    const packsHtml = store.packs.length
+      ? `<details class="nl4-ws-untouched" style="margin-top:8px" data-details-id="ws-packs-list" ${persistedOpenDetails.has("ws-packs-list") ? "open" : ""}>
+          <summary>已安装外挂强化包（${store.packs.length}）</summary>
+          <div class="nl4-ws-list" style="margin-top:6px">
+            ${store.packs
+              .map((pk) => {
+                const isRen = wsRenaming && wsRenaming.kind === "pack" && wsRenaming.id === pk.id;
+                const toggleItems = pk.enabled ? (engine.getLoadedPackFeatureToggles?.(pk.id) || []) : [];
+                return `<div class="nl4-ws-item">
+                  <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+                    <div class="nl4-row-gap">
+                      ${isRen ? `<input class="nl4-input nl4-ws-rename-in" id="nl4-ws-rename-input" value="${esc(wsRenaming.name)}" maxlength="60">` : `<b>${esc(pk.name)}</b>`}
+                      <span class="nl4-badge">v${esc(pk.version || "1.0.0")}</span>
+                      ${pk.enabled ? '<span class="nl4-badge nl4-badge-scene">已启用</span>' : '<span class="nl4-badge">已禁用</span>'}
+                    </div>
+                    <div class="nl4-row-gap">
+                      ${
+                        isRen
+                          ? `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-rename-save">保存</button>
+                             <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-rename-cancel">取消</button>`
+                          : `<button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-toggle-pack" data-id="${esc(pk.id)}">${pk.enabled ? "禁用" : "启用"}</button>
+                             <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-rename-start" data-kind="pack" data-id="${esc(pk.id)}">改名</button>
+                             <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="ws-del-pack" data-id="${esc(pk.id)}">删</button>`
+                      }
+                    </div>
+                  </div>
+                  ${toggleItems.length ? renderPackToggleListHtml(pk.id, toggleItems) : ""}
+                </div>`;
+              })
+              .join("")}
+          </div>
+        </details>`
+      : "";
+
+    let stepHtml = "";
+    if (wsStep === 1) stepHtml = renderWsStep1Html(curCharName, store, cachedCardDraft);
+    else if (wsStep === 2) stepHtml = renderWsStep2Html();
+    else if (wsStep === 3) stepHtml = renderWsStep3Html();
+    else stepHtml = renderWsStep4Html(draft);
+
+    const stepDefs = [
+      [1, "1 选底子"],
+      [2, "2 叠偏好"],
+      [3, "3 AI 融写"],
+      [4, "4 检查手改"]
+    ];
+
+    return `
+      <div class="nl4-section nl4-ws-root">
+        <div class="nl4-box nl4-ws-status-bar${wsFlashCls}">
+          <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+            <div style="font-size:12.5px">
+              当前聊天正在生效：<b>${ws.hasActive ? `● 「${esc(ws.activeName)}」` : "● 默认模式"}</b>${ws.dormant ? `（休眠中：${esc(ws.dormantReason)}）` : ""}
+            </div>
+            <div class="nl4-row-gap">
+              ${
+                ws.hasActive
+                  ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-normal-mode">切回默认</button>`
+                  : ws.lastPausedName || ws.overriddenOff
+                    ? `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-restore-mode">恢复「${esc(ws.lastPausedName || ws.name || "专属")}」</button>`
+                    : ""
+              }
+            </div>
+          </div>
+          ${ws.autoPaused ? `<div class="nl4-ws-custom-warn">⚠️ 当前预设已触发托底保护暂停，已临时退回默认。${ws.lastFallback ? `原因：${esc(ws.lastFallback)}` : ""} <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-resume-paused" style="margin-left:6px">恢复启用</button></div>` : ""}
+          ${ws.lastFallback && !ws.autoPaused ? `<div class="nl4-muted" style="font-size:11.5px;color:var(--nl4-warn,#e5a857)">⚠️ ${esc(ws.lastFallback)}</div>` : ""}
+          ${hasCustomSysPrompt ? `<div class="nl4-ws-custom-warn">⚠️ 当前已启用高级自定义系统提示词，主推演槽位暂不生效（群像推演和主对话注入仍生效）。</div>` : ""}
+          ${draft.migratedFromV2 ? `<div class="nl4-ws-auto-hint">ℹ️ 此预设已从旧版自动迁移到 v3 槽位，可到第 2 步点「AI 融写」重新梳理以更贴合新结构。</div>` : ""}
+          ${ws.active && ws.featureToggles?.length ? renderPackToggleListHtml(ws.id, ws.featureToggles) : ""}
+        </div>
+
+        <div class="nl4-box">
+          <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+            <h3 class="nl4-h3">① 我的版本</h3>
+            <div class="nl4-row-gap" style="flex-wrap:wrap">
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-open-import">📥 导入预设/强化包</button>
+              <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-new-preset">＋ 新建</button>
+            </div>
+          </div>
+          <div class="nl4-muted" style="font-size:11px;margin-top:3px">点卡片只载入下方调教台预览，不会改变当前聊天生效设置。</div>
+          ${versionCardsHtml}
+          ${packsHtml}
+        </div>
+
+        <div class="nl4-box nl4-ws-workbench">
+          <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px;margin-bottom:8px">
+            <h3 class="nl4-h3">② 调教台</h3>
+            <span class="nl4-muted" style="font-size:11.5px">预览中：<b>${esc(draft.name || DEFAULT_PRESET_NAME)}</b></span>
+          </div>
+          <div class="nl4-ws-stepper" role="tablist" aria-label="工坊四步流程">
+            ${stepDefs
+              .map(
+                ([num, lbl]) => `<button type="button" class="nl4-ws-step-btn ${wsStep === num ? "active" : ""}" data-act="ws-goto-step" data-step="${num}">${esc(lbl)}</button>`
+              )
+              .join("")}
+          </div>
+          ${stepHtml}
+        </div>
+
+        <details class="nl4-box nl4-ws-guides-box" data-details-id="ws-want-guides" ${persistedOpenDetails.has("ws-want-guides") ? "open" : ""}>
+          <summary class="nl4-h3" style="cursor:pointer">③ 我想要…（离线指南 · 0 Token）</summary>
+          <div class="nl4-ws-guides-grid">
+            ${WORKSHOP_WANT_GUIDES.map(
+              (g) => `<div class="nl4-ws-guide-card">
+                <b style="font-size:12px">${esc(g.title)}</b>
+                <div class="nl4-muted" style="font-size:11.5px;line-height:1.45;margin:4px 0 6px">${esc(g.summary)}</div>
+                <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-guide-go" data-guide="${esc(g.id)}">${esc(g.btnLabel)} →</button>
+              </div>`
+            ).join("")}
+          </div>
+        </details>
+
+        <div class="nl4-ws-sticky-bar">
+          <div class="nl4-ws-sticky-info">
+            <div style="font-size:12px">草稿：<b id="nl4-ws-sticky-name">${esc(draft.name || DEFAULT_PRESET_NAME)}</b></div>
+            <div class="nl4-muted" style="font-size:11px" id="nl4-ws-sticky-meta">${wsDraftDirty ? "未保存改动" : isSynced ? "已与当前聊天同步" : "预览中（未生效）"} · 已改 ${ovCount} 个槽位</div>
+          </div>
+          <div class="nl4-ws-sticky-actions">
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-save-only">保存版本</button>
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-revert-preview">还原</button>
+            <button type="button" id="nl4-ws-confirm-btn" class="nl4-btn nl4-btn-sm nl4-btn-primary${wsFlashCls}" data-act="ws-open-confirm" ${isSynced && !wsFlashCls ? "disabled" : ""}>${wsFlashCls ? "✅ 已启用" : isSynced ? "当前已生效" : "✅ 确定启用"}</button>
+          </div>
         </div>
       </div>`;
   };
@@ -3440,6 +4863,7 @@ export function mountUi(host, engine) {
     let body = "";
     if (activeTab === "npcs") body = renderNpcsTab(settings, chatState);
     else if (activeTab === "world") body = renderWorldTab(settings, chatState);
+    else if (activeTab === "workshop") body = renderWorkshopTab(settings, chatState);
     else if (activeTab === "api") body = renderApiTab(settings);
     else body = renderSettingsTab(settings);
 
@@ -3452,7 +4876,16 @@ export function mountUi(host, engine) {
       `<div class="nl4-resize" title="拖拽缩放窗口"></div>` +
       renderNoticeHtml() +
       renderUpdateModalHtml() +
-      renderCatchUpModalHtml();
+      renderCatchUpModalHtml() +
+      renderWorkshopSecurityModalHtml() +
+      renderWorkshopImportModalHtml() +
+      renderWorkshopConfirmModalHtml() +
+      renderWorkshopHistoryModalHtml() +
+      renderWikiDrawerHtml();
+
+    if (activeTab === "world") {
+      engine.mountActivePackWidgets?.(panel.querySelector("#nl4-pack-live-widgets"));
+    }
 
     for (const d of panel.querySelectorAll("details[data-details-id]")) {
       const did = d.dataset?.detailsId;
@@ -3915,6 +5348,7 @@ export function mountUi(host, engine) {
       for (const el of box.querySelectorAll("[data-edit]")) {
         const k = el.dataset.edit;
         if (k === "newName") newName = el.value.trim() || oldName;
+        else if (el.type === "checkbox") fields[k] = Boolean(el.checked);
         else fields[k] = el.value;
       }
       const promiseList = [];
@@ -3959,7 +5393,17 @@ export function mountUi(host, engine) {
       if (fields.tier && fields.tier !== prevTier) {
         fields.tierLocked = true;
       }
-      await engine.updateNpc(oldName, fields);
+      const prevBondWasRomantic = isRomanticBondLabel(prevCard?.["关系性质"] || resolveNpcBondKind(prevCard));
+      const nextBondIsNonRomantic =
+        fields["关系性质"] !== undefined &&
+        Boolean(String(fields["关系性质"] || "").trim()) &&
+        !isRomanticBondLabel(fields["关系性质"]);
+      const savedState = await engine.updateNpc(oldName, fields);
+      const romanceReset = Boolean(
+        savedState?._lastRomanceReset ||
+          (prevBondWasRomantic && nextBondIsNonRomantic) ||
+          (fields.nonRomanticLock && !prevCard?.nonRomanticLock)
+      );
       if (nextFacetRaw !== undefined) {
         const cleanFacet = String(nextFacetRaw || "").trim().slice(0, 60);
         const prevPm = normalizePrivateMask(prevCard?.privateMask);
@@ -3972,7 +5416,12 @@ export function mountUi(host, engine) {
       if (newName !== oldName) await engine.renameNpc(oldName, newName);
       selectedNpc = newName;
       editingNpc = null;
-      notify("success", `已保存「${newName}」`);
+      notify(
+        "success",
+        romanceReset
+          ? `已保存「${newName}」（已同步归零浪漫值以防下轮反弹）`
+          : `已保存「${newName}」`
+      );
       render();
       return;
     }
@@ -4254,6 +5703,703 @@ export function mountUi(host, engine) {
       } finally {
         busyText = "";
         render();
+      }
+      return;
+    }
+    if (act === "toggle-wiki") {
+      wsHelpOpen = !wsHelpOpen;
+      render();
+      return;
+    }
+    if (act === "close-wiki") {
+      wsHelpOpen = false;
+      render();
+      return;
+    }
+    if (act === "wiki-jump") {
+      const targetTab = actBtn.dataset.jumpTab || "workshop";
+      wsHelpOpen = false;
+      activeTab = targetTab;
+      editingNpc = null;
+      editingEntry = null;
+      editingDirId = null;
+      peekedSecretNpc = null;
+      render();
+      return;
+    }
+    if (act === "ws-jump-workshop") {
+      activeTab = "workshop";
+      render();
+      return;
+    }
+    if (act === "ws-topbar-clear") {
+      await engine.switchToNormalMode();
+      notify("info", "已切回默认模式", { action: { label: "撤销", act: "ws-restore-mode" } });
+      render();
+      return;
+    }
+    if (act === "ws-normal-mode") {
+      await engine.switchToNormalMode();
+      notify("info", "已切回默认模式（当前聊天生效）", { action: { label: "撤销", act: "ws-restore-mode" } });
+      return;
+    }
+    if (act === "ws-restore-mode") {
+      await engine.restoreWorkshopMode();
+      notify("success", "已恢复工坊模式");
+      return;
+    }
+    if (act === "ws-resume-paused") {
+      await engine.resumeAutoPausedPreset();
+      notify("success", "已恢复预设启用（托底计数已重置）");
+      return;
+    }
+    if (act === "ws-goto-step") {
+      const nextStep = Number(actBtn.dataset.step);
+      if (nextStep >= 1 && nextStep <= 4) {
+        wsStep = nextStep;
+        render();
+      }
+      return;
+    }
+    if (act === "ws-base-default") {
+      wsStagedPresetId = "";
+      wsDraft = normalizeWorkshopPreset({
+        id: "",
+        name: getWsDraftObj().name || "新风格预设",
+        knobs: { l3Cap: "normal", canonMode: "off" },
+        slots: {}
+      });
+      wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+      wsDraftOrigin = "blank";
+      wsDraftDirty = true;
+      wsStep = 2;
+      render();
+      return;
+    }
+    if (act === "ws-base-saved") {
+      wsStep = 2;
+      render();
+      return;
+    }
+    if (act === "ws-detect-card") {
+      await runManualCardIdentify();
+      return;
+    }
+    if (act === "ws-load-card-cache") {
+      const curCharName = String(host.chat.getCharacterCardInfo?.()?.name || "").trim();
+      const cached = curCharName ? getCardAutoDraft(curCharName) : null;
+      if (cached?.profile) {
+        wsCardProfile = { ...cached.profile, canonNames: normalizeCanonNames(cached.profile.canonNames || []) };
+        wsCardProfileMeta = { generatedAt: cached.generatedAt || 0, fromCache: true };
+        wsStep = 1;
+        render();
+        notify("info", "已载入上次识别的卡面档案（尚未生效），核对后点下一步");
+      } else if (cached?.preset) {
+        wsStagedPresetId = "";
+        wsDraft = cloneWsPreset({ ...cached.preset, id: "" });
+        wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+        wsDraftOrigin = "card_cache";
+        wsDraftDirty = true;
+        wsStep = 4;
+        render();
+        notify("info", `已载入上次识别草稿「${cached.preset.name}」（尚未生效）`);
+      }
+      return;
+    }
+    if (act === "ws-profile-del-canon") {
+      const val = String(actBtn.dataset.val || "").trim();
+      if (wsCardProfile && val) {
+        wsCardProfile.canonNames = (wsCardProfile.canonNames || []).filter((n) => n !== val);
+        render();
+      }
+      return;
+    }
+    if (act === "ws-profile-add-canon") {
+      const inp = panel.querySelector("#nl4-ws-prof-canon-add");
+      const val = String(inp?.value || "").trim();
+      if (wsCardProfile && val) {
+        wsCardProfile.canonNames = normalizeCanonNames([...(wsCardProfile.canonNames || []), val]);
+        render();
+      }
+      return;
+    }
+    if (act === "ws-apply-profile-next") {
+      if (wsCardProfile) {
+        const draftNow = getWsDraftObj();
+        draftNow.cardProfile = { ...wsCardProfile, canonNames: normalizeCanonNames(wsCardProfile.canonNames || []) };
+        const validGenre = WORKSHOP_GUIDES.genres.some((g) => g.id === wsCardProfile.genre) ? wsCardProfile.genre : "";
+        wsSelection = {
+          ...wsSelection,
+          genre: validGenre || (wsCardProfile.isFanwork ? "fanwork" : wsSelection.genre),
+          l3Cap: wsCardProfile.suggestedL3Cap ? normalizeL3IntensityCap(wsCardProfile.suggestedL3Cap) : wsSelection.l3Cap,
+          canonMode: wsCardProfile.canonMode === "parallel" ? "parallel" : "off",
+          canonWork: wsCardProfile.work || "",
+          canonNames: normalizeCanonNames(wsCardProfile.canonNames || [])
+        };
+        if (wsCardProfile.intimacyTone === "clean") wsSelection.intimacyLevel = "clean";
+        else if (wsCardProfile.intimacyTone === "adult") wsSelection.intimacyLevel = "adult";
+        else if (wsCardProfile.intimacyTone === "suggestive") wsSelection.intimacyLevel = "suggestive";
+        wsDraft = draftNow;
+        wsDraftDirty = true;
+      }
+      wsStep = 2;
+      render();
+      return;
+    }
+    if (act === "ws-sel-genre") {
+      const val = String(actBtn.dataset.val || "").trim();
+      wsSelection.genre = wsSelection.genre === val ? "" : val;
+      if (wsSelection.genre === "fanwork") wsSelection.canonMode = "parallel";
+      if (wsSelection.genre === "custom" && !wsSelection.customGenre && wsCustomCache.customGenre) {
+        wsSelection.customGenre = wsCustomCache.customGenre;
+      }
+      render();
+      return;
+    }
+    if (act === "ws-sel-l3cap") {
+      const val = String(actBtn.dataset.val || "normal").trim();
+      wsSelection.intensityId = val;
+      if (val === "custom") {
+        wsSelection.l3Cap = wsSelection.customIntensityMildGate ? "mild" : "normal";
+        if (!wsSelection.customIntensity && wsCustomCache.customIntensity) {
+          wsSelection.customIntensity = wsCustomCache.customIntensity;
+        }
+      } else {
+        wsSelection.l3Cap = resolveHardL3Cap(val, "normal");
+      }
+      render();
+      return;
+    }
+    if (act === "ws-sel-tier-tag") {
+      const tier = String(actBtn.dataset.tier || "").trim();
+      const val = String(actBtn.dataset.val || "").trim();
+      if (!tier || !val || !WORKSHOP_GUIDES.eventTiers[tier]) return;
+      const tiers = normalizeEventTiers(wsSelection.eventTiers);
+      const list = tiers[tier].tags;
+      const idx = list.indexOf(val);
+      if (idx >= 0) list.splice(idx, 1);
+      else list.push(val);
+      wsSelection.eventTiers = tiers;
+      render();
+      return;
+    }
+    if (act === "ws-sel-intimacy") {
+      const val = String(actBtn.dataset.val || "suggestive").trim();
+      wsSelection.intimacyLevel = val;
+      if (val === "custom" && !wsSelection.customIntimacy && wsCustomCache.customIntimacy) {
+        wsSelection.customIntimacy = wsCustomCache.customIntimacy;
+      }
+      render();
+      return;
+    }
+    if (act === "ws-sel-scope") {
+      const val = String(actBtn.dataset.val || "foreshadowed").trim();
+      wsSelection.intimacyScope = val;
+      if (val === "custom" && !wsSelection.customScope && wsCustomCache.customScope) {
+        wsSelection.customScope = wsCustomCache.customScope;
+      }
+      render();
+      return;
+    }
+    if (act === "ws-toggle-guide") {
+      const gid = String(actBtn.dataset.guideId || "").trim();
+      if (gid) {
+        if (wsExpandedGuideIds.has(gid)) wsExpandedGuideIds.delete(gid);
+        else wsExpandedGuideIds.add(gid);
+        render();
+      }
+      return;
+    }
+    if (act === "ws-sel-del-canon") {
+      const val = String(actBtn.dataset.val || "").trim();
+      if (val) {
+        wsSelection.canonNames = (wsSelection.canonNames || []).filter((n) => n !== val);
+        render();
+      }
+      return;
+    }
+    if (act === "ws-sel-add-canon") {
+      const inp = panel.querySelector("#nl4-ws-sel-canon-add");
+      const val = String(inp?.value || "").trim();
+      if (val) {
+        wsSelection.canonNames = normalizeCanonNames([...(wsSelection.canonNames || []), val]);
+        render();
+      }
+      return;
+    }
+    if (act === "ws-fuse-run") {
+      await runWorkshopFusion();
+      return;
+    }
+    if (act === "ws-step4-view") {
+      wsStep4View = actBtn.dataset.val === "full" ? "full" : "changes";
+      render();
+      return;
+    }
+    if (act === "ws-diff-mode") {
+      wsDiffMode = actBtn.dataset.val === "default" ? "default" : "prev";
+      render();
+      return;
+    }
+    if (act === "ws-toggle-edit-slot") {
+      const slotId = String(actBtn.dataset.slot || "").trim();
+      const lockedSlots = engine.getActiveWorkshopStatus?.()?.lockedSlots || {};
+      if (slotId && lockedSlots[slotId]) {
+        notify("info", `「${PROMPT_SLOTS[slotId]?.label || slotId}」已由联动包红线锁定，不可修改`);
+        return;
+      }
+      if (slotId && PROMPT_SLOTS[slotId]) {
+        if (wsEditingSlots.has(slotId)) {
+          wsEditingSlots.delete(slotId);
+        } else {
+          wsEditingSlots.add(slotId);
+        }
+        render();
+      }
+      return;
+    }
+    if (act === "ws-jump-slot") {
+      const slotId = String(actBtn.dataset.slot || "").trim();
+      const lockedSlots = engine.getActiveWorkshopStatus?.()?.lockedSlots || {};
+      if (slotId && lockedSlots[slotId]) {
+        notify("info", `「${PROMPT_SLOTS[slotId]?.label || slotId}」已由联动包红线锁定，不可修改`);
+        return;
+      }
+      if (slotId && PROMPT_SLOTS[slotId]) {
+        wsStep4View = "changes";
+        wsEditingSlots.add(slotId);
+        render();
+        panel.querySelector(`textarea[data-ws-slot-edit="${slotId}"]`)?.focus?.();
+      }
+      return;
+    }
+    if (act === "ws-revert-slot") {
+      const slotId = String(actBtn.dataset.slot || "").trim();
+      const lockedSlots = engine.getActiveWorkshopStatus?.()?.lockedSlots || {};
+      if (slotId && lockedSlots[slotId]) {
+        notify("info", `「${PROMPT_SLOTS[slotId]?.label || slotId}」已由联动包红线锁定，不可修改`);
+        return;
+      }
+      if (slotId && PROMPT_SLOTS[slotId]) {
+        const prevSlots = wsDiffMode === "default" ? {} : getPreviousRevisionSlots(getWsDraftObj());
+        wsDraft = revertSingleSlotToPrev(getWsDraftObj(), slotId, wsDiffMode === "default" ? {} : prevSlots);
+        wsDraftDirty = true;
+        render();
+        notify("info", `已撤回「${PROMPT_SLOTS[slotId].label}」槽位改动（仅草稿）`);
+      }
+      return;
+    }
+    if (act === "ws-reset-slot") {
+      const slotId = String(actBtn.dataset.slot || "").trim();
+      const lockedSlots = engine.getActiveWorkshopStatus?.()?.lockedSlots || {};
+      if (slotId && lockedSlots[slotId]) {
+        notify("info", `「${PROMPT_SLOTS[slotId]?.label || slotId}」已由联动包红线锁定，不可修改`);
+        return;
+      }
+      if (slotId && PROMPT_SLOTS[slotId]) {
+        const next = cloneWsPreset(getWsDraftObj());
+        delete next.slots[slotId];
+        wsDraft = normalizeWorkshopPreset(next);
+        wsDraftDirty = true;
+        wsEditingSlots.delete(slotId);
+        render();
+        notify("info", `已恢复「${PROMPT_SLOTS[slotId].label}」为出厂默认（仅草稿）`);
+      }
+      return;
+    }
+    if (act === "ws-new-preset") {
+      wsStagedPresetId = "";
+      wsDraft = normalizeWorkshopPreset({
+        id: "",
+        name: "新风格预设",
+        knobs: { l3Cap: "normal", canonMode: "off" },
+        slots: {}
+      });
+      wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+      wsNote = "";
+      wsDraftOrigin = "blank";
+      wsDraftDirty = true;
+      wsStep = 1;
+      wsLastFuseResult = null;
+      wsEditingSlots = new Set();
+      render();
+      return;
+    }
+    if (act === "ws-stage-preset") {
+      const pid = actBtn.dataset.id || "";
+      const store = loadWorkshopStore();
+      const found = store.presets.find((p) => p.id === pid);
+      if (found) {
+        wsStagedPresetId = found.id;
+        wsDraft = cloneWsPreset(found);
+        wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+        wsDraftOrigin = "saved";
+        wsDraftDirty = false;
+        wsStep = 4;
+        wsStep4View = "changes";
+        wsEditingSlots = new Set();
+        render();
+        const activeId = String(engine.getChatState()?.world?.activePresetId || "");
+        if (activeId !== found.id) {
+          notify("info", `已载入预览「${found.name}」（尚未生效，点击「确定启用」后应用）`);
+        }
+      }
+      return;
+    }
+    if (act === "ws-dup-preset") {
+      const pid = actBtn.dataset.id || "";
+      const found = loadWorkshopStore().presets.find((p) => p.id === pid);
+      if (found) {
+        const copy = upsertWorkshopPreset({ ...cloneWsPreset(found), id: "", name: `${found.name} 副本` });
+        wsStagedPresetId = copy.id;
+        wsDraft = cloneWsPreset(copy);
+        wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+        wsDraftOrigin = "saved";
+        wsDraftDirty = false;
+        wsStep = 4;
+        render();
+        notify("success", `已复制为「${copy.name}」（仅载入预览）`);
+      }
+      return;
+    }
+    if (act === "ws-save-only") {
+      const draftNow = cloneWsPreset(getWsDraftObj());
+      const next = upsertWorkshopPreset(draftNow);
+      wsStagedPresetId = next.id;
+      wsDraft = cloneWsPreset(next);
+      wsDraftOrigin = "saved";
+      wsDraftDirty = false;
+      render();
+      notify("success", `已保存「${next.name}」到我的版本（尚未应用到当前聊天）`);
+      return;
+    }
+    if (act === "ws-revert-preview") {
+      loadBaselineWsDraft(engine.getChatState());
+      wsEditingSlots = new Set();
+      wsLastFuseResult = null;
+      render();
+      notify("info", "已还原工坊预览区，当前聊天配置未改动");
+      return;
+    }
+    if (act === "ws-open-import") {
+      wsImportModalOpen = true;
+      render();
+      return;
+    }
+    if (act === "ws-close-import") {
+      wsImportModalOpen = false;
+      render();
+      return;
+    }
+    if (act === "ws-open-history") {
+      wsHistoryModalOpen = true;
+      render();
+      return;
+    }
+    if (act === "ws-close-history") {
+      wsHistoryModalOpen = false;
+      render();
+      return;
+    }
+    if (act === "ws-restore-rev") {
+      const rev = Number(actBtn.dataset.rev);
+      const next = restorePresetRevision(getWsDraftObj(), rev);
+      if (next) {
+        wsDraft = next;
+        wsDraftDirty = true;
+        wsHistoryModalOpen = false;
+        wsStep = 4;
+        wsStep4View = "changes";
+        wsEditingSlots = new Set();
+        render();
+        notify("info", `已将草稿回退至第 ${rev} 版（尚未生效，点「确定启用」后应用）`);
+      }
+      return;
+    }
+    if (act === "ws-open-confirm") {
+      wsConfirmBindChar = false; // §7.3 default ALWAYS unchecked
+      wsConfirmModalOpen = true;
+      render();
+      return;
+    }
+    if (act === "ws-close-confirm") {
+      wsConfirmModalOpen = false;
+      render();
+      return;
+    }
+    if (act === "ws-confirm-apply") {
+      const current = cloneWsPreset(getWsDraftObj());
+      const store = loadWorkshopStore();
+      const existing = wsStagedPresetId ? store.presets.find((p) => p.id === wsStagedPresetId) : null;
+      const saved = wsDraftDirty || !existing ? upsertWorkshopPreset(current) : existing;
+      const shouldBind = Boolean(wsConfirmBindChar);
+      wsConfirmModalOpen = false;
+      wsConfirmBindChar = false;
+      wsStagedPresetId = saved.id;
+      wsDraft = cloneWsPreset(saved);
+      wsDraftOrigin = "saved";
+      wsDraftDirty = false;
+      await engine.applyChatPreset(saved.id);
+      if (shouldBind) {
+        engine.setCharPresetPreference(true);
+      }
+      await engine.reloadActiveWorkshop();
+      triggerAppliedFlash();
+      notify("success", `已对当前聊天启用「${saved.name}」，从下一轮幕后推演开始生效。`);
+      render();
+      return;
+    }
+    if (act === "ws-deactivate-preset") {
+      await engine.applyChatPreset("");
+      await engine.reloadActiveWorkshop();
+      notify("info", "已停用当前聊天预设，恢复默认模式");
+      render();
+      return;
+    }
+    if (act === "ws-del-preset") {
+      const pid = actBtn.dataset.id || "";
+      deleteWorkshopPreset(pid);
+      if (wsStagedPresetId === pid) wsStagedPresetId = "";
+      if (wsDraft?.id === pid) {
+        wsDraft = null;
+        wsDraftDirty = false;
+      }
+      await engine.reloadActiveWorkshop();
+      notify("info", "已删除预设");
+      return;
+    }
+    if (act === "ws-export-json" || act === "ws-export-preset") {
+      const target =
+        act === "ws-export-preset"
+          ? loadWorkshopStore().presets.find((p) => p.id === actBtn.dataset.id)
+          : getWsDraftObj();
+      if (!target) return;
+      const blob = new Blob([JSON.stringify(target, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${String(target.name || DEFAULT_PRESET_NAME).replace(/[\\/:*?"<>|]+/g, "_")}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify("success", `已导出「${target.name}」.json`);
+      return;
+    }
+    if (act === "ws-copy-share" || act === "ws-copy-share-id") {
+      const target =
+        act === "ws-copy-share-id"
+          ? loadWorkshopStore().presets.find((p) => p.id === actBtn.dataset.id)
+          : getWsDraftObj();
+      if (!target) return;
+      const code = encodeWorkshopShareCode(target);
+      try {
+        await navigator.clipboard?.writeText?.(code);
+        notify("success", `已复制「${target.name}」分享码（STNPCLIFE3:）`);
+      } catch {
+        wsPasteVal = code;
+        wsImportModalOpen = true;
+        render();
+        notify("info", "已将分享码填入导入弹窗，请手动复制");
+      }
+      return;
+    }
+    if (act === "ws-import-paste") {
+      const raw = (panel.querySelector("#nl4-ws-paste")?.value ?? wsPasteVal).trim();
+      const res = decodeWorkshopShareCode(raw);
+      if (!res.ok) return notify("warn", res.error);
+      const saved = upsertWorkshopPreset(res.preset);
+      wsStagedPresetId = saved.id;
+      wsDraft = cloneWsPreset(saved);
+      wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+      wsDraftOrigin = "import";
+      wsDraftDirty = false;
+      wsPasteVal = "";
+      wsImportModalOpen = false;
+      wsStep = 4;
+      wsStep4View = "changes";
+      wsEditingSlots = new Set();
+      render();
+      const warnNote = res.lintWarnings?.length ? `（检查器提醒 ${res.lintWarnings.length} 条）` : "";
+      notify("info", `已导入「${saved.name}」到预览区${warnNote}（尚未生效），请检查后点「确定启用」`);
+      return;
+    }
+    if (act === "ws-fetch-url") {
+      const url = (panel.querySelector("#nl4-ws-url")?.value ?? wsUrlVal).trim();
+      if (!url) return notify("warn", "请先填入下载链接");
+      wsUrlVal = url;
+      busyText = "下载中…";
+      render();
+      try {
+        const res = await fetchWorkshopResource(url);
+        if (!res.ok) return notify("warn", res.error);
+        if (res.isScript) {
+          const idGuess = url.split("/").slice(-2, -1)[0] || `pack_${Date.now().toString(36)}`;
+          wsImportModalOpen = false;
+          wsPendingScript = { name: idGuess, code: res.text, sourceUrl: res.url, originalUrl: url };
+          render();
+          return;
+        }
+        const dec = decodeWorkshopShareCode(res.text);
+        if (!dec.ok) return notify("warn", dec.error);
+        const saved = upsertWorkshopPreset({ ...dec.preset, source: res.url });
+        wsStagedPresetId = saved.id;
+        wsDraft = cloneWsPreset(saved);
+        wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+        wsDraftOrigin = "import";
+        wsDraftDirty = false;
+        wsUrlVal = "";
+        wsImportModalOpen = false;
+        wsStep = 4;
+        wsStep4View = "changes";
+        wsEditingSlots = new Set();
+        notify("info", `已下载导入「${saved.name}」到预览区（尚未生效），请检查后点「确定启用」`);
+      } finally {
+        busyText = "";
+        render();
+      }
+      return;
+    }
+    if (act === "ws-guide-go") {
+      const gid = String(actBtn.dataset.guide || "").trim();
+      const guide = WORKSHOP_WANT_GUIDES.find((g) => g.id === gid);
+      if (!guide) return;
+      const a = guide.action || {};
+      if (a.type === "open_history") {
+        wsHistoryModalOpen = true;
+        render();
+        return;
+      }
+      if (a.type === "open_import") {
+        wsImportModalOpen = true;
+        render();
+        return;
+      }
+      if (a.selection) {
+        const nextSel = { ...wsSelection, ...a.selection };
+        if (a.selection.intensityId) {
+          nextSel.l3Cap = resolveHardL3Cap(a.selection.intensityId, a.selection.l3Cap || "normal");
+        }
+        if (a.selection.eventTiers) {
+          const curTiers = normalizeEventTiers(wsSelection.eventTiers);
+          for (const tk of ["l1", "l2", "l3"]) {
+            const add = a.selection.eventTiers[tk];
+            if (!add) continue;
+            const mergedTags = Array.from(new Set([...curTiers[tk].tags, ...(Array.isArray(add.tags) ? add.tags : [])]));
+            curTiers[tk] = { tags: mergedTags, custom: add.custom ? add.custom : curTiers[tk].custom };
+          }
+          nextSel.eventTiers = curTiers;
+        }
+        wsSelection = nextSel;
+      }
+      if (a.type === "edit_slot" && a.slotId) {
+        const lockedSlots = engine.getActiveWorkshopStatus?.()?.lockedSlots || {};
+        wsStep = 4;
+        wsStep4View = "changes";
+        if (!lockedSlots[a.slotId]) {
+          wsEditingSlots.add(a.slotId);
+        } else {
+          notify("info", `「${PROMPT_SLOTS[a.slotId]?.label || a.slotId}」已由联动包红线锁定，不可修改`);
+        }
+        render();
+        if (!lockedSlots[a.slotId]) {
+          panel.querySelector(`textarea[data-ws-slot-edit="${a.slotId}"]`)?.focus?.();
+        }
+        return;
+      }
+      wsStep = a.step || 2;
+      render();
+      notify("info", `已定位并预选「${guide.title}」（仅调整草稿，未启用）`);
+      return;
+    }
+    if (act === "ws-cancel-script") {
+      wsPendingScript = null;
+      render();
+      return;
+    }
+    if (act === "ws-confirm-script") {
+      const pending = wsPendingScript;
+      wsPendingScript = null;
+      if (!pending) return;
+      const saved = upsertWorkshopPack({
+        id: pending.name,
+        name: pending.name,
+        code: pending.code,
+        sourceUrl: pending.sourceUrl,
+        enabled: true
+      });
+      const reloadRes = await engine.reloadActiveWorkshop();
+      if (reloadRes.errors?.length) {
+        notify("warn", `脚本加载报错：${reloadRes.errors[0].error}`);
+      } else {
+        notify("success", `已安装外挂卡包「${saved.name}」并热生效（免刷新）`);
+      }
+      render();
+      return;
+    }
+    if (act === "ws-toggle-pack") {
+      const pkId = actBtn.dataset.id || "";
+      const hit = loadWorkshopStore().packs.find((p) => p.id === pkId);
+      if (!hit) return;
+      setWorkshopPackEnabled(pkId, !hit.enabled);
+      await engine.reloadActiveWorkshop();
+      notify("info", hit.enabled ? `已禁用「${hit.name}」` : `已启用「${hit.name}」并热加载`);
+      return;
+    }
+    if (act === "ws-del-pack") {
+      deleteWorkshopPack(actBtn.dataset.id || "");
+      await engine.reloadActiveWorkshop();
+      notify("info", "已卸载并移除外挂卡包");
+      return;
+    }
+    if (act === "ws-rename-start") {
+      const kind = actBtn.dataset.kind === "pack" ? "pack" : "preset";
+      const id = actBtn.dataset.id || "";
+      const store = loadWorkshopStore();
+      const hit = (kind === "pack" ? store.packs : store.presets).find((x) => x.id === id);
+      if (hit) {
+        wsRenaming = { kind, id, name: hit.name };
+        render();
+        panel.querySelector("#nl4-ws-rename-input")?.focus?.();
+      }
+      return;
+    }
+    if (act === "ws-rename-cancel") {
+      wsRenaming = null;
+      render();
+      return;
+    }
+    if (act === "ws-rename-save") {
+      const newName = panel.querySelector("#nl4-ws-rename-input")?.value?.trim() || "";
+      if (wsRenaming && newName) {
+        const updated = renameWorkshopItem(wsRenaming.kind, wsRenaming.id, newName);
+        if (updated && wsRenaming.kind === "preset" && wsDraft?.id === updated.id) wsDraft.name = updated.name;
+        await engine.reloadActiveWorkshop();
+        notify("success", `已改名为「${newName}」`);
+      }
+      wsRenaming = null;
+      render();
+      return;
+    }
+    if (act === "pick-rel-chip") {
+      const val = String(actBtn.dataset.val || "").trim();
+      const box = actBtn.closest?.(".nl4-card-editing") || panel;
+      const inp = box?.querySelector?.('input[data-edit="关系性质"]');
+      if (inp && val) {
+        inp.value = val;
+        inp.focus?.();
+      }
+      return;
+    }
+    if (act === "append-dark-tag") {
+      const tag = String(actBtn.dataset.val || "").trim();
+      const box = actBtn.closest?.(".nl4-card-editing") || panel;
+      const ta = box?.querySelector?.('textarea[data-edit="backstageTendencyHint"]');
+      if (ta && tag) {
+        const cur = String(ta.value || "").trim();
+        if (!cur.includes(tag)) {
+          const next = cur ? `${cur}、${tag}` : tag;
+          ta.value = next.slice(0, 120);
+        }
+        ta.focus?.();
       }
       return;
     }
@@ -4829,6 +6975,10 @@ export function mountUi(host, engine) {
         clearTimeout(clearArmTimer);
         clearArmTimer = null;
       }
+      if (wsAppliedFlashTimer) {
+        clearTimeout(wsAppliedFlashTimer);
+        wsAppliedFlashTimer = null;
+      }
       clearArmedUntil = 0;
       await engine.clearCurrentChat();
       selectedNpc = null;
@@ -4843,6 +6993,111 @@ export function mountUi(host, engine) {
   panel.addEventListener("input", (e) => {
     if (e.target.id === "nl4-sys-prompt-edit") {
       e.target.dataset.dirty = "true";
+    }
+    if (e.target.dataset?.wsSlotEdit) {
+      const slotId = e.target.dataset.wsSlotEdit;
+      const lockedSlots = engine.getActiveWorkshopStatus?.()?.lockedSlots || {};
+      if (lockedSlots[slotId]) {
+        notify("info", `「${PROMPT_SLOTS[slotId]?.label || slotId}」已由联动包红线锁定，不可修改`);
+        return;
+      }
+      const def = PROMPT_SLOTS[slotId];
+      if (!def) return;
+      const draft = getWsDraftObj();
+      const val = String(e.target.value ?? "");
+      if (!draft.slots || typeof draft.slots !== "object") draft.slots = {};
+      if (!val.trim() || (def.default && val.trim() === def.default.trim())) {
+        delete draft.slots[slotId];
+      } else {
+        draft.slots[slotId] = val;
+      }
+      wsDraftDirty = true;
+      const cntEl = panel.querySelector(`#nl4-ws-cnt-${slotId}`);
+      if (cntEl) cntEl.textContent = `${val.trim().length}/${def.maxChars} 字`;
+      const lintEl = panel.querySelector(`#nl4-ws-lint-${slotId}`);
+      if (lintEl) lintEl.innerHTML = renderWsSlotLintHtml(slotId, draft);
+      refreshWsStickyLabelsInDom();
+      return;
+    }
+    if (e.target.id === "nl4-ws-name") {
+      getWsDraftObj().name = e.target.value;
+      wsDraftDirty = true;
+      refreshWsStickyLabelsInDom();
+      return;
+    }
+    if (e.target.id === "nl4-ws-note") {
+      wsNote = e.target.value;
+      const sumEl = panel.querySelector("#nl4-ws-fuse-summary-text");
+      if (sumEl) sumEl.textContent = buildWsSummaryParts(wsSelection, wsNote).join("、") || "暂未选择偏好";
+      return;
+    }
+    if (e.target.id === "nl4-ws-custom-genre") {
+      wsSelection.customGenre = e.target.value;
+      wsCustomCache.customGenre = e.target.value;
+      const sumEl = panel.querySelector("#nl4-ws-fuse-summary-text");
+      if (sumEl) sumEl.textContent = buildWsSummaryParts(wsSelection, wsNote).join("、") || "暂未选择偏好";
+      return;
+    }
+    if (e.target.id === "nl4-ws-custom-intensity") {
+      wsSelection.customIntensity = e.target.value;
+      wsCustomCache.customIntensity = e.target.value;
+      const sumEl = panel.querySelector("#nl4-ws-fuse-summary-text");
+      if (sumEl) sumEl.textContent = buildWsSummaryParts(wsSelection, wsNote).join("、") || "暂未选择偏好";
+      return;
+    }
+    if (e.target.id === "nl4-ws-custom-intimacy") {
+      wsSelection.customIntimacy = e.target.value;
+      wsCustomCache.customIntimacy = e.target.value;
+      const sumEl = panel.querySelector("#nl4-ws-fuse-summary-text");
+      if (sumEl) sumEl.textContent = buildWsSummaryParts(wsSelection, wsNote).join("、") || "暂未选择偏好";
+      return;
+    }
+    if (e.target.id === "nl4-ws-custom-scope") {
+      wsSelection.customScope = e.target.value;
+      wsCustomCache.customScope = e.target.value;
+      const sumEl = panel.querySelector("#nl4-ws-fuse-summary-text");
+      if (sumEl) sumEl.textContent = buildWsSummaryParts(wsSelection, wsNote).join("、") || "暂未选择偏好";
+      return;
+    }
+    if (e.target.dataset?.wsTierCustom) {
+      const tk = e.target.dataset.wsTierCustom;
+      if (tk === "l1" || tk === "l2" || tk === "l3") {
+        const tiers = normalizeEventTiers(wsSelection.eventTiers);
+        tiers[tk].custom = String(e.target.value || "").slice(0, 120);
+        wsSelection.eventTiers = tiers;
+        const sumEl = panel.querySelector("#nl4-ws-fuse-summary-text");
+        if (sumEl) sumEl.textContent = buildWsSummaryParts(wsSelection, wsNote).join("、") || "暂未选择偏好";
+      }
+      return;
+    }
+    if (e.target.id === "nl4-ws-tags") {
+      const draft = getWsDraftObj();
+      draft.darkSideTags = String(e.target.value || "").split(/[,，、;\n]+/).map((s) => s.trim()).filter(Boolean).slice(0, 16);
+      wsDraftDirty = true;
+      refreshWsStickyLabelsInDom();
+      return;
+    }
+    if (e.target.id === "nl4-ws-paste") {
+      wsPasteVal = e.target.value;
+      return;
+    }
+    if (e.target.id === "nl4-ws-url") {
+      wsUrlVal = e.target.value;
+      const trustEl = panel.querySelector("#nl4-ws-url-trust");
+      if (trustEl) trustEl.innerHTML = buildWsUrlTrustHtml(wsUrlVal);
+      return;
+    }
+    if (e.target.id === "nl4-ws-sel-work") {
+      wsSelection.canonWork = e.target.value;
+      return;
+    }
+    if (wsCardProfile && e.target.id === "nl4-ws-prof-era") {
+      wsCardProfile.era = e.target.value;
+      return;
+    }
+    if (wsCardProfile && e.target.id === "nl4-ws-prof-work") {
+      wsCardProfile.work = e.target.value;
+      return;
     }
     if (e.target.dataset?.lwFreqSlider != null) {
       const idx = Math.max(0, Math.min(3, Math.round(Number(e.target.value) || 0)));
@@ -5158,6 +7413,86 @@ export function mountUi(host, engine) {
         if (s.customSegments[idx]) s.customSegments[idx].enabled = el.checked;
         return s;
       });
+      return;
+    }
+    if (el.id === "nl4-ws-custom-mild-gate") {
+      wsSelection.customIntensityMildGate = Boolean(el.checked);
+      if (wsSelection.intensityId === "custom") {
+        wsSelection.l3Cap = el.checked ? "mild" : "normal";
+      }
+      render();
+      return;
+    }
+    if (el.dataset?.packToggle === "1") {
+      const pkId = String(el.dataset.packId || "").trim();
+      const tgId = String(el.dataset.toggleId || "").trim();
+      const tgLabel = String(el.dataset.toggleLabel || tgId).trim();
+      const nextOn = Boolean(el.checked);
+      if (pkId && tgId) {
+        await engine.setWorkshopPackFeatureToggle?.(pkId, tgId, nextOn);
+        notify("info", `已${nextOn ? "开启" : "关闭"}联动包功能「${tgLabel}」`);
+        render();
+      }
+      return;
+    }
+    if (el.id === "nl4-ws-confirm-bind") {
+      wsConfirmBindChar = Boolean(el.checked);
+      return;
+    }
+    if (el.id === "nl4-ws-sel-parallel") {
+      wsSelection.canonMode = el.checked ? "parallel" : "off";
+      render();
+      return;
+    }
+    if (wsCardProfile && el.id === "nl4-ws-prof-genre") {
+      wsCardProfile.genre = el.value;
+      return;
+    }
+    if (wsCardProfile && el.id === "nl4-ws-prof-l3") {
+      wsCardProfile.suggestedL3Cap = normalizeL3IntensityCap(el.value);
+      return;
+    }
+    if (wsCardProfile && el.id === "nl4-ws-prof-tone") {
+      wsCardProfile.intimacyTone = el.value;
+      return;
+    }
+    if (wsCardProfile && el.id === "nl4-ws-prof-fanwork") {
+      wsCardProfile.isFanwork = Boolean(el.checked);
+      render();
+      return;
+    }
+    if (wsCardProfile && el.id === "nl4-ws-prof-canonmode") {
+      wsCardProfile.canonMode = el.value === "parallel" ? "parallel" : "original";
+      render();
+      return;
+    }
+    if (el.id === "nl4-ws-file") {
+      const file = el.files?.[0];
+      el.value = "";
+      if (!file) return;
+      const text = await file.text().catch(() => "");
+      if (!text.trim()) return notify("warn", "所选文件内容为空");
+      if (/\.m?js$/i.test(file.name)) {
+        const cleanId = String(file.name).replace(/\.m?js$/i, "").replace(/[^a-zA-Z0-9_-]/g, "_") || `pack_${Date.now().toString(36)}`;
+        wsImportModalOpen = false;
+        wsPendingScript = { name: cleanId, code: text, sourceUrl: `local:${file.name}` };
+        render();
+        return;
+      }
+      const dec = decodeWorkshopShareCode(text);
+      if (!dec.ok) return notify("warn", dec.error);
+      const saved = upsertWorkshopPreset({ ...dec.preset, source: `local:${file.name}` });
+      wsStagedPresetId = saved.id;
+      wsDraft = cloneWsPreset(saved);
+      wsSelection = makeDefaultWsSelection(wsDraft, { preserveCustomCache: true });
+      wsDraftOrigin = "import";
+      wsDraftDirty = false;
+      wsImportModalOpen = false;
+      wsStep = 4;
+      wsStep4View = "changes";
+      wsEditingSlots = new Set();
+      render();
+      notify("info", `已从本地导入「${saved.name}」到预览区（尚未生效），请检查后点「确定启用」`);
     }
   });
 
@@ -5176,6 +7511,7 @@ export function mountUi(host, engine) {
       }
     }
     syncOrbStatus();
+    engine.syncActivePackDom?.();
   };
 
   const onVisibleOrShow = () => {
@@ -5191,9 +7527,11 @@ export function mountUi(host, engine) {
     if (isOpen && (isPanelTextInputFocused() || hasUnsavedPanelDraft())) {
       pendingDeferredRender = true;
       refreshFootAndOrb();
+      engine.syncActivePackDom?.();
       return;
     }
     render();
+    engine.syncActivePackDom?.();
   });
 
   panel.addEventListener("focusout", () => {
@@ -5259,6 +7597,10 @@ export function mountUi(host, engine) {
         clearTimeout(clearArmTimer);
         clearArmTimer = null;
       }
+      if (wsAppliedFlashTimer) {
+        clearTimeout(wsAppliedFlashTimer);
+        wsAppliedFlashTimer = null;
+      }
       while (healTimers.length) {
         clearTimeout(healTimers.pop());
       }
@@ -5267,6 +7609,7 @@ export function mountUi(host, engine) {
       window.removeEventListener("resize", onViewportResize);
       window.removeEventListener("orientationchange", onViewportResize);
       window.visualViewport?.removeEventListener("resize", onViewportResize);
+      engine.unmountAllActivePackDom?.();
       root.remove();
       document.getElementById("nl4-ext-menu-item")?.remove();
       document.getElementById("nl4-st-drawer-box")?.remove();

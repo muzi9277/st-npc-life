@@ -1,4 +1,4 @@
-export const VERSION = "4.6.9";
+export const VERSION = "4.7.0";
 export const PLUGIN_NAME = "NPC Life · 活世界";
 
 // Brand-new independent storage keys (zero collision with legacy Bifa)
@@ -38,6 +38,8 @@ export const EVENT_RADII = ["local", "network", "city"];
 export const EVENT_EXPOSURES = ["covert", "overt", "silent"];
 export const SCENE_PERMEABILITIES = ["sealed", "semi_open", "open"];
 export const DELIVERY_STATES = ["pending", "in_progress", "consumed"];
+export const PACK_OVERRIDE_MODES = ["auto", "off"];
+export const WORKSHOP_STORAGE_KEY = "st_npc_life_workshop_v1";
 export const MAX_INTERACTIONS = 15;
 export const MAX_ARCS = 20;
 export const MAX_RELATIONS = 30;
@@ -126,6 +128,12 @@ export function getEnabledDetailFields(settings) {
 
 export const NPC_STANCES = ["亲密", "友善", "中立", "戒备", "敌对"];
 export const NPC_BOND_KINDS = ["暧昧恋人", "挚友同袍", "师长亲人", "随从部下", "合作同路"];
+export const NPC_REL_POOL_NEGATIVE = ["陌生", "疏离", "忌惮", "厌恶", "敌视", "对抗"];
+export const NPC_REL_POOL_POSITIVE = ["熟人", "兴趣", "亲近感", "友情", "信赖", "挚友", "搭档", "过命交情"];
+export const NPC_REL_POOL_ASYMMETRIC = ["尊敬", "敬畏", "憧憬", "庇护", "怜悯", "愧疚", "师徒情"];
+export const NPC_REL_POOL_DARK = ["依存", "执着", "独占", "病态纠葛"];
+export const NPC_REL_POOL_ROMANTIC = ["恋心", "暧昧", "恋人", "伴侣"];
+export const NPC_REL_QUICK_PICKS = ["熟人", "亲近感", "友情", "信赖", "挚友", "搭档", "尊敬", "师徒情", "疏离", "敌视"];
 export const NPC_INTERACTION_SIGNALS = [
   "亲密升温",
   "并肩相助",
@@ -367,6 +375,8 @@ export function createEmptyChatState() {
         pinnedNpc: "",
         blockedNpcs: [],
         cooldowns: {},
+        cooldownTimes: {},
+        doorRejects: {},
         inSceneStreak: {},
         naturalLeaveDeferUntil: {},
         lastInScene: [],
@@ -385,6 +395,13 @@ export function createEmptyChatState() {
       desireCooldown: 0,
       desireHistory: [],
       worldbookIndex: { hash: "", entities: [], updatedAt: 0 },
+      packOverrideMode: "auto",
+      packData: {},
+      activePresetId: "",
+      lastPresetId: "",
+      workshopAutoPaused: false,
+      workshopFailStreak: 0,
+      workshopLastFallback: "",
       sceneState: {
         mode: "",
         doorLocked: false,
@@ -423,6 +440,9 @@ export function createBlankNpcCard(overrides = {}) {
     privateMask: null,
     backstageTendencyHint: "",
     desireTrackMode: "auto",
+    affiliationTag: "",
+    hostStanding: "",
+    archivedByPack: false,
     "衣物/随身物": "",
     "伤势/体力": "",
     ...overrides

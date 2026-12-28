@@ -405,16 +405,25 @@ function parseChatCompletionResponse(rawText, res, opts = {}) {
   if (!str) {
     if (reasoning.trim()) {
       if (opts.kind === "test") {
-        return { text: '{"ok":true}', truncated: finishReason === "length", reasoningOnly: true };
+        return { text: '{"ok":true}', truncated: finishReason === "length", reasoningOnly: true, finishReason };
       }
-      throw new Error(
+      const rErr = new Error(
         "副 API 仅输出了思考过程（reasoning_content），正文为空——请将最大输出 Token 调至 8192~16384 或关闭模型的深度思考"
       );
+      rErr.finishReason = finishReason;
+      throw rErr;
     }
-    throw new Error("副 API 返回内容为空");
+    const emptyErr = new Error("副 API 返回内容为空");
+    emptyErr.isEmptyReply = true;
+    emptyErr.finishReason = finishReason;
+    throw emptyErr;
   }
-  if (isErrorTextPayload(str)) throw new Error(`接口返回错误: ${str}`);
-  return { text: str, truncated: finishReason === "length", reasoningOnly: false };
+  if (isErrorTextPayload(str)) {
+    const pErr = new Error(`接口返回错误: ${str}`);
+    pErr.finishReason = finishReason;
+    throw pErr;
+  }
+  return { text: str, truncated: finishReason === "length", reasoningOnly: false, finishReason };
 }
 
 async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
@@ -776,7 +785,18 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       route,
       detail: retryUsed > 0 ? `${baseDetail}（失败自动重试 ${retryUsed} 次后成功）` : baseDetail
     });
-    return { ok: true, text, truncated, reasoningOnly, tokens, durationMs, route, retried: retryUsed > 0, retryCount: retryUsed };
+    return {
+      ok: true,
+      text,
+      truncated,
+      reasoningOnly,
+      finishReason: String(result.finishReason || ""),
+      tokens,
+      durationMs,
+      route,
+      retried: retryUsed > 0,
+      retryCount: retryUsed
+    };
   } catch (err) {
     const durationMs = Date.now() - started;
     if (err?.isUserAbort || externalSignal?.aborted) {
@@ -830,7 +850,19 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       route,
       detail: reason
     });
-    return { ok: false, error: reason, tokens, durationMs, route, retried: retryUsed > 0, retryCount: retryUsed };
+    return {
+      ok: false,
+      error: reason,
+      status: Number(err?.status) || 0,
+      isTimeout: Boolean(err?.isTimeout),
+      finishReason: String(err?.finishReason || ""),
+      isEmptyReply: Boolean(err?.isEmptyReply),
+      tokens,
+      durationMs,
+      route,
+      retried: retryUsed > 0,
+      retryCount: retryUsed
+    };
   }
 }
 

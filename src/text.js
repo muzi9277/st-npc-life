@@ -314,9 +314,17 @@ const GENERIC_HTML_TAG_SHELL_RE =
  * Strip ONLY image / image-gen plugin tags, HTML comments, and inline style/script blocks.
  * Never strips inner prose of generic HTML/XML container tags (<details>, <content>, <div>, <p>, <section>, etc.).
  */
-export function stripImageAndPluginMediaTags(rawText) {
+export function stripImageAndPluginMediaTags(rawText, extraCleanPatterns = []) {
   let out = String(rawText || "");
   if (!out) return "";
+  if (Array.isArray(extraCleanPatterns) && extraCleanPatterns.length) {
+    for (const pat of extraCleanPatterns) {
+      if (!(pat instanceof RegExp)) continue;
+      const flags = pat.flags.includes("g") ? pat.flags : `${pat.flags}g`;
+      const re = new RegExp(pat.source, flags);
+      out = out.replace(re, " ");
+    }
+  }
   out = out.replace(HTML_COMMENT_RE, " ").replace(STYLE_SCRIPT_PAIRED_RE, " ");
   for (let i = 0; i < 2; i++) {
     out = out.replace(IMAGE_PLUGIN_PAIRED_RE, " ");
@@ -335,24 +343,24 @@ export function stripImageAndPluginMediaTags(rawText) {
 
 /**
  * Extract normalized pure prose for the (floor, swipeId, cleanedProseHash) idempotency lock.
- * Strips CoT/GM tags, EJS, image/image-gen plugin blocks, and HTML tag shells ONLY —
+ * Strips CoT/GM tags, EJS, optional card-pack system tags, image/image-gen plugin blocks, and HTML tag shells ONLY —
  * preserving all inner prose text inside <details>, <content>, <div>, <p>, etc.
  */
-export function extractProseForIdempotencyHash(rawText) {
+export function extractProseForIdempotencyHash(rawText, opts = {}) {
   const cleaned = cleanReplyText(rawText, 0);
   if (!cleaned) return "";
   let out = stripEjsTemplates(cleaned);
-  out = stripImageAndPluginMediaTags(out);
+  out = stripImageAndPluginMediaTags(out, opts?.extraCleanPatterns || []);
   out = out.replace(GENERIC_HTML_TAG_SHELL_RE, " ");
   return out.replace(/\s+/g, " ").trim();
 }
 
 /**
  * Compute deterministic idempotency hash of pure story prose, invariant under third-party image injections
- * while remaining sensitive to genuine prose edits or Continue expansions.
+ * and optional active card-pack tags, while remaining sensitive to genuine prose edits or Continue expansions.
  */
-export function computeProseIdempotencyHash(rawText) {
-  const prose = extractProseForIdempotencyHash(rawText);
+export function computeProseIdempotencyHash(rawText, opts = {}) {
+  const prose = extractProseForIdempotencyHash(rawText, opts);
   if (!prose || prose === "...") return "";
   return fastHash(prose);
 }

@@ -34,6 +34,7 @@ import {
   scanWorldbookForClocks
 } from "./clocks.js";
 import {
+  ARBITER_TEMPLATE,
   applyArcUpdatesAndEffects,
   applyEchoUpdates,
   applyHabitTendency,
@@ -52,6 +53,7 @@ import {
   formatHighBondOffstageHints,
   formatRecentInteractions,
   formatWorldFlavorBlock,
+  getEffectiveArbiterPrompt,
   isAnimalCompanion,
   isHighBondNpc,
   isRecentlyUserEdited,
@@ -123,7 +125,14 @@ import {
   stripEjsTemplates,
   textMentionsNpc
 } from "./text.js";
-import { ensureRelProfile, normalizeInteractionSignal, reconcileSubApiStance } from "./relationship.js";
+import {
+  ensureRelProfile,
+  isRomanticBondLabel,
+  normalizeInteractionSignal,
+  pickWeakHighBondLabel,
+  reconcileSubApiBondKind,
+  reconcileSubApiStance
+} from "./relationship.js";
 import {
   normalizePrivateMask,
   normalizeRelationalStance,
@@ -132,7 +141,44 @@ import {
   stepPressureAndStance,
   stepPrivateMask
 } from "./maskModulator.js";
-import { findNpcPersonaRef, formatPublicLivingWorldDigest, formatWorldbookEntry, readRelevantWorldbook, syncWorldbook } from "./worldbook.js";
+import {
+  collectAllRelevantBooks,
+  findNpcPersonaRef,
+  formatPublicLivingWorldDigest,
+  formatWorldbookEntry,
+  isLegacyBifaEntry,
+  isOwnWorldbookEntry,
+  readRelevantWorldbook,
+  syncWorldbook
+} from "./worldbook.js";
+import {
+  applyPackFeatureOverrides,
+  getLoadedPacks,
+  getPackCleanPatterns,
+  normalizePackLockedSlots,
+  resolveActivePack,
+  resolvePackFeatureToggles,
+  syncLoadedWorkshopPacks
+} from "./packs/index.js";
+import {
+  applyPackLockedSlotsToPreset,
+  callWithWorkshopGuard,
+  collectAllowedCanonNames,
+  createWorkshopTurnState,
+  detectSoftRefusal,
+  findBlockedCanonMentionInText,
+  getCharPresetBinding,
+  hasSlotOverride,
+  isCanonNpcBlocked,
+  isCoreUpdatePayloadBroken,
+  isPresetGuarded,
+  loadWorkshopStore,
+  renderPromptTemplate,
+  renderPromptTemplateSegments,
+  resolveSlotText,
+  setCharPresetBinding,
+  setWorkshopPackFeatureToggle as saveWorkshopPackFeatureToggle
+} from "./workshop.js";
 import {
   getWorldbookIndexStats,
   isWorldbookIndexing,
@@ -156,14 +202,14 @@ import {
   tickWorldDirections
 } from "./directions.js";
 
-export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状态引擎：让 NPC 在主角视野外也保持真实生活与人际往来。
+const COMPACT_TEMPLATE_CORE = `你是「NPC Life · 活世界」幕后状态引擎：让 NPC 在主角视野外也保持真实生活与人际往来。
 只输出严格 JSON（首字符 {，末字符 }；禁 <think>/<reasoning>/代码围栏/JSON 外文本）。
 
 核心铁律：
 1. 防全知（最高优先）：未在最新正文出场的 NPC 不知正文与【最新用户输入】里的任何事（除非写明传信/转述）。禁洗旧卡亲历，禁将未告知事件写入离场 NPC。
 2. 台上照抄、台下发挥：在场动作/神态/事实严格依【最新回复】，禁脑补未写变化，未变省留旧；离场按人设与活世界自然推进。
-3. 去中心与分寸：优先过本职生计（风平浪静是常态，小事完结就散，不硬编阴谋）；仅有关联/利益者产生交集。评估只看事实与底线，禁廉价洗白「敌对/戒备」，独立非嘴臭；情绪有惯性（真心话放「心事」，外显写「当前状态」）；文风随正文与世界书，非古风禁滑古风/权谋腔。
-4. 全员推进：本轮喂入角色（含离场）必返「当前在做 / 当前状态 / 位置」，禁“静观/等待”空转；幅度匹配时长（非濒死昏迷随时间苏醒）；「位置」写清归属地标禁泛化；核心/常驻「当前目标」禁空/套话；「坐镇幕后」多留守常驻地托话/派人施压；结伴提示时鼓励同行记「幕后交集」。
+3. 去中心与分寸：{{slot:daily_rhythm}}{{slot:psychology}}
+4. 全员推进：本轮喂入角色（含离场）必返「当前在做 / 当前状态 / 位置」，禁“静观/等待”空转；幅度匹配时长（非濒死昏迷随时间苏醒）；「位置」写清归属地标禁泛化；核心/常驻「当前目标」禁空/套话；「坐镇幕后」多留守常驻地托话/派人施压；结伴提示时鼓励同行记「幕后交集」。{{slot:world_tone|line}}{{slot:event_intensity|line}}{{slot:event_flavor|override_line}}{{COMPACT_INTIMACY}}{{slot:canon_guard|line}}
 5. 建档与命名：“你/我”及【最新用户输入】主体为主角，化名入 "主角化名"，禁给主角及化名建卡！仅出场/说话且具名重要角色平铺顶层（中文译名做主名，外文/罗马音与昵称入 "别名"，已有必复用原主名；路人/普通宠物跳过；不会说人话动物伙伴附 "动物伙伴":true）；建档必填「身份锚点」与「活动模式」；情绪波动写「心事」，禁在「身份锚点」加临时括号备注；必返 "在场NPC"（无人 []）。
 6. 字段边界：「当前在做」写动作、「当前状态」写神态；「心事」写感受、「藏起来的打算」写私下行动（失效返 ""）、「当前目标」写中期奔头、「接下来想做」写下一步——四栏禁互抄，未变省略。「未完成事项」只记具名约定，禁编「超时/迟到」；错过改「已作废」写「结果」。仅确认死亡入 "移除NPC"。
 
@@ -186,8 +232,8 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
     "身份锚点": "一句自然中文概括性格底色、常去地与底线，禁+号拼接（新建必填，已有禁改）",
     "活动模式": "坐镇幕后|一线奔走|受制/边缘（建档必填）",
     "对主角立场": "亲密|友善|中立|戒备|敌对",
-    "互动信号": "亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对（仅在场实质互动填1个，否则省略）",
-    "关系性质": "暧昧恋人|挚友同袍|师长亲人|随从部下|合作同路（明确时填）",
+    "互动信号": "亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对（仅在场填1；日常聊天并肩禁亲密升温）",
+    "关系性质": "弱指向(熟人/亲近感/友情/信赖/挚友/搭档/过命交情/尊敬/师徒情/疏离/敌视)；暗面(依存/执着/独占/病态纠葛，需深羁绊+暗面)；恋爱(恋心/暧昧/恋人/伴侣，严卡正文调情越界表白，不分性别)",
     "别名": ["昵称"],
     "动物伙伴": "仅不会说人话动物伙伴填 true",
     "位置": "",
@@ -208,18 +254,25 @@ export const COMPACT_SYSTEM_PROMPT = `你是「NPC Life · 活世界」幕后状
   }
 }`;
 
-export const FULL_SYSTEM_PROMPT = `${COMPACT_SYSTEM_PROMPT}
+export const COMPACT_TEMPLATE = COMPACT_TEMPLATE_CORE.replace("{{COMPACT_INTIMACY}}", "{{slot:intimacy|override_line}}");
+
+export const FULL_TEMPLATE = `${COMPACT_TEMPLATE_CORE.replace("{{COMPACT_INTIMACY}}", "")}
 
 补充细则（完整版）：
-- 私密尺度自洽：角色独处私生活忠于其性格、世界书基调与既有正文尺度；偏清水日常则保持克制，不强插逾矩内容。
+- 私密尺度自洽：{{slot:intimacy}}
 - 反雷同自检：拿本轮「当前在做/位置/当前状态」对照旧卡，勿换近义词原地踏步（✗ 核对账本→继续翻看账本；✓ 核对账本→发现错账收起凭证，准备下楼对质）。
 - 具体名词保护：旧卡具体物品名/人名/地点/约定（如“玩偶”“市二医院”），除非正文明确改换或遗失，必须原样保留，禁泛化为“礼物/某处”。
 - 在场核对补充：切勿把仅在文末状态栏/系统面板/变量块列出、或在回忆对话里提及的离场角色算作在场。`;
 
-export function getEffectiveSystemPrompt(settings) {
+export const COMPACT_SYSTEM_PROMPT = renderPromptTemplate(COMPACT_TEMPLATE, null);
+
+export const FULL_SYSTEM_PROMPT = renderPromptTemplate(FULL_TEMPLATE, null);
+
+export function getEffectiveSystemPrompt(settings, preset = null) {
   const custom = String(settings?.customSystemPrompt || "").trim();
   if (custom) return custom;
-  return settings?.compactPrompt !== false ? COMPACT_SYSTEM_PROMPT : FULL_SYSTEM_PROMPT;
+  const tpl = settings?.compactPrompt !== false ? COMPACT_TEMPLATE : FULL_TEMPLATE;
+  return renderPromptTemplate(tpl, preset);
 }
 
 function renderCustomSegments(segments, position, expand) {
@@ -360,7 +413,7 @@ export function isSameSettledFloorProse(chatState, floorId, swipeId, cleanedPros
 
 export function buildAdaptiveRepliesPayload(
   recentMsgs,
-  { lastProcessedFloor = -1, lastProcessedHash = "", replyCap = 0, tokenSlimMode = true, prevTailChars = 350 } = {}
+  { lastProcessedFloor = -1, lastProcessedHash = "", replyCap = 0, tokenSlimMode = true, prevTailChars = 350, extraCleanPatterns = [] } = {}
 ) {
   if (!Array.isArray(recentMsgs) || !recentMsgs.length) {
     return { repliesText: "", replyCount: 0, adaptiveTrimmed: false };
@@ -379,7 +432,7 @@ export function buildAdaptiveRepliesPayload(
     const prevFloorId = Number(prevMsg?.message_id);
     const prevClean = cleanReplyText(prevMsg?.message || "", 0);
     const prevNarrative = extractNarrativeForPresence(prevClean);
-    const prevHash = computeProseIdempotencyHash(prevMsg?.message || "");
+    const prevHash = computeProseIdempotencyHash(prevMsg?.message || "", { extraCleanPatterns });
     const legacyPrevHash = fastHash(prevNarrative || prevClean);
     const prevAlreadyProcessed =
       Number.isSafeInteger(prevFloorId) &&
@@ -474,11 +527,13 @@ export function buildUpdateMessages({
   dualPotMode = false,
   offstageKnownNames = [],
   pendingDeliveredItems = [],
+  packUpdateAddon = "",
+  preset = null,
   expandMacro
 }) {
   const expand = typeof expandMacro === "function" ? expandMacro : (x) => x;
   const slim = settings.cost?.tokenSlimMode !== false;
-  const sysRule = getEffectiveSystemPrompt(settings);
+  const sysRule = getEffectiveSystemPrompt(settings, preset);
   const segs = settings.customSegments || [];
 
   const staticParts = [];
@@ -698,6 +753,7 @@ export function buildUpdateMessages({
       directiveBlock,
       offstageMustReturnHint,
       `【现有幕后状态卡（全量保留，如附带人设参考为只读请勿回写）】\n${cardsJson}`,
+      packUpdateAddon,
       trailingSysContent ? `【用户附加规则·必须严格遵守】\n${trailingSysContent}` : "",
       "请严格按系统规则输出本轮更新的纯 JSON 对象："
     ]
@@ -963,7 +1019,7 @@ export function mergeUpdateResponse(
   playerName = "",
   inSceneNames = [],
   floorId = -1,
-  { skipDynamicWorldClocks = false, createdHintSeed = "", latestNarrativeText = "", dreamMode = false, gmSnap = null, ignoreNpcNames = null } = {}
+  { skipDynamicWorldClocks = false, createdHintSeed = "", latestNarrativeText = "", dreamMode = false, gmSnap = null, ignoreNpcNames = null, preset = null, allowedCanonSet = null } = {}
 ) {
   if (!parsedData || typeof parsedData !== "object") return { changedNpcs: [], addedNpcs: [] };
   const ignoreSet =
@@ -1053,7 +1109,9 @@ export function mergeUpdateResponse(
       floorId,
       storyTime: chatState.storyTime,
       settings,
-      createdHintSeed
+      createdHintSeed,
+      preset,
+      allowedCanonSet
     });
     worldEventHighlights = Array.isArray(evRes?.highlights) ? evRes.highlights : [];
     desireSettledFromEvents = Boolean(evRes?.desireSettled);
@@ -1181,6 +1239,16 @@ export function mergeUpdateResponse(
 
     if (!existingName) {
       if (dreamMode || !settings.autoTrack) continue;
+      const canonHit = isCanonNpcBlocked(key, val["别名"] ?? val.aliases ?? [], preset, allowedCanonSet);
+      if (canonHit) {
+        recordDiagnostic({
+          kind: "workshop-guard",
+          status: "skipped",
+          tokens: 0,
+          detail: `同人防串戏已拒绝新建档原作角色「${canonHit}」`
+        });
+        continue;
+      }
       const sanitizedIncoming = Object.fromEntries(
         Object.entries(val).filter(([k]) => !DETAIL_STATUS_SET.has(k) || enabledDetailSet.has(k))
       );
@@ -1213,23 +1281,44 @@ export function mergeUpdateResponse(
           settings
         });
       }
+      const normNewSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
+      if (normNewSig) interactionSignals[key] = normNewSig;
+      const newBondProposed = String(val["关系性质"] || val.bondKind || "").trim();
+      if (newBondProposed) {
+        newCard["关系性质"] = "";
+        const bondRes = reconcileSubApiBondKind(newCard, newBondProposed, {
+          interactionSignal: normNewSig,
+          proseText: narrativeForEvidence,
+          npcName: key
+        });
+        if (bondRes.intercepted) {
+          recordDiagnostic({
+            kind: "relation-guard",
+            status: "skipped",
+            tokens: 0,
+            detail: `已拦截「${key}」关系性质「${newBondProposed}」→「${bondRes.label}」（${bondRes.reason}）`
+          });
+        }
+      }
       if (!dreamMode && earlyInSceneSet.has(key)) {
         stepPressureAndStance(newCard, val["处境压力"] ?? val.scenePressure, val["对人姿态"] ?? val.relationalStance);
-        stepPrivateMask(newCard, {
-          settings,
-          visibility: parsedVisibility,
-          tensionSignal: val["张力信号"] ?? val.tensionSignal,
-          boundaryFeedback: val["越界反馈"] ?? val.boundaryFeedback,
-          incomingFacet: val["隐秘暗面"] ?? val.privateFacet,
-          isHighBond: isHighBondNpc(newCard),
-          isAnimal: isAnimalCompanion(newCard),
-          dreamMode
-        });
+        if (!newCard.nonRomanticLock) {
+          stepPrivateMask(newCard, {
+            settings,
+            visibility: parsedVisibility,
+            tensionSignal: val["张力信号"] ?? val.tensionSignal,
+            boundaryFeedback: val["越界反馈"] ?? val.boundaryFeedback,
+            incomingFacet: val["隐秘暗面"] ?? val.privateFacet,
+            isHighBond: isHighBondNpc(newCard),
+            isAnimal: isAnimalCompanion(newCard),
+            dreamMode
+          });
+        } else if (newCard.privateMask) {
+          newCard.privateMask.arousal = 0;
+        }
       }
       addedNpcs.push(key);
       changedNpcs.push(key);
-      const normNewSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
-      if (normNewSig) interactionSignals[key] = normNewSig;
       if (newCard["近期关键事件"]) {
         const addedLines = String(newCard["近期关键事件"])
           .split(/\n+/)
@@ -1282,11 +1371,25 @@ export function mergeUpdateResponse(
         card["活动模式"] = nextActivityMode;
       }
       const dirStanceLocked = !hasDirective && isDirectionStanceLocked(chatState, existingName);
+      const normSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
       const nextBondKind = String(val["关系性质"] || val.bondKind || "").trim();
-      if (NPC_BOND_KINDS.includes(nextBondKind) && !card.bondKindLocked) {
-        const rushedBond = dirStanceLocked && (nextBondKind === "随从部下" || nextBondKind === "暧昧恋人");
+      if (nextBondKind && !card.bondKindLocked) {
+        const rushedBond =
+          dirStanceLocked && (nextBondKind === "随从部下" || isRomanticBondLabel(nextBondKind));
         if (!rushedBond) {
-          card["关系性质"] = nextBondKind;
+          const bondRes = reconcileSubApiBondKind(card, nextBondKind, {
+            interactionSignal: normSig,
+            proseText: narrativeForEvidence,
+            npcName: existingName
+          });
+          if (bondRes.intercepted) {
+            recordDiagnostic({
+              kind: "relation-guard",
+              status: "skipped",
+              tokens: 0,
+              detail: `已拦截「${existingName}」关系性质「${nextBondKind}」→「${bondRes.label}」（${bondRes.reason}）`
+            });
+          }
         }
       }
       if (!card.entityKindLocked) {
@@ -1390,18 +1493,21 @@ export function mergeUpdateResponse(
       }
       if (!dreamMode && isInSceneNpc) {
         stepPressureAndStance(card, val["处境压力"] ?? val.scenePressure, val["对人姿态"] ?? val.relationalStance);
-        stepPrivateMask(card, {
-          settings,
-          visibility: parsedVisibility,
-          tensionSignal: val["张力信号"] ?? val.tensionSignal,
-          boundaryFeedback: val["越界反馈"] ?? val.boundaryFeedback,
-          incomingFacet: val["隐秘暗面"] ?? val.privateFacet,
-          isHighBond: isHighBondNpc(card),
-          isAnimal: isAnimalCompanion(card),
-          dreamMode
-        });
+        if (!card.nonRomanticLock) {
+          stepPrivateMask(card, {
+            settings,
+            visibility: parsedVisibility,
+            tensionSignal: val["张力信号"] ?? val.tensionSignal,
+            boundaryFeedback: val["越界反馈"] ?? val.boundaryFeedback,
+            incomingFacet: val["隐秘暗面"] ?? val.privateFacet,
+            isHighBond: isHighBondNpc(card),
+            isAnimal: isAnimalCompanion(card),
+            dreamMode
+          });
+        } else if (card.privateMask) {
+          card.privateMask.arousal = 0;
+        }
       }
-      const normSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
       if (normSig) interactionSignals[existingName] = normSig;
       changedNpcs.push(existingName);
     }
@@ -1410,7 +1516,15 @@ export function mergeUpdateResponse(
     const card = chatState.npcs[targetName];
     if (!dreamMode && typeof val["传闻"] === "string" && val["传闻"].trim() && !isAnimalCompanion(card)) {
       const rumorTxt = val["传闻"].trim();
-      if (!isRumorLeakingNonCriticalDarkThread(gmSnap, rumorTxt)) {
+      const canonRmHit = findBlockedCanonMentionInText([targetName, rumorTxt], preset, allowedCanonSet);
+      if (canonRmHit) {
+        recordDiagnostic({
+          kind: "workshop-guard",
+          status: "skipped",
+          tokens: 0,
+          detail: `同人防串戏已丢弃传闻（命中未登场原作角色「${canonRmHit}」）`
+        });
+      } else if (!isRumorLeakingNonCriticalDarkThread(gmSnap, rumorTxt)) {
         pushRumor(chatState, {
           originNpc: targetName,
           location: card?.["位置"] || "",
@@ -1449,14 +1563,18 @@ export function mergeUpdateResponse(
       const wCard = chatState.npcs?.[wName];
       if (!wCard || wCard.tracked === false || isDeceased(chatState, wName)) continue;
       stepPressureAndStance(wCard, null, null);
-      stepPrivateMask(wCard, {
-        settings,
-        visibility: parsedVisibility,
-        tensionSignal: "none",
-        isHighBond: isHighBondNpc(wCard),
-        isAnimal: isAnimalCompanion(wCard),
-        dreamMode
-      });
+      if (!wCard.nonRomanticLock) {
+        stepPrivateMask(wCard, {
+          settings,
+          visibility: parsedVisibility,
+          tensionSignal: "none",
+          isHighBond: isHighBondNpc(wCard),
+          isAnimal: isAnimalCompanion(wCard),
+          dreamMode
+        });
+      } else if (wCard.privateMask) {
+        wCard.privateMask.arousal = 0;
+      }
     }
   }
   for (const targetName of changedNpcs) {
@@ -1492,15 +1610,30 @@ export function mergeUpdateResponse(
       const resolvedList = rawParticipants
         .map((n) => findExistingNpcByNameOrAlias(chatState.npcs, n) || String(n || "").trim())
         .filter((n) => n && chatState.npcs[n] && !isDeceased(chatState, n));
+      const rawSummary = rawIx["内容"] || rawIx.summary || "";
+      const rawFallout = rawIx["余波"] || rawIx["结果"] || rawIx.fallout || rawIx.outcome || "";
+      const rawRumor = rawIx["传闻"] || rawIx.rumor || "";
+      const canonIxHit = findBlockedCanonMentionInText(
+        [rawParticipants, rawSummary, rawFallout, rawRumor],
+        preset,
+        allowedCanonSet
+      );
+      if (canonIxHit) {
+        recordDiagnostic({
+          kind: "workshop-guard",
+          status: "skipped",
+          tokens: 0,
+          detail: `同人防串戏已丢弃幕后交集（命中未登场原作角色「${canonIxHit}」）`
+        });
+        continue;
+      }
       const entry = upsertNpcInteraction(chatState, {
         kind: rawIx["类型"] || rawIx.kind || rawIx.type || "",
         npcs: resolvedList,
         location: rawIx["地点"] || rawIx.location || "",
-        summary: rawIx["内容"] || rawIx.summary || "",
-        fallout: rawIx["余波"] || rawIx["结果"] || rawIx.fallout || rawIx.outcome || "",
-        rumor: isRumorLeakingNonCriticalDarkThread(gmSnap, rawIx["传闻"] || rawIx.rumor || "")
-          ? ""
-          : rawIx["传闻"] || rawIx.rumor || "",
+        summary: rawSummary,
+        fallout: rawFallout,
+        rumor: isRumorLeakingNonCriticalDarkThread(gmSnap, rawRumor) ? "" : rawRumor,
         oneWay: Boolean(rawIx["单向"] || rawIx.oneWay),
         awareNpcs: rawIx["知情方"] || rawIx.awareNpcs || null,
         floorId,
@@ -1609,7 +1742,8 @@ export function mergeUpdateResponse(
     overnightSkip,
     inProgressEventIds,
     escalatedToOverpowerIds,
-    desireSettled: desireSettledFromEvents
+    desireSettled: desireSettledFromEvents,
+    newEventsByNpc
   };
 }
 
@@ -1642,6 +1776,7 @@ export function createNpcLifeEngine(host) {
   let lastGenGuardKey = "";
   let runningBeforeGen = null;
   let pendingAmbientHint = null;
+  let pendingEncounterNpc = "";
   let pendingTriggeredEchoIds = [];
   let pendingDeliveredMeta = { floor: -1, items: [] };
   const clearPendingDelivered = () => {
@@ -1734,7 +1869,535 @@ export function createNpcLifeEngine(host) {
     }
   };
 
+  let activeWorkingState = null;
+  let mountedPackId = "";
+  let uiHooks = {
+    togglePanel: null,
+    openPanel: null,
+    isPanelOpen: null,
+    notify: null,
+    getPanelEl: null
+  };
+
+  const buildPackEnvContext = () => {
+    let hostWindow = null;
+    try {
+      if (typeof window !== "undefined") {
+        hostWindow = window.parent && window.parent !== window ? window.parent : window;
+      }
+    } catch {}
+    if (!hostWindow && typeof globalThis !== "undefined") hostWindow = globalThis;
+    const charCardInfo = host.chat.getCharacterCardInfo?.() || null;
+    const bound = host.worldbook.getBoundNames?.() || { primary: null, additional: [] };
+    const chatWb = host.worldbook.getChatWorldbookName?.() || null;
+    const bookNames = [bound?.primary, ...(Array.isArray(bound?.additional) ? bound.additional : []), chatWb].filter(Boolean);
+    return { hostWindow, charName: charCardInfo?.name || "", bookNames };
+  };
+
+  const resolvePackContext = (targetState = chatState) =>
+    resolveActivePack(buildPackEnvContext(), settings, targetState);
+
+  const getActivePresetForState = (targetState = chatState) => {
+    const pid = String(targetState?.world?.activePresetId || "").trim();
+    if (!pid) return null;
+    const store = loadWorkshopStore();
+    return store.presets.find((p) => p.id === pid) || null;
+  };
+
+  const getEffectivePresetWithPackLocks = (targetState = chatState, packRes = null) => {
+    const rawPreset = !targetState?.world?.workshopAutoPaused ? getActivePresetForState(targetState) : null;
+    const effPackRes = packRes || resolvePackContext(targetState);
+    if (effPackRes?.pack && !effPackRes.dormant && effPackRes.lockedSlots && Object.keys(effPackRes.lockedSlots).length > 0) {
+      return applyPackLockedSlotsToPreset(rawPreset, effPackRes.lockedSlots);
+    }
+    return rawPreset;
+  };
+
+  const getLoadedPackFeatureToggles = (packId) => {
+    const targetId = String(packId || "").trim();
+    if (!targetId) return [];
+    const entry = getLoadedPacks().find((e) => e.id === targetId);
+    if (!entry?.pack) return [];
+    const storeMeta = loadWorkshopStore().packs.find((p) => p.id === targetId);
+    return resolvePackFeatureToggles(entry.pack, storeMeta?.featureToggles || entry.featureToggles).items;
+  };
+
+  const setWorkshopPackFeatureToggle = async (packId, toggleId, enabled) => {
+    const updated = saveWorkshopPackFeatureToggle(packId, toggleId, enabled);
+    if (!updated) return null;
+    await reloadActiveWorkshop();
+    return updated.featureToggles || {};
+  };
+
+  const getActiveWorkshopStatus = (targetState = chatState) => {
+    const envCtx = buildPackEnvContext();
+    const packRes = resolveActivePack(envCtx, settings, targetState);
+    const activePresetRaw = getActivePresetForState(targetState);
+    const autoPaused = Boolean(targetState?.world?.workshopAutoPaused);
+    const activePreset = activePresetRaw && !autoPaused ? activePresetRaw : null;
+    const packActive = Boolean(packRes.pack && !packRes.dormant);
+    const packDormant = Boolean(packRes.pack && packRes.dormant);
+    const hasPackDetected = Boolean(packRes.detectedPack);
+    const store = loadWorkshopStore();
+    const lastPresetId = String(targetState?.world?.lastPresetId || "").trim();
+    const lastPresetObj = lastPresetId ? store.presets.find((p) => p.id === lastPresetId) || null : null;
+
+    let kind = "none";
+    if (packActive && activePreset) kind = "both";
+    else if (packActive || packDormant) kind = "pack";
+    else if (activePreset) kind = "preset";
+
+    const packName = packRes.displayName || packRes.detectedPack?.name || packRes.detectedPack?.shortName || "";
+    const activeName =
+      kind === "both"
+        ? `${packName} · ${activePreset.name}`
+        : kind === "pack"
+          ? packName
+          : kind === "preset"
+            ? activePreset.name
+            : "";
+
+    const lastPausedName = packRes.overriddenOff
+      ? packName || lastPresetObj?.name || ""
+      : lastPresetObj?.name || "";
+
+    const darkTags = [];
+    const seenTags = new Set();
+    const pushTags = (arr) => {
+      for (const tg of Array.isArray(arr) ? arr : []) {
+        const c = String(tg || "").trim();
+        if (c && !seenTags.has(c)) {
+          seenTags.add(c);
+          darkTags.push(c);
+        }
+      }
+    };
+    if (packActive && packRes.pack?.darkSideTags) pushTags(packRes.pack.darkSideTags);
+    if (activePreset?.darkSideTags) pushTags(activePreset.darkSideTags);
+
+    return {
+      hasActive: kind !== "none",
+      kind,
+      id: packRes.detectedPack?.id || "",
+      name: packName,
+      shortName: packRes.detectedPack?.shortName || packName,
+      activeName,
+      active: packActive,
+      dormant: packDormant,
+      dormantReason: packRes.detectedPack?.dormantReason || "",
+      overriddenOff: Boolean(packRes.overriddenOff),
+      hasPackDetected,
+      lastPausedName,
+      activePreset,
+      pausedPreset: activePresetRaw && autoPaused ? activePresetRaw : null,
+      autoPaused,
+      failStreak: Number(targetState?.world?.workshopFailStreak) || 0,
+      lastFallback: String(targetState?.world?.workshopLastFallback || "").trim(),
+      darkSideTags: darkTags,
+      lockedSlots: packActive ? (packRes.lockedSlots || {}) : {},
+      featureToggles: packActive ? (packRes.featureToggles?.items || []) : [],
+      featureToggleValues: packActive ? (packRes.featureToggles?.values || {}) : {},
+      snapshot: packRes.snapshot || null
+    };
+  };
+
+  const getActivePackInfo = () => getActiveWorkshopStatus(chatState);
+
+  /**
+   * Read-only full prompt assembly preview for Workshop transparency panel (shows read-only shell + draft overrides).
+   */
+  const getWorkshopPromptAssemblyPreview = (draftPreset = null) => {
+    const packRes = resolvePackContext(chatState);
+    const activeLockedSlots = packRes.pack && !packRes.dormant ? (packRes.lockedSlots || {}) : {};
+    const effDraft = Object.keys(activeLockedSlots).length > 0
+      ? applyPackLockedSlotsToPreset(draftPreset, activeLockedSlots)
+      : draftPreset;
+    const customMain = String(settings?.customSystemPrompt || "").trim();
+    const subApiSystemShell = getEffectiveSystemPrompt(settings, effDraft);
+    const arbiterSystemText = getEffectiveArbiterPrompt(effDraft);
+    const mainStageRuleHeader = `1. 若玩家最新输入含 OOC 指令，无条件优先服从 OOC，本段让路。\n2. ${resolveSlotText("stage_landing", effDraft)}`;
+    const mainSegments = customMain
+      ? [{ kind: "skeleton", text: `[高级自定义系统提示词已启用，主推演槽位暂不生效]\n${customMain}` }]
+      : renderPromptTemplateSegments(settings.compactPrompt !== false ? COMPACT_TEMPLATE : FULL_TEMPLATE, effDraft, { lockedSlots: activeLockedSlots });
+    const arbiterSegments = renderPromptTemplateSegments(ARBITER_TEMPLATE, effDraft, { linePrefix: "   - ", lockedSlots: activeLockedSlots });
+    const stageLockInfo = activeLockedSlots.stage_landing || null;
+    const stageSegments = [
+      { kind: "skeleton", text: "1. 若玩家最新输入含 OOC 指令，无条件优先服从 OOC，本段让路。\n2. " },
+      {
+        kind: "slot",
+        slotId: "stage_landing",
+        label: "暗流落地方式",
+        overridden: hasSlotOverride("stage_landing", effDraft),
+        locked: Boolean(stageLockInfo),
+        lockReason: stageLockInfo ? stageLockInfo.reason : "",
+        text: resolveSlotText("stage_landing", effDraft)
+      }
+    ];
+    const sections = [
+      { id: "main", title: "1) 主推演系统提示词（骨架锁定 + 槽位原地嵌回）", segments: mainSegments },
+      { id: "arbiter", title: "2) 幕后群像推演系统提示词（第二锅 / 群像仲裁）", segments: arbiterSegments },
+      { id: "stage", title: "3) 主对话 Depth 1 演出准则头（OOC 第 1 条锁死为骨架）", segments: stageSegments }
+    ];
+    const fullText = [
+      "=== 1) 主推演系统提示词（骨架锁定 + 槽位原地嵌回） ===",
+      subApiSystemShell,
+      "",
+      "=== 2) 幕后群像推演系统提示词（第二锅 / 群像仲裁） ===",
+      arbiterSystemText,
+      "",
+      "=== 3) 主对话 Depth 1 演出准则头（OOC 第 1 条锁死为骨架） ===",
+      mainStageRuleHeader
+    ].join("\n");
+    return { subApiSystemShell, arbiterSystemText, mainStageRuleHeader, sections, fullText };
+  };
+
+  const getActiveDarkSideTags = () => getActiveWorkshopStatus(chatState).darkSideTags;
+
+  /**
+   * Pure read-only collector for Workshop card auto-drafting (zero state mutation, zero prompt side effects).
+   */
+  const collectCardContextForWorkshop = async () => {
+    const card = host.chat.getCharacterCardInfo?.() || {};
+    const charName = String(card.name || "").trim();
+    const descHead = String(card.description || "").trim().slice(0, 200);
+    let wbNames = [];
+    const coreWbChunks = [];
+    const otherWbChunks = [];
+    try {
+      if (host.worldbook?.isAvailable?.()) {
+        wbNames = await collectAllRelevantBooks(host);
+        for (const bookName of wbNames) {
+          const entries = await host.worldbook.getEntries(bookName);
+          for (const entry of Array.isArray(entries) ? entries : []) {
+            if (!entry || entry.enabled === false || entry.disable === true) continue;
+            if (isOwnWorldbookEntry(entry) || isLegacyBifaEntry(entry)) continue;
+            const content = stripEjsTemplates(entry.content || "").trim();
+            if (!content) continue;
+            const title = String(entry.name || entry.comment || "").trim();
+            const snippet = content.slice(0, 120);
+            const line = title ? `【${title}】${snippet}` : snippet;
+            if (entry.constant === true) coreWbChunks.push(line);
+            else otherWbChunks.push(line);
+          }
+        }
+      }
+    } catch {}
+    // Prioritize constant/core worldbook entries, hard-cap 10 entries & 1000 chars
+    const prioritized = [...coreWbChunks, ...otherWbChunks];
+    const wbChunks = [];
+    let wbTotalLen = 0;
+    for (const line of prioritized) {
+      if (wbChunks.length >= 10 || wbTotalLen >= 1000) break;
+      const cost = line.length + (wbChunks.length ? 1 : 0);
+      if (wbTotalLen + cost <= 1000) {
+        wbChunks.push(line);
+        wbTotalLen += cost;
+      } else {
+        const remain = 1000 - wbTotalLen - (wbChunks.length ? 1 : 0);
+        if (remain >= 20) wbChunks.push(line.slice(0, remain));
+        break;
+      }
+    }
+    const worldbookSummary = wbChunks.join("\n").slice(0, 1000);
+    let recentMessages = [];
+    try {
+      const msgs = host.chat.getMessages?.(0) || [];
+      const rawRecent = msgs
+        .filter((m) => m && !m.is_hidden && String(m.message || "").trim())
+        .slice(-4)
+        .map((m) => `${m.role === "user" ? "玩家" : m.name || "角色"}：${cleanReplyText(m.message, 0).slice(0, 150)}`);
+      let recentLen = 0;
+      for (let i = rawRecent.length - 1; i >= 0; i--) {
+        const line = rawRecent[i];
+        const cost = line.length + (recentMessages.length ? 1 : 0);
+        if (recentLen + cost <= 450) {
+          recentMessages.unshift(line);
+          recentLen += cost;
+        } else if (!recentMessages.length) {
+          recentMessages.unshift(line.slice(0, 450));
+          break;
+        } else {
+          break;
+        }
+      }
+    } catch {}
+    const cardHash = fastHash(`${charName}|${descHead}|${wbNames.join(",")}`);
+    return { charName, card, worldbookSummary, recentMessages, cardHash };
+  };
+
+  const createPackSdk = (packId) => {
+    const cleanDefaultId = String(packId || "").trim();
+    return {
+      getPackData: (id = cleanDefaultId) => {
+        const key = String(id || cleanDefaultId).trim();
+        const stateRef = activeWorkingState || chatState;
+        const val = stateRef?.world?.packData?.[key];
+        return val && typeof val === "object" ? structuredClone(val) : null;
+      },
+      setPackData: (idOrData, maybeData) => {
+        const hasTwo = maybeData !== undefined;
+        const key = String(hasTwo ? idOrData : cleanDefaultId).trim();
+        const nextVal = hasTwo ? maybeData : idOrData;
+        if (!key) return null;
+        const cloned = nextVal && typeof nextVal === "object" ? structuredClone(nextVal) : {};
+        // CRITICAL: Always write into activeWorkingState during onAfterUpdate so persistState never overwrites it!
+        if (activeWorkingState) {
+          if (!activeWorkingState.world) activeWorkingState.world = {};
+          if (!activeWorkingState.world.packData || typeof activeWorkingState.world.packData !== "object") {
+            activeWorkingState.world.packData = {};
+          }
+          activeWorkingState.world.packData[key] = cloned;
+          return structuredClone(cloned);
+        }
+        mutateWorldAndSync((cs) => {
+          if (!cs.world.packData || typeof cs.world.packData !== "object") cs.world.packData = {};
+          cs.world.packData[key] = structuredClone(cloned);
+        }, { syncWb: false }).catch(() => {});
+        return structuredClone(cloned);
+      },
+      getChatState: () => activeWorkingState || chatState,
+      getSettings: () => settings,
+      getEnvContext: () => buildPackEnvContext(),
+      getWorkshopStatus: () => getActiveWorkshopStatus(activeWorkingState || chatState),
+      togglePanel: () => uiHooks.togglePanel?.(),
+      openPanel: (tab = "world") => uiHooks.openPanel?.(tab),
+      isPanelOpen: () => Boolean(uiHooks.isPanelOpen?.()),
+      getPanelEl: () => uiHooks.getPanelEl?.() || null,
+      getCurrentPanelZIndex: () => {
+        const p = uiHooks.getPanelEl?.();
+        if (!p) return 3300;
+        const raw = Number.parseInt(p.style?.zIndex || "3300", 10);
+        return Number.isFinite(raw) ? raw : 3300;
+      },
+      notify: (type, text) => uiHooks.notify?.(type, text),
+      emitChange: () => emitChange(),
+      getFeatureToggles: () => {
+        const entry = getLoadedPacks().find((e) => e.id === cleanDefaultId);
+        if (!entry?.pack) return {};
+        const storeMeta = loadWorkshopStore().packs.find((p) => p.id === cleanDefaultId);
+        return resolvePackFeatureToggles(entry.pack, storeMeta?.featureToggles || entry.featureToggles).values;
+      },
+      isFeatureEnabled: (toggleId, fallback = true) => {
+        const entry = getLoadedPacks().find((e) => e.id === cleanDefaultId);
+        if (!entry?.pack) return Boolean(fallback);
+        const storeMeta = loadWorkshopStore().packs.find((p) => p.id === cleanDefaultId);
+        const vals = resolvePackFeatureToggles(entry.pack, storeMeta?.featureToggles || entry.featureToggles).values;
+        return typeof vals[toggleId] === "boolean" ? vals[toggleId] : Boolean(fallback);
+      },
+      cleanupDom: () => {}
+    };
+  };
+
+  const bindUiHooks = (hooks = {}) => {
+    uiHooks = { ...uiHooks, ...(hooks && typeof hooks === "object" ? hooks : {}) };
+  };
+
+  const syncPackRosterIfActive = (targetState) => {
+    const packRes = resolvePackContext(targetState);
+    if (packRes.pack && !packRes.dormant && packRes.snapshot && typeof packRes.pack.syncHostRosterToState === "function") {
+      packRes.pack.syncHostRosterToState(targetState, packRes.snapshot, {
+        floorId: Number(targetState?.lastProcessedFloor) || -1,
+        featureToggles: packRes.featureToggles?.values || {}
+      });
+    }
+    return packRes;
+  };
+
+  const syncActivePackLifecycle = () => {
+    const packRes = resolvePackContext(chatState);
+    const nextId = packRes.pack && !packRes.dormant ? String(packRes.pack.id || "") : "";
+    if (mountedPackId && mountedPackId !== nextId) {
+      const prevPack = resolveActivePack({ hostWindow: {}, charName: "", bookNames: [] }, settings, { world: {} }).detectedPack;
+      void prevPack;
+      mountedPackId = "";
+    }
+    if (packRes.pack && !packRes.dormant) {
+      if (mountedPackId !== nextId) {
+        try {
+          packRes.pack.onMount?.(createPackSdk(nextId));
+        } catch {}
+        mountedPackId = nextId;
+      } else {
+        try {
+          packRes.pack.onSyncDom?.();
+        } catch {}
+      }
+    }
+    return packRes;
+  };
+
+  const syncActivePackDom = () => {
+    const packRes = resolvePackContext(chatState);
+    if (packRes.pack && !packRes.dormant) {
+      try {
+        packRes.pack.onSyncDom?.();
+      } catch {}
+    }
+  };
+
+  const mountActivePackWidgets = (container) => {
+    if (!container) return;
+    const packRes = resolvePackContext(chatState);
+    if (!packRes.pack || packRes.dormant || typeof packRes.pack.renderLiveWidgets !== "function") {
+      container.innerHTML = "";
+      if (container.style) container.style.display = "none";
+      return;
+    }
+    if (container.style) container.style.display = "";
+    try {
+      packRes.pack.renderLiveWidgets(container, createPackSdk(packRes.pack.id));
+    } catch (err) {
+      console.warn("[NPCLife v4] 渲染外挂卡包挂件失败:", err);
+      container.innerHTML = "";
+    }
+  };
+
+  const unmountAllActivePackDom = () => {
+    const packRes = resolvePackContext(chatState);
+    try {
+      packRes.detectedPack?.onUnmount?.();
+    } catch {}
+    mountedPackId = "";
+  };
+
+  const reloadActiveWorkshop = async ({ applyCharBinding = false } = {}) => {
+    const store = loadWorkshopStore();
+    const prevPackRes = resolvePackContext(chatState);
+    const syncRes = await syncLoadedWorkshopPacks(store.packs, createPackSdk);
+    if (applyCharBinding) {
+      const curCharName = host.chat.getCharacterCardInfo?.()?.name || "";
+      const boundId = curCharName ? getCharPresetBinding(curCharName) : "";
+      if (!chatState.world.activePresetId && boundId && chatState.world.packOverrideMode !== "off" && !chatState.world.workshopAutoPaused) {
+        const boundPreset = store.presets.find((p) => p.id === boundId);
+        if (boundPreset) {
+          chatState.world.activePresetId = boundId;
+          chatState.world.lastPresetId = boundId;
+          chatState = saveChatState(host, chatState);
+          host.toast?.info?.(`已按你的设置为本卡启用「${boundPreset.name}」（可在顶部状态条切回默认）`);
+        }
+      }
+    }
+    // Validate current activePresetId still exists
+    if (chatState.world.activePresetId && !store.presets.some((p) => p.id === chatState.world.activePresetId)) {
+      chatState.world.activePresetId = "";
+    }
+    const nextPackRes = resolvePackContext(chatState);
+    if (prevPackRes.detectedPack && prevPackRes.detectedPack !== nextPackRes.pack) {
+      try {
+        prevPackRes.detectedPack.onUnmount?.();
+      } catch {}
+      mountedPackId = "";
+    }
+    syncPackRosterIfActive(chatState);
+    syncActivePackLifecycle();
+    await refreshPromptInjections();
+    emitChange();
+    return {
+      loadedCount: syncRes.loadedCount,
+      errors: syncRes.errors,
+      status: getActiveWorkshopStatus(chatState)
+    };
+  };
+
+  const applyChatPreset = async (presetId = "") => {
+    const cleanId = String(presetId || "").trim();
+    await mutateWorldAndSync((cs) => {
+      if (cleanId) {
+        cs.world.activePresetId = cleanId;
+        cs.world.lastPresetId = cleanId;
+        cs.world.workshopAutoPaused = false;
+        cs.world.workshopFailStreak = 0;
+        cs.world.workshopLastFallback = "";
+      } else {
+        if (cs.world.activePresetId) cs.world.lastPresetId = cs.world.activePresetId;
+        cs.world.activePresetId = "";
+        cs.world.workshopAutoPaused = false;
+        cs.world.workshopFailStreak = 0;
+        cs.world.workshopLastFallback = "";
+      }
+    }, { syncWb: false });
+    return getActiveWorkshopStatus(chatState);
+  };
+
+  const setCharPresetPreference = (bind) => {
+    const curCharName = host.chat.getCharacterCardInfo?.()?.name || "";
+    if (!curCharName) return "";
+    const targetId = bind ? String(chatState.world?.activePresetId || "") : "";
+    const saved = setCharPresetBinding(curCharName, targetId);
+    emitChange();
+    return saved;
+  };
+
+  const resumeAutoPausedPreset = async () => {
+    await mutateWorldAndSync((cs) => {
+      cs.world.workshopAutoPaused = false;
+      cs.world.workshopFailStreak = 0;
+      cs.world.workshopLastFallback = "";
+    }, { syncWb: false });
+    return getActiveWorkshopStatus(chatState);
+  };
+
+  const switchToNormalMode = async () => {
+    const prevPackRes = resolvePackContext(chatState);
+    await mutateWorldAndSync((cs) => {
+      if (cs.world.activePresetId) cs.world.lastPresetId = cs.world.activePresetId;
+      cs.world.activePresetId = "";
+      cs.world.workshopAutoPaused = false;
+      cs.world.workshopFailStreak = 0;
+      cs.world.workshopLastFallback = "";
+      if (prevPackRes.detectedPack) cs.world.packOverrideMode = "off";
+    }, { syncWb: true });
+    try {
+      prevPackRes.detectedPack?.onUnmount?.();
+    } catch {}
+    mountedPackId = "";
+    emitChange();
+    return getActiveWorkshopStatus(chatState);
+  };
+
+  const restoreWorkshopMode = async () => {
+    await mutateWorldAndSync((cs) => {
+      cs.world.packOverrideMode = "auto";
+      if (cs.world.lastPresetId) {
+        const store = loadWorkshopStore();
+        if (store.presets.some((p) => p.id === cs.world.lastPresetId)) {
+          cs.world.activePresetId = cs.world.lastPresetId;
+        }
+      }
+      cs.world.workshopAutoPaused = false;
+      cs.world.workshopFailStreak = 0;
+      cs.world.workshopLastFallback = "";
+      syncPackRosterIfActive(cs);
+    }, { syncWb: true });
+    syncActivePackLifecycle();
+    emitChange();
+    return getActiveWorkshopStatus(chatState);
+  };
+
+  const getActivePackCleanPatterns = () => {
+    const res = resolvePackContext(chatState);
+    return getPackCleanPatterns(res.pack);
+  };
+
+  const isPackDormant = () => {
+    const res = resolvePackContext(chatState);
+    return Boolean(res.pack && res.dormant);
+  };
+
+  const setPackOverrideMode = async (mode = "auto") => {
+    const cleanMode = String(mode || "").trim().toLowerCase() === "off" ? "off" : "auto";
+    if (cleanMode === "off") return await switchToNormalMode();
+    return await restoreWorkshopMode();
+  };
+
   const reloadForCurrentChat = () => {
+    const prevPackRes = resolvePackContext(chatState);
+    if (prevPackRes.detectedPack) {
+      try {
+        prevPackRes.detectedPack.onUnmount?.();
+      } catch {}
+      mountedPackId = "";
+    }
     bumpChatEpoch();
     abortCurrentUpdate();
     latestWorldPulse = null;
@@ -1742,9 +2405,12 @@ export function createNpcLifeEngine(host) {
     lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
+    pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
     clearPendingDelivered();
     chatState = loadChatState(host);
+    syncPackRosterIfActive(chatState);
+    syncActivePackLifecycle();
     emitChange();
     return chatState;
   };
@@ -1794,47 +2460,55 @@ export function createNpcLifeEngine(host) {
     trackPendingAmbient = false
   } = {}) => {
     const { includeNpcTable, depth, wbActive } = computeNativeInjOpts();
-    const stageEnabled = settings.livingWorld?.enabled !== false && settings.livingWorld?.stageInjectEnabled !== false;
-    const stageDepth = settings.livingWorld?.stageInjectDepth ?? 1;
-    if (!settings.enabled) {
+    const packRes = resolvePackContext(chatState);
+    const effSettings = applyPackFeatureOverrides(settings, packRes.pack, packRes.featureToggles?.values);
+    const stageEnabled = effSettings.livingWorld?.enabled !== false && effSettings.livingWorld?.stageInjectEnabled !== false;
+    const stageDepth = effSettings.livingWorld?.stageInjectDepth ?? 1;
+    if (!settings.enabled || (packRes.pack && packRes.dormant)) {
       if (trackPendingAmbient) {
         pendingAmbientHint = null;
+        pendingEncounterNpc = "";
         pendingTriggeredEchoIds = [];
         clearPendingDelivered();
         pendingStageTrack = null;
       }
       await host.prompt.setInjection("", depth);
       await host.prompt.setStageInjection?.("", stageDepth);
-      return { parallelText: "", stageText: "" };
+      return { parallelText: "", stageText: "", dormant: Boolean(packRes.pack && packRes.dormant) };
     }
     const currentFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
     const playerName = host.chat.getPlayerInfo?.().name || "";
-    const stageRole = settings.livingWorld?.stageInjectRole === "user" ? "user" : "system";
+    const stageRole = effSettings.livingWorld?.stageInjectRole === "user" ? "user" : "system";
     const gmYield = evaluateGmYield(resolveActiveGmSnap());
+    const activePreset = getEffectivePresetWithPackLocks(chatState, packRes);
     const stageRes = stageEnabled
-      ? buildStagePromptInjectionDetailed(chatState, settings, {
+      ? buildStagePromptInjectionDetailed(chatState, effSettings, {
           recentReply: recentText,
           latestUserText,
           currentFloor,
           playerName,
           isContinue,
-          gmYield
+          gmYield,
+          preset: activePreset
         })
       : { text: "", ambientHint: null, triggeredEchoIds: [], dedup: null };
     const stageText = stageRes.text;
     let fallbackPendingItems = [];
-    const parallelText = buildMainPromptInjection(chatState, settings, recentText, {
+    const parallelText = buildMainPromptInjection(chatState, effSettings, recentText, {
       includeNpcTable,
       splitStage: stageEnabled,
       currentFloor,
       latestUserText,
       gmYield,
+      preset: activePreset,
       stageDedup: stageRes.dedup || null,
-      worldbookHasPublicDigest: wbActive && settings.worldbook?.syncLivingWorldPublic === true,
+      worldbookHasPublicDigest: wbActive && effSettings.worldbook?.syncLivingWorldPublic === true,
+      packOverrides: effSettings._packOverrides || null,
       onPendingDelivered: !stageEnabled ? (items) => { fallbackPendingItems = Array.isArray(items) ? items : []; } : null
     });
     if (trackPendingAmbient) {
       pendingAmbientHint = stageRes.ambientHint ? { ...stageRes.ambientHint, floor: currentFloor } : null;
+      pendingEncounterNpc = stageRes.encounter?.npc ? String(stageRes.encounter.npc).trim() : "";
       pendingTriggeredEchoIds = Array.isArray(stageRes.triggeredEchoIds) ? stageRes.triggeredEchoIds : [];
       const activeDelivered = stageEnabled
         ? Array.isArray(stageRes.pendingDeliveredItems) ? [...stageRes.pendingDeliveredItems] : []
@@ -1879,11 +2553,17 @@ export function createNpcLifeEngine(host) {
     const curFloor = Math.max(0, host.chat.lastMessageId?.() ?? 0);
     if (shouldSyncWb) {
       try {
-        const focusNames = resolveMainTableFocusNames(chatState, settings, recent, {
+        const packRes = resolvePackContext(chatState);
+        const effWbSettings = applyPackFeatureOverrides(settings, packRes.pack, packRes.featureToggles?.values);
+        const focusNames = resolveMainTableFocusNames(chatState, effWbSettings, recent, {
           latestUserText,
           currentFloor: curFloor
         });
-        await syncWorldbook(host, chatState, settings, { focusNames, currentFloor: curFloor });
+        await syncWorldbook(host, chatState, effWbSettings, {
+          focusNames,
+          currentFloor: curFloor,
+          packOverrides: effWbSettings._packOverrides || null
+        });
       } catch (err) {
         console.warn("[NPCLife v4] 同步世界书失败:", err);
       }
@@ -2038,21 +2718,51 @@ export function createNpcLifeEngine(host) {
 
   const MANUAL_EDIT_TRACK_FIELDS = [
     "playerDirective", "aliases", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
-    "当前状态", "位置", "对主角立场", "关系性质", "未完成事项", "主观小记", "身份锚点", "habits",
+    "当前状态", "位置", "对主角立场", "关系性质", "nonRomanticLock", "未完成事项", "主观小记", "身份锚点", "habits",
     "scenePressure", "relationalStance", "privateMask", "backstageTendencyHint", "desireTrackMode"
   ];
   const applyUpdateNpcToState = (targetState, name, fields, editFloorOverride = null) => {
     const prev = targetState?.npcs?.[name];
-    if (!prev) return { changedKeys: [], switchedToAnimal: false, hasEntityKind: false };
+    if (!prev) return { changedKeys: [], switchedToAnimal: false, hasEntityKind: false, romanceReset: false };
     const nextFields = structuredClone(fields || {});
     if (nextFields["活动模式"] !== undefined && nextFields["活动模式"] !== prev["活动模式"]) {
       nextFields.activityModeLocked = true;
     }
     if (nextFields["关系性质"] !== undefined && nextFields["关系性质"] !== prev["关系性质"]) {
-      nextFields.bondKindLocked = Boolean(nextFields["关系性质"]);
+      nextFields.bondKindLocked = Boolean(String(nextFields["关系性质"] || "").trim());
     }
     if (nextFields.entityKind !== undefined && nextFields.entityKind !== (prev.entityKind || "normal")) {
       nextFields.entityKindLocked = true;
+    }
+
+    // Manual edit anti-rebound: switching romantic -> non-romantic or enabling nonRomanticLock zeroes romance
+    const prevBondLabel = String(prev["关系性质"] || "").trim();
+    const hasBondEdit = nextFields["关系性质"] !== undefined;
+    const nextBondLabel = hasBondEdit ? String(nextFields["关系性质"] || "").trim() : prevBondLabel;
+    const prevWasRomantic = isRomanticBondLabel(prevBondLabel);
+    const nextIsRomantic = isRomanticBondLabel(nextBondLabel);
+    const nextNonRomanticLock =
+      nextFields.nonRomanticLock !== undefined ? Boolean(nextFields.nonRomanticLock) : Boolean(prev.nonRomanticLock);
+    const switchedOutOfRomance = hasBondEdit && prevWasRomantic && Boolean(nextBondLabel) && !nextIsRomantic;
+    let romanceReset = false;
+    if (switchedOutOfRomance || nextNonRomanticLock) {
+      const nextRp = prev.relProfile ? structuredClone(prev.relProfile) : ensureRelProfile(structuredClone(prev));
+      if ((Number(nextRp.romance) || 0) > 0 || (Number(prev.intimateTurns) || 0) > 0 || switchedOutOfRomance) {
+        if ((Number(nextRp.romance) || 0) > 0 || switchedOutOfRomance) romanceReset = true;
+        nextRp.romance = 0;
+        if (Array.isArray(nextRp.evidenceTags)) {
+          nextRp.evidenceTags = nextRp.evidenceTags.filter((t) => t !== "亲密互动" && t !== "亲密升温");
+        }
+        nextFields.relProfile = nextRp;
+        nextFields.intimateTurns = 0;
+      }
+      if (nextNonRomanticLock && isRomanticBondLabel(nextBondLabel)) {
+        nextFields["关系性质"] = pickWeakHighBondLabel({ ...prev, ...nextFields });
+        nextFields.bondKindLocked = true;
+      }
+      if (nextNonRomanticLock && prev.privateMask) {
+        nextFields.privateMask = { ...structuredClone(prev.privateMask), arousal: 0 };
+      }
     }
 
     const changedKeys = [];
@@ -2106,7 +2816,7 @@ export function createNpcLifeEngine(host) {
     if (changedKeys.length > 0) {
       refreshEncounterQueue(targetState, currentlyInScene);
     }
-    return { changedKeys, switchedToAnimal, hasEntityKind: nextFields.entityKind !== undefined };
+    return { changedKeys, switchedToAnimal, hasEntityKind: nextFields.entityKind !== undefined, romanceReset };
   };
 
   const updateNpc = async (name, fields = {}) => {
@@ -2135,7 +2845,9 @@ export function createNpcLifeEngine(host) {
         }
       });
     }
-    return await persistState(null, true);
+    const saved = await persistState(null, true);
+    if (saved && typeof saved === "object") saved._lastRomanceReset = Boolean(res.romanceReset);
+    return saved;
   };
 
   const applyRenameNpcToState = (targetState, oldName, cleanNew) => {
@@ -2226,6 +2938,14 @@ export function createNpcLifeEngine(host) {
         em.cooldowns[cleanNew] = em.cooldowns[oldName];
         delete em.cooldowns[oldName];
       }
+      if (em.cooldownTimes?.[oldName] != null) {
+        em.cooldownTimes[cleanNew] = em.cooldownTimes[oldName];
+        delete em.cooldownTimes[oldName];
+      }
+      if (em.doorRejects?.[oldName] != null) {
+        em.doorRejects[cleanNew] = em.doorRejects[oldName];
+        delete em.doorRejects[oldName];
+      }
       if (em.secretRepeat?.[oldName]) {
         em.secretRepeat[cleanNew] = em.secretRepeat[oldName];
         delete em.secretRepeat[oldName];
@@ -2303,6 +3023,8 @@ export function createNpcLifeEngine(host) {
       if (Array.isArray(em.blockedNpcs)) em.blockedNpcs = em.blockedNpcs.filter((n) => n !== name);
       if (Array.isArray(em.lastInScene)) em.lastInScene = em.lastInScene.filter((n) => n !== name);
       delete em.cooldowns?.[name];
+      delete em.cooldownTimes?.[name];
+      delete em.doorRejects?.[name];
       delete em.secretRepeat?.[name];
       delete em.mindRepeat?.[name];
       delete em.naturalLeaveDeferUntil?.[name];
@@ -2713,6 +3435,7 @@ export function createNpcLifeEngine(host) {
     lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
+    pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
     clearPendingDelivered();
     pendingStageTrack = null;
@@ -2737,6 +3460,7 @@ export function createNpcLifeEngine(host) {
     lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
     pendingAmbientHint = null;
+    pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
     clearPendingDelivered();
     pendingStageTrack = null;
@@ -2755,12 +3479,15 @@ export function createNpcLifeEngine(host) {
     const focusNames = resolveMainTableFocusNames(chatState, settings, recent, { latestUserText, currentFloor });
     const worldbookText = wbActive ? formatWorldbookEntry(chatState, settings, { focusNames, currentFloor }) : "";
     const playerName = host.chat.getPlayerInfo?.().name || "";
+    const pvPackRes = resolvePackContext(chatState);
+    const activePreset = getEffectivePresetWithPackLocks(chatState, pvPackRes);
     const stageRes = stageEnabled
       ? buildStagePromptInjectionDetailed(chatState, settings, {
           recentReply: recent,
           latestUserText,
           currentFloor,
-          playerName
+          playerName,
+          preset: activePreset
         })
       : { text: "", dedup: null };
     const stageInjectionText = stageRes.text;
@@ -2769,6 +3496,7 @@ export function createNpcLifeEngine(host) {
       splitStage: stageEnabled,
       currentFloor,
       latestUserText,
+      preset: activePreset,
       stageDedup: stageRes.dedup || null,
       worldbookHasPublicDigest: wbActive && settings.worldbook?.syncLivingWorldPublic === true
     });
@@ -2896,6 +3624,12 @@ export function createNpcLifeEngine(host) {
 
     const startChatId = host.chat.currentChatId();
     const startEpoch = chatEpoch;
+    const prePackRes = resolvePackContext(chatState);
+    if (prePackRes.pack && prePackRes.dormant) {
+      const msg = `${prePackRes.pack.name || prePackRes.pack.shortName}休眠中：${prePackRes.pack.dormantReason || "等待前置条件完成"}`;
+      return { ok: false, skipped: true, dormant: true, reason: msg };
+    }
+    const packCleanPatterns = getPackCleanPatterns(prePackRes.pack);
 
     runningUpdateForce = Boolean(force);
     const turnAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -2905,6 +3639,7 @@ export function createNpcLifeEngine(host) {
       if (host.chat.currentChatId() === startChatId && chatEpoch === startEpoch) {
         lastUpdateStatus = { state: "aborted", floorId: targetFloor, error: "已手动终止本次更新", at: Date.now() };
         pendingAmbientHint = null;
+        pendingEncounterNpc = "";
         pendingTriggeredEchoIds = [];
         pendingStageTrack = null;
         emitChange();
@@ -2933,7 +3668,7 @@ export function createNpcLifeEngine(host) {
         const isDreamTurn = Boolean(gmReplyMeta.isDreamFloor);
         const latestClean = cleanReplyText(latestMsg.message, 0);
         const narrativeLatest = extractNarrativeForPresence(latestClean);
-        const latestHash = computeProseIdempotencyHash(latestMsg.message);
+        const latestHash = computeProseIdempotencyHash(latestMsg.message, { extraCleanPatterns: packCleanPatterns });
 
         // Non-canon side floors (【IF】 / 【小剧场】 / 【画外】) skip auto-tracking to prevent polluting canon history
         if (!force && gmReplyMeta.isNonCanonSideFloor) {
@@ -3022,7 +3757,8 @@ export function createNpcLifeEngine(host) {
           lastProcessedFloor: workingState.lastProcessedFloor,
           lastProcessedHash: workingState.lastProcessedHash,
           replyCap,
-          tokenSlimMode: settings.cost?.tokenSlimMode !== false
+          tokenSlimMode: settings.cost?.tokenSlimMode !== false,
+          extraCleanPatterns: packCleanPatterns
         });
         const repliesText = adaptivePayload.repliesText;
         const replyCount = adaptivePayload.replyCount;
@@ -3151,14 +3887,64 @@ export function createNpcLifeEngine(host) {
           offstageOnlyNames = trackedNames.filter((n) => !pot1Set.has(n));
         }
 
-        const director = planDirectorDirectives(workingState, settings, {
+        const activePackRes = resolvePackContext(workingState);
+        const packToggleVals = activePackRes.featureToggles?.values || {};
+        const effSettings = applyPackFeatureOverrides(settings, activePackRes.pack, packToggleVals);
+        const packOv = effSettings._packOverrides || null;
+        if (activePackRes.pack && activePackRes.snapshot && typeof activePackRes.pack.syncHostRosterToState === "function") {
+          activePackRes.pack.syncHostRosterToState(workingState, activePackRes.snapshot, {
+            floorId,
+            featureToggles: packToggleVals
+          });
+        }
+        const basePackDirectorAddon =
+          activePackRes.pack && !activePackRes.dormant && typeof activePackRes.pack.buildDirectorPromptAddon === "function"
+            ? activePackRes.pack.buildDirectorPromptAddon(activePackRes.snapshot || {}, { featureToggles: packToggleVals })
+            : "";
+        const rawActivePresetForTurn =
+          !isDreamTurn && !workingState.world?.workshopAutoPaused
+            ? getActivePresetForState(workingState)
+            : null;
+        const activePresetForTurn =
+          !isDreamTurn
+            ? getEffectivePresetWithPackLocks(workingState, activePackRes)
+            : null;
+        const hasWorkshopGuardTarget = isPresetGuarded(rawActivePresetForTurn);
+        const workshopTurnState = createWorkshopTurnState();
+        const allChatMsgsForCanon = hasWorkshopGuardTarget && rawActivePresetForTurn?.knobs?.canonMode === "parallel"
+          ? host.chat.getMessages?.(0) || []
+          : [];
+        const allowedCanonSet = collectAllowedCanonNames(rawActivePresetForTurn, {
+          messages: allChatMsgsForCanon,
+          existingNpcNames: Object.keys(workingState.npcs || {})
+        });
+        const packDirectorAddon = basePackDirectorAddon;
+        const packUpdateAddon =
+          activePackRes.pack && !activePackRes.dormant && typeof activePackRes.pack.buildUpdatePromptAddon === "function"
+            ? activePackRes.pack.buildUpdatePromptAddon(activePackRes.snapshot || {}, { featureToggles: packToggleVals })
+            : "";
+        const director = planDirectorDirectives(workingState, effSettings, {
           inSceneNames,
           currentFloor: floorId,
           prevStoryTime,
           storyTime: latestDate || prevStoryTime,
           narrativeText: narrativeLatest,
-          restrictToNames: coreOnly ? corePreSelection.selectedNames : isDualPot ? pot1Names : willAutoArbiter ? inSceneNames : null
+          restrictToNames: coreOnly ? corePreSelection.selectedNames : isDualPot ? pot1Names : willAutoArbiter ? inSceneNames : null,
+          packDirectorAddon,
+          preset: activePresetForTurn
         });
+        const directorNoPreset = hasWorkshopGuardTarget
+          ? planDirectorDirectives(workingState, effSettings, {
+              inSceneNames,
+              currentFloor: floorId,
+              prevStoryTime,
+              storyTime: latestDate || prevStoryTime,
+              narrativeText: narrativeLatest,
+              restrictToNames: coreOnly ? corePreSelection.selectedNames : isDualPot ? pot1Names : willAutoArbiter ? inSceneNames : null,
+              packDirectorAddon: basePackDirectorAddon,
+              preset: null
+            })
+          : null;
 
         let selection;
         if (coreOnly) {
@@ -3271,7 +4057,7 @@ export function createNpcLifeEngine(host) {
 
         const playerInfo = host.chat.getPlayerInfo();
         const { messages, cardChars } = buildUpdateMessages({
-          settings,
+          settings: effSettings,
           chatState: workingState,
           repliesText,
           replyCount,
@@ -3299,58 +4085,119 @@ export function createNpcLifeEngine(host) {
           dualPotMode: isDualPot,
           offstageKnownNames: offstageOnlyNames,
           pendingDeliveredItems: isDreamTurn ? [] : pendingDeliveredMeta.items,
+          packUpdateAddon,
+          preset: activePresetForTurn,
           expandMacro: host.prompt.expandMacros
         });
 
-        // Call sub-API (JSON parse/truncation retries obey apiRetryCount and turn budget; hard API errors never retry)
+        // Call sub-API through unified `callWithWorkshopGuard` (0 rerun on infra errors, max 1 default rerun per kind!)
         const pot1DiagKind = isDualPot ? "main-onstage" : "update";
         const rawJsonRetry = Number(settings.api?.apiRetryCount);
         const jsonMaxAttempts = 1 + (Number.isFinite(rawJsonRetry) ? Math.max(0, Math.min(3, Math.round(rawJsonRetry))) : 1);
-        let parsed = null;
-        let lastRes = null;
-        let lastParseError = "";
-        for (let attempt = 1; attempt <= jsonMaxAttempts; attempt++) {
-          if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
-          lastRes = await callSubApi(host, settings, messages, {
-            kind: attempt === 1 ? pot1DiagKind : `${pot1DiagKind}-retry`,
-            budget,
-            signal: turnAbortCtrl?.signal || null,
-            bypassBudget: Boolean(bypassBudget),
-            worldbookChars: wbRes.keptChars || wbRes.text.length,
-            cardChars,
-            replyChars: repliesText.length
+        const runPot1ForPreset = async ({ preset: effPreset, isFallback, maxJsonAttempts, diagKindOverride }) => {
+          const effPresetWithLocks =
+            activePackRes.pack && !activePackRes.dormant && activePackRes.lockedSlots && Object.keys(activePackRes.lockedSlots).length > 0
+              ? applyPackLockedSlotsToPreset(effPreset, activePackRes.lockedSlots)
+              : effPreset;
+          const effDir = effPresetWithLocks === activePresetForTurn ? director : (directorNoPreset || director);
+          const built = buildUpdateMessages({
+            settings: effSettings,
+            chatState: workingState,
+            repliesText,
+            replyCount,
+            latestUserText,
+            playerInfo,
+            worldbookText: wbRes.text,
+            scenarioText,
+            currentCards: promptCards,
+            inSceneNames,
+            deferredNames: selection.deferredNames,
+            coreOnly,
+            currentFloor: floorId,
+            directorBlock: effDir.promptBlock,
+            directionBlock: isDreamTurn ? "" : buildDirectionSubApiBlock(workingState),
+            gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
+              npcs: workingState.npcs,
+              activeBatchNames: Object.keys(promptCards),
+              extractedNow: gmReplyMeta.nowLine,
+              extractedCal: gmReplyMeta.calLine,
+              forArbiter: false
+            }),
+            dreamMode: isDreamTurn,
+            skipHighBondNpcs: effDir.arcNpcs || [],
+            arbiterHandlesOffstage: willAutoArbiter,
+            dualPotMode: isDualPot,
+            offstageKnownNames: offstageOnlyNames,
+            pendingDeliveredItems: isDreamTurn ? [] : pendingDeliveredMeta.items,
+            packUpdateAddon,
+            preset: effPresetWithLocks,
+            expandMacro: host.prompt.expandMacros
           });
-          if (lastRes?.aborted || isTurnAborted()) {
-            return restoreCleanStateOnAbort(floorId);
-          }
-          if (!lastRes.ok) break;
-          const rawForParse =
-            settings.prefillJson && !String(lastRes.text || "").trim().startsWith("{")
-              ? `{${lastRes.text}`
-              : lastRes.text;
-          const tryParse = parseJsonRobust(rawForParse);
-          if (tryParse.ok) {
-            parsed = tryParse.data;
-            break;
-          }
-          if (attempt < jsonMaxAttempts) {
-            try {
-              await sleepAbortable(600, turnAbortCtrl?.signal || null);
-            } catch {
-              return restoreCleanStateOnAbort(floorId);
-            }
-          } else {
-            const rawPreview = String(lastRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
-            lastParseError = `${tryParse.error || "JSON 解析失败"}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`;
-            recordDiagnostic({
-              kind: pot1DiagKind,
-              status: "error",
-              tokens: lastRes.tokens,
-              model: settings.api.model,
-              detail: lastParseError
+          const diagLabel = diagKindOverride || pot1DiagKind;
+          const maxTry = maxJsonAttempts || jsonMaxAttempts;
+          let localParsed = null;
+          let localRes = null;
+          let localParseErr = "";
+          for (let attempt = 1; attempt <= maxTry; attempt++) {
+            if (isTurnAborted()) return { aborted: true, parsed: null, lastRes: null, lastParseError: "" };
+            localRes = await callSubApi(host, settings, built.messages, {
+              kind: attempt === 1 ? diagLabel : `${diagLabel}-retry`,
+              budget,
+              signal: turnAbortCtrl?.signal || null,
+              bypassBudget: Boolean(bypassBudget || isFallback || diagLabel === "workshop-fallback"),
+              worldbookChars: wbRes.keptChars || wbRes.text.length,
+              cardChars: built.cardChars,
+              replyChars: repliesText.length
             });
+            if (localRes?.aborted || isTurnAborted()) {
+              return { aborted: true, parsed: null, lastRes: localRes, lastParseError: "" };
+            }
+            if (!localRes.ok) break;
+            const rawForParse =
+              settings.prefillJson && !String(localRes.text || "").trim().startsWith("{")
+                ? `{${localRes.text}`
+                : localRes.text;
+            const tryParse = parseJsonRobust(rawForParse);
+            if (tryParse.ok) {
+              localParsed = tryParse.data;
+              break;
+            }
+            if (!isFallback && detectSoftRefusal(localRes.text || "").refused) {
+              localParseErr = tryParse.error || "软拒答";
+              break;
+            }
+            if (attempt < maxTry) {
+              try {
+                await sleepAbortable(600, turnAbortCtrl?.signal || null);
+              } catch {
+                return { aborted: true, parsed: null, lastRes: localRes, lastParseError: "" };
+              }
+            } else {
+              const rawPreview = String(localRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
+              localParseErr = `${tryParse.error || "JSON 解析失败"}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`;
+              recordDiagnostic({
+                kind: diagLabel,
+                status: "error",
+                tokens: localRes.tokens,
+                model: settings.api.model,
+                detail: localParseErr
+              });
+            }
           }
-        }
+          return { aborted: false, parsed: localParsed, lastRes: localRes, lastParseError: localParseErr };
+        };
+
+        const pot1GuardRes = await callWithWorkshopGuard({
+          kind: "main",
+          preset: activePresetForTurn,
+          turnState: workshopTurnState,
+          isCoreBroken: isCoreUpdatePayloadBroken,
+          runWithPreset: runPot1ForPreset
+        });
+        if (pot1GuardRes.aborted) return restoreCleanStateOnAbort(floorId);
+        let parsed = pot1GuardRes.parsed;
+        let lastRes = pot1GuardRes.lastRes;
+        let lastParseError = pot1GuardRes.lastParseError;
 
         if (lastRes?.aborted || isTurnAborted()) {
           return restoreCleanStateOnAbort(floorId);
@@ -3372,15 +4219,47 @@ export function createNpcLifeEngine(host) {
           return { ok: false, skipped: true, reason: "聊天已切换，已安全放弃旧聊天后台结果" };
         }
 
-        const effectiveMergeSettings = coreOnly ? { ...settings, autoTrack: false } : settings;
-        const merged = mergeUpdateResponse(workingState, parsed, effectiveMergeSettings, playerInfo.name, inSceneNames, floorId, {
+        const parsedForMerge = packOv?.disableOvernightBackfill && parsed && typeof parsed === "object"
+          ? { ...parsed, overnightSkip: false, overnightBackfills: [] }
+          : parsed;
+        const effectiveMergeSettings = coreOnly ? { ...effSettings, autoTrack: false } : effSettings;
+        const merged = mergeUpdateResponse(workingState, parsedForMerge, effectiveMergeSettings, playerInfo.name, inSceneNames, floorId, {
           skipDynamicWorldClocks: willAutoArbiter,
           createdHintSeed: director.worldEventSeed || "",
           latestNarrativeText: narrativeLatest,
           dreamMode: isDreamTurn,
           gmSnap: activeGmSnap,
-          ignoreNpcNames: isDualPot ? new Set(offstageOnlyNames) : null
+          ignoreNpcNames: isDualPot ? new Set(offstageOnlyNames) : null,
+          preset: activePresetForTurn,
+          allowedCanonSet
         });
+        if (activePackRes.pack && activePackRes.snapshot) {
+          if (typeof activePackRes.pack.syncHostRosterToState === "function") {
+            activePackRes.pack.syncHostRosterToState(workingState, activePackRes.snapshot, {
+              floorId,
+              featureToggles: packToggleVals
+            });
+          }
+        }
+        // Generic pack post-update hook with sdk bound strictly to workingState!
+        if (activePackRes.pack && typeof activePackRes.pack.onAfterUpdate === "function" && !isDreamTurn) {
+          activeWorkingState = workingState;
+          try {
+            await activePackRes.pack.onAfterUpdate(workingState, parsed, {
+              floorId,
+              inSceneNames,
+              snapshot: activePackRes.snapshot,
+              envCtx: buildPackEnvContext(),
+              dreamMode: isDreamTurn,
+              featureToggles: packToggleVals,
+              sdk: createPackSdk(activePackRes.pack.id)
+            });
+          } catch (pkErr) {
+            console.warn("[NPCLife v4] 外挂卡包 onAfterUpdate 异常:", pkErr);
+          } finally {
+            activeWorkingState = null;
+          }
+        }
         // Keep lastStoryDate & clocks synced when sub-API updates workingState.storyTime ahead of pre-merge clock date
         if (!isDreamTurn && settings.livingWorld?.fateClocks) {
           const mergedDate = extractStoryDate(workingState.storyTime);
@@ -3451,7 +4330,9 @@ export function createNpcLifeEngine(host) {
           floorId
         });
         const desireSettledThisTurn = Boolean(merged.desireSettled || ticketRes.desireSettled);
+        const deliveredEncounterNpc = pendingEncounterNpc;
         pendingAmbientHint = null;
+        pendingEncounterNpc = "";
         pendingTriggeredEchoIds = [];
         clearPendingDelivered();
         if (pendingStageTrack && Array.isArray(pendingStageTrack.items) && pendingStageTrack.items.length) {
@@ -3475,6 +4356,8 @@ export function createNpcLifeEngine(host) {
           narrativeText: narrativeLatest,
           latestUserText,
           interactionSignals: merged.interactionSignals || {},
+          newEventsByNpc: merged.newEventsByNpc || null,
+          deliveredEncounterNpc,
           settings
         });
         const postGap = measureExplicitStoryTimeGap(
@@ -3526,6 +4409,9 @@ export function createNpcLifeEngine(host) {
               includeAllTracked: true,
               maxCandidates: pot2MaxCap,
               diagnosticKind: "offstage-isolated",
+              preset: activePresetForTurn,
+              turnState: workshopTurnState,
+              allowedCanonSet,
               skipEventAdvance: true,
               skipRumorDiffusion: true,
               timeGapMin: postGap.minutes,
@@ -3557,6 +4443,9 @@ export function createNpcLifeEngine(host) {
             signal: turnAbortCtrl?.signal || null,
             personaRefs,
             allowedNames: arbiterTargets,
+            preset: activePresetForTurn,
+            turnState: workshopTurnState,
+            allowedCanonSet,
             skipEventAdvance: true,
             skipRumorDiffusion: true,
             timeGapMin: postGap.minutes,
@@ -3608,6 +4497,27 @@ export function createNpcLifeEngine(host) {
           refreshEncounterQueue(workingState, effectiveInScene);
         }
 
+        // Unified Workshop circuit-breaker accounting across main + arbiter + desire (§9.3)
+        if (hasWorkshopGuardTarget) {
+          if (workshopTurnState.anyFallbackTriggered) {
+            const firstEv = workshopTurnState.fallbackEvents[0];
+            const fbDesc = `${firstEv?.reason || "触发预设托底"}，已回退本体默认重跑 1 次`;
+            workingState.world.workshopFailStreak = (Number(workingState.world.workshopFailStreak) || 0) + 1;
+            if (workingState.world.workshopFailStreak >= 2) {
+              workingState.world.workshopAutoPaused = true;
+              workingState.world.workshopLastFallback = `${fbDesc}；连续 2 轮触发兜底，已自动暂停「${activePresetForTurn.name}」——若多次被拒，可调低私密尺度或换一个允许此类内容的副 API（插件不提供破限）`;
+            } else {
+              workingState.world.workshopLastFallback = fbDesc;
+            }
+          } else if (
+            pot1GuardRes.failure?.type !== "infra" &&
+            pot2ResInfo?.failure?.type !== "infra"
+          ) {
+            workingState.world.workshopFailStreak = 0;
+            workingState.world.workshopLastFallback = "";
+          }
+        }
+
         if (host.chat.currentChatId() !== startChatId || chatEpoch !== startEpoch) {
           return { ok: false, skipped: true, reason: "聊天已切换，已安全放弃旧聊天后台结果" };
         }
@@ -3646,8 +4556,14 @@ export function createNpcLifeEngine(host) {
         lastUpdateStatus = { state: "ok", floorId, error: "", at: Date.now() };
         await persistState(floorId, true);
         recordFloorHashSnap(host, floorId, latestHash, latestSwipe, chatState);
-        // Non-blocking background worldbook exploration indexing (never blocks runUpdateTurn save/return!)
-        if (!isDreamTurn && settings.worldbook?.readEnabled && Array.isArray(wbRes.rawEntries) && wbRes.rawEntries.length > 0) {
+        // Non-blocking background worldbook exploration indexing (disabled when active card pack opts out!)
+        if (
+          !isDreamTurn &&
+          !packOv?.disableWorldbookIndex &&
+          settings.worldbook?.readEnabled &&
+          Array.isArray(wbRes.rawEntries) &&
+          wbRes.rawEntries.length > 0
+        ) {
           const capturedEntries = wbRes.rawEntries;
           Promise.resolve()
             .then(() => triggerBackgroundWorldbookIndex(capturedEntries, startChatId, startEpoch, { force: false }))
@@ -3781,6 +4697,7 @@ export function createNpcLifeEngine(host) {
         Number(chatState.lastProcessedFloor) < fl
     );
     pendingAmbientHint = null;
+    pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
     if (!shouldPreservePending) {
       clearPendingDelivered();
@@ -3834,7 +4751,8 @@ export function createNpcLifeEngine(host) {
     const targetMsg = msgList[0] || (rawMsg ? { message_id: targetFloor, message: String(rawMsg.mes ?? rawMsg.message ?? ""), swipe_id: Number(rawMsg.swipe_id ?? 0) } : null);
     const targetClean = cleanReplyText(targetMsg?.message || "", 0);
     const targetNarrative = extractNarrativeForPresence(targetClean);
-    const targetHash = computeProseIdempotencyHash(targetMsg?.message || "");
+    const swCleanPatterns = getActivePackCleanPatterns();
+    const targetHash = computeProseIdempotencyHash(targetMsg?.message || "", { extraCleanPatterns: swCleanPatterns });
     const legacyHash = targetClean && targetClean !== "..." ? fastHash(targetNarrative || targetClean) : "";
 
     const entry = getFloorRollEntry(host, targetFloor);
@@ -3846,6 +4764,7 @@ export function createNpcLifeEngine(host) {
           : "";
     if (!isGeneratingNewSwipe && matchedHash) {
       pendingAmbientHint = null;
+      pendingEncounterNpc = "";
       pendingTriggeredEchoIds = [];
       clearPendingDelivered();
       pendingStageTrack = null;
@@ -3873,6 +4792,7 @@ export function createNpcLifeEngine(host) {
     bumpChatEpoch();
     abortCurrentUpdate();
     pendingAmbientHint = null;
+    pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
     clearPendingDelivered();
     pendingStageTrack = null;
@@ -3887,7 +4807,9 @@ export function createNpcLifeEngine(host) {
       (Number(preEntry.preSnap.lastProcessedFloor) <= targetMax || Number(preEntry.preSnap.lastProcessedFloor) < 0)
     ) {
       latestWorldPulse = null;
-      chatState = saveChatState(host, restoreStateFromSnap(chatState, preEntry.preSnap, targetMax));
+      chatState = restoreStateFromSnap(chatState, preEntry.preSnap, targetMax);
+      syncPackRosterIfActive(chatState);
+      chatState = saveChatState(host, chatState);
       pruneRollGuardAfterFloor(host, targetMax);
       await syncAfterStateRestore(-1);
       return { rolledBack: true, fromPreSnap: true, floor: chatState.lastProcessedFloor, state: chatState };
@@ -3895,6 +4817,7 @@ export function createNpcLifeEngine(host) {
     const res = rollbackToLatestValidFloor(host, chatState, maxValidFloor);
     pruneRollGuardAfterFloor(host, targetMax);
     chatState = res.state;
+    syncPackRosterIfActive(chatState);
     if (res.rolledBack) {
       latestWorldPulse = null;
       await syncAfterStateRestore(-1);
@@ -3982,6 +4905,12 @@ export function createNpcLifeEngine(host) {
     }
     const startChatId = host.chat.currentChatId();
     const startEpoch = chatEpoch;
+    const prePackRes = resolvePackContext(chatState);
+    if (prePackRes.pack && prePackRes.dormant) {
+      const msg = `${prePackRes.pack.name || prePackRes.pack.shortName}休眠中：${prePackRes.pack.dormantReason || "等待前置条件完成"}`;
+      return { ok: false, skipped: true, dormant: true, reason: msg };
+    }
+    const packCleanPatterns = getPackCleanPatterns(prePackRes.pack);
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     activeAbortController = ctrl;
     runningUpdateForce = true;
@@ -4042,6 +4971,12 @@ export function createNpcLifeEngine(host) {
     }
     const startChatId = host.chat.currentChatId();
     const startEpoch = chatEpoch;
+    const prePackRes = resolvePackContext(chatState);
+    if (prePackRes.pack && prePackRes.dormant) {
+      const msg = `${prePackRes.pack.name || prePackRes.pack.shortName}休眠中：${prePackRes.pack.dormantReason || "等待前置条件完成"}`;
+      return { ok: false, skipped: true, dormant: true, reason: msg };
+    }
+    const packCleanPatterns = getPackCleanPatterns(prePackRes.pack);
     const preSnap = buildStateSnapPayload(chatState, chatState.lastProcessedFloor ?? -1);
     const prevSnapshotFloors = Array.isArray(chatState.snapshotFloors) ? [...chatState.snapshotFloors] : [];
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -4147,6 +5082,12 @@ export function createNpcLifeEngine(host) {
   const rebuildWorldbookIndexNow = async () => {
     const startChatId = host.chat.currentChatId();
     const startEpoch = chatEpoch;
+    const prePackRes = resolvePackContext(chatState);
+    if (prePackRes.pack && prePackRes.dormant) {
+      const msg = `${prePackRes.pack.name || prePackRes.pack.shortName}休眠中：${prePackRes.pack.dormantReason || "等待前置条件完成"}`;
+      return { ok: false, skipped: true, dormant: true, reason: msg };
+    }
+    const packCleanPatterns = getPackCleanPatterns(prePackRes.pack);
     const wb = await readRelevantWorldbook(host, settings, "", [], Object.keys(chatState.npcs || {}));
     if (!wb?.rawEntries?.length) {
       return { ok: false, skipped: true, reason: "未读取到可用的世界书条目" };
@@ -4189,6 +5130,26 @@ export function createNpcLifeEngine(host) {
     getSettings: () => settings,
     getChatState: () => chatState,
     getBudget: () => budget,
+    getActivePackInfo,
+    getActiveWorkshopStatus,
+    getActiveDarkSideTags,
+    getWorkshopPromptAssemblyPreview,
+    collectCardContextForWorkshop,
+    getActivePackCleanPatterns,
+    isPackDormant,
+    setPackOverrideMode,
+    switchToNormalMode,
+    restoreWorkshopMode,
+    reloadActiveWorkshop,
+    getLoadedPackFeatureToggles,
+    setWorkshopPackFeatureToggle,
+    bindUiHooks,
+    applyChatPreset,
+    setCharPresetPreference,
+    resumeAutoPausedPreset,
+    mountActivePackWidgets,
+    syncActivePackDom,
+    unmountAllActivePackDom,
     getPublicSnapshot,
     getBridgeSnapshot,
     setGmBridgeSnapshot,
@@ -4276,6 +5237,12 @@ export function createNpcLifeEngine(host) {
         sourceState: chatState
       });
       const offstageTargets = selectArbiterOffstageCandidates(chatState, inScene);
+      const arbPackRes = resolvePackContext(chatState);
+      const activePreset = getEffectivePresetWithPackLocks(chatState, arbPackRes);
+      const allowedCanonSet = collectAllowedCanonNames(activePreset, {
+        messages: activePreset?.knobs?.canonMode === "parallel" ? host.chat.getMessages?.(0) || [] : [],
+        existingNpcNames: Object.keys(chatState.npcs || {})
+      });
       const res = await runBackstageArbiter(host, chatState, settings, {
         inSceneNames: inScene,
         floorId,
@@ -4283,6 +5250,9 @@ export function createNpcLifeEngine(host) {
         bypassBudget: true,
         personaRefs,
         playerName: host.chat.getPlayerInfo?.().name || "",
+        preset: activePreset,
+        turnState: createWorkshopTurnState(),
+        allowedCanonSet,
         directionBlock: buildDirectionSubApiBlock(chatState),
         gmContextBlock: formatGmSubApiContextBlock(resolveActiveGmSnap(), {
           npcs: chatState.npcs,
