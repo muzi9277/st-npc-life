@@ -757,6 +757,7 @@ export function mountUi(host, engine) {
     panel.classList.remove("nl4-hidden");
     render();
     engine.syncActivePackDom?.();
+    engine.ensureOfficialPackCatalog?.().catch(() => {});
     maybeAutoCheckUpdate();
   };
 
@@ -4749,6 +4750,41 @@ export function mountUi(host, engine) {
         </details>`
       : "";
 
+    const catalogHtml = (() => {
+      const catStatus = engine.getOfficialPackCatalogStatus?.(chatState);
+      if (!catStatus?.packs?.length) return "";
+      return `<div class="nl4-ws-catalog-box">
+        <div class="nl4-card-head" style="margin-bottom:5px">
+          <b style="font-size:12px">🧩 官方联动适配包（${catStatus.source === "local" ? "本地清单" : "在线清单"}）</b>
+          <span class="nl4-muted" style="font-size:10.5px">命中自动提示，点击才启用</span>
+        </div>
+        <div class="nl4-ws-list">
+          ${catStatus.packs
+            .map(
+              (pk) => `<div class="nl4-ws-catalog-item ${pk.matched ? "is-matched" : ""}">
+                <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+                  <div class="nl4-row-gap" style="flex-wrap:wrap;gap:4px">
+                    <b style="font-size:12px">${esc(pk.name)}</b>
+                    <span class="nl4-badge">v${esc(pk.version)}</span>
+                    ${pk.matched ? '<span class="nl4-badge nl4-badge-scene">命中当前卡</span>' : ""}
+                    ${pk.active ? '<span class="nl4-badge nl4-badge-scene">● 已启用</span>' : pk.dormant ? '<span class="nl4-badge nl4-badge-warn">休眠中</span>' : '<span class="nl4-badge">未启用</span>'}
+                  </div>
+                  <div class="nl4-row-gap">
+                    ${
+                      pk.active || pk.dormant
+                        ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-goto-step" data-step="2">去微调</button>`
+                        : `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-catalog-enable" data-pack-id="${esc(pk.id)}" ${busyText ? "disabled" : ""}>${busyText ? esc(busyText) : "一键启用"}</button>`
+                    }
+                  </div>
+                </div>
+                ${pk.description ? `<div class="nl4-muted" style="font-size:11px;margin-top:4px;line-height:1.45">${esc(pk.description)}</div>` : ""}
+              </div>`
+            )
+            .join("")}
+        </div>
+      </div>`;
+    })();
+
     let stepHtml = "";
     if (wsStep === 1) stepHtml = renderWsStep1Html(curCharName, store, cachedCardDraft);
     else if (wsStep === 2) stepHtml = renderWsStep2Html();
@@ -4796,6 +4832,7 @@ export function mountUi(host, engine) {
           </div>
           <div class="nl4-muted" style="font-size:11px;margin-top:3px">点卡片只载入下方调教台预览，不会改变当前聊天生效设置。</div>
           ${versionCardsHtml}
+          ${catalogHtml}
           ${packsHtml}
         </div>
 
@@ -4841,6 +4878,22 @@ export function mountUi(host, engine) {
       </div>`;
   };
 
+  const renderCatalogSuggestionBannerHtml = (chatState) => {
+    if (activeTab !== "npcs" && activeTab !== "world" && activeTab !== "workshop") return "";
+    const sp = engine.getOfficialPackCatalogStatus?.(chatState)?.suggestedPack;
+    if (!sp) return "";
+    return `<div class="nl4-catalog-banner" role="region" aria-label="官方联动适配包提示">
+      <div class="nl4-catalog-banner-info">
+        <b>🧩 检测到官方联动适配包「${esc(sp.name)}」</b>
+        <span class="nl4-muted" style="margin-left:6px;font-size:11px">本地一键启用，不改动插件本体</span>
+      </div>
+      <div class="nl4-row-gap">
+        <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="ws-catalog-enable" data-pack-id="${esc(sp.id)}" ${busyText ? "disabled" : ""}>${busyText ? esc(busyText) : "一键启用"}</button>
+        <button type="button" class="nl4-btn nl4-btn-sm" data-act="ws-catalog-dismiss" data-pack-id="${esc(sp.id)}">暂不需要</button>
+      </div>
+    </div>`;
+  };
+
   const render = () => {
     syncOrbStatus();
     mountStEntryPoints();
@@ -4870,6 +4923,7 @@ export function mountUi(host, engine) {
     const mainClass = activeTab === "npcs" ? "nl4-main nl4-main-npcs" : "nl4-main";
     panel.innerHTML =
       renderTopbar(settings, chatState) +
+      renderCatalogSuggestionBannerHtml(chatState) +
       `<div class="${mainClass}">${body}</div>` +
       renderFoot(settings, budgetSnap) +
       renderRightBookTabs(chatState) +
@@ -6333,6 +6387,31 @@ export function mountUi(host, engine) {
         notify("success", `已安装外挂卡包「${saved.name}」并热生效（免刷新）`);
       }
       render();
+      return;
+    }
+    if (act === "ws-catalog-dismiss") {
+      const pkId = String(actBtn.dataset.packId || "").trim();
+      if (pkId) engine.dismissCatalogSuggestion?.(pkId);
+      render();
+      return;
+    }
+    if (act === "ws-catalog-enable") {
+      const pkId = String(actBtn.dataset.packId || "").trim();
+      if (!pkId) return;
+      busyText = "启用中…";
+      render();
+      try {
+        const res = await engine.enableCatalogPack?.(pkId);
+        if (!res?.ok) {
+          notify("warn", res?.error || "启用联动包失败");
+        } else {
+          triggerAppliedFlash();
+          notify("success", `已启用官方联动包「${res.pack?.name || pkId}」（当前聊天生效）`);
+        }
+      } finally {
+        busyText = "";
+        render();
+      }
       return;
     }
     if (act === "ws-toggle-pack") {

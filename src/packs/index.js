@@ -345,3 +345,268 @@ export function applyPackFeatureOverrides(settings, pack, toggleValues = null) {
 export function getPackCleanPatterns(pack) {
   return Array.isArray(pack?.extraCleanPatterns) ? pack.extraCleanPatterns : [];
 }
+
+// --- Generic Official External Pack Catalog (local-first, 0-Token matching) ---
+
+export const OFFICIAL_CATALOG_REL_PATH = "external-packs/catalog.json";
+export const OFFICIAL_CATALOG_FALLBACK_URL =
+  "https://cdn.jsdelivr.net/gh/muzi9277/st-npc-life@main/external-packs/catalog.json";
+const OFFICIAL_CDN_BASES = [
+  "https://cdn.jsdelivr.net/gh/muzi9277/st-npc-life@main/",
+  "https://fastly.jsdelivr.net/gh/muzi9277/st-npc-life@main/",
+  "https://raw.githubusercontent.com/muzi9277/st-npc-life/main/"
+];
+
+let cachedCatalog = null; // { ok, source, packs, loadedAt }
+let inflightCatalogPromise = null;
+
+function getDefaultPluginRootUrl() {
+  try {
+    return new URL("../../", import.meta.url).href;
+  } catch {
+    return "";
+  }
+}
+
+function normalizeStrList(raw, maxLen = 24, maxChars = 60) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const clean = String(item || "").trim().slice(0, maxChars);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= maxLen) break;
+  }
+  return out;
+}
+
+function sanitizeCatalogEntryPath(rawEntry) {
+  const clean = String(rawEntry || "").trim().replace(/\\/g, "/");
+  if (!clean || /^https?:\/\//i.test(clean) || /^data:/i.test(clean) || /^javascript:/i.test(clean)) {
+    return "";
+  }
+  const stripped = clean.replace(/^\.\/+/, "").replace(/^\/+/, "");
+  if (!stripped || stripped.includes("..") || !/^external-packs\/[a-zA-Z0-9_./-]+\.m?js$/i.test(stripped)) {
+    return "";
+  }
+  return `./${stripped}`;
+}
+
+export function normalizeCatalogEntry(raw = {}) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || "").trim().slice(0, 80);
+  const entry = sanitizeCatalogEntryPath(raw.entry);
+  if (!id || !entry) return null;
+  const m = raw.match && typeof raw.match === "object" ? raw.match : {};
+  return {
+    id,
+    name: String(raw.name || id).trim().slice(0, 60) || id,
+    version: String(raw.version || "1.0.0").trim().slice(0, 24) || "1.0.0",
+    compatVersion: String(raw.compatVersion || "").trim().slice(0, 24),
+    description: String(raw.description || "").trim().slice(0, 240),
+    entry,
+    match: {
+      cardNames: normalizeStrList(m.cardNames),
+      nameKeywords: normalizeStrList(m.nameKeywords),
+      descriptionKeywords: normalizeStrList(m.descriptionKeywords),
+      worldbookKeywords: normalizeStrList(m.worldbookKeywords),
+      windowGlobals: normalizeStrList(m.windowGlobals)
+    },
+    tags: normalizeStrList(raw.tags, 8, 24)
+  };
+}
+
+export function resolvePackEntryUrls(entryPath, { sourceOrigin = "local", pluginRootUrl = null } = {}) {
+  const safeEntry = sanitizeCatalogEntryPath(entryPath);
+  if (!safeEntry) return [];
+  const cleanRel = safeEntry.replace(/^\.\/+/, "");
+  const remoteUrls = OFFICIAL_CDN_BASES.map((base) => `${base}${cleanRel}`);
+  if (sourceOrigin === "remote") return remoteUrls;
+  const root = String(pluginRootUrl || getDefaultPluginRootUrl() || "").trim();
+  if (!root) return remoteUrls;
+  try {
+    const localUrl = new URL(cleanRel, root).href;
+    return [localUrl, ...remoteUrls];
+  } catch {
+    return remoteUrls;
+  }
+}
+
+async function fetchTextWithTimeout(url, { fetchImpl, timeoutMs = 8000 } = {}) {
+  if (typeof fetchImpl !== "function") throw new Error("fetch unavailable");
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetchImpl(url, { method: "GET", signal: ctrl?.signal });
+    if (!res?.ok) throw new Error(`HTTP ${res?.status || 0}`);
+    const text = await res.text();
+    if (!String(text || "").trim()) throw new Error("empty response");
+    return text;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function parseCatalogJsonText(text) {
+  const parsed = JSON.parse(text);
+  const rawList = Array.isArray(parsed?.packs) ? parsed.packs : [];
+  const packs = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const norm = normalizeCatalogEntry(item);
+    if (!norm || seen.has(norm.id)) continue;
+    seen.add(norm.id);
+    packs.push(norm);
+  }
+  return packs;
+}
+
+/**
+ * Load official external pack catalog: tries local `external-packs/catalog.json` first,
+ * then falls back to jsDelivr CDN. Single-flight & cached; never throws.
+ */
+export async function loadOfficialPackCatalog({
+  force = false,
+  fetchImpl = globalThis.fetch,
+  pluginRootUrl = null,
+  fallbackUrl = OFFICIAL_CATALOG_FALLBACK_URL,
+  timeoutMs = 8000
+} = {}) {
+  if (!force && cachedCatalog && cachedCatalog.ok) return cachedCatalog;
+  if (!force && inflightCatalogPromise) return inflightCatalogPromise;
+
+  const task = (async () => {
+    const root = String(pluginRootUrl || getDefaultPluginRootUrl() || "").trim();
+    const candidates = [];
+    if (root) {
+      try {
+        candidates.push({ url: new URL(OFFICIAL_CATALOG_REL_PATH, root).href, source: "local" });
+      } catch {}
+    }
+    if (fallbackUrl) {
+      candidates.push({ url: String(fallbackUrl), source: "remote" });
+    }
+    for (const c of candidates) {
+      try {
+        const text = await fetchTextWithTimeout(c.url, { fetchImpl, timeoutMs });
+        const packs = parseCatalogJsonText(text);
+        cachedCatalog = { ok: true, source: c.source, packs, loadedAt: Date.now() };
+        return cachedCatalog;
+      } catch {}
+    }
+    const empty = { ok: false, source: "none", packs: [], loadedAt: Date.now() };
+    if (!cachedCatalog) cachedCatalog = empty;
+    return empty;
+  })();
+
+  inflightCatalogPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (inflightCatalogPromise === task) inflightCatalogPromise = null;
+  }
+}
+
+export function getCachedOfficialPackCatalog() {
+  return cachedCatalog || { ok: false, source: "none", packs: [], loadedAt: 0 };
+}
+
+export function clearOfficialPackCatalogCache() {
+  cachedCatalog = null;
+  inflightCatalogPromise = null;
+}
+
+export function setOfficialPackCatalogCache(catalogObj) {
+  if (!catalogObj || typeof catalogObj !== "object") {
+    cachedCatalog = null;
+    return;
+  }
+  const packs = Array.isArray(catalogObj.packs)
+    ? catalogObj.packs.map((x) => normalizeCatalogEntry(x)).filter(Boolean)
+    : [];
+  cachedCatalog = {
+    ok: catalogObj.ok !== false,
+    source: catalogObj.source === "remote" ? "remote" : catalogObj.source === "none" ? "none" : "local",
+    packs,
+    loadedAt: Number(catalogObj.loadedAt) || Date.now()
+  };
+}
+
+/**
+ * Pure 0-Token local matcher between catalog entries and the current host/card context.
+ */
+export function matchCatalogPacksForContext(catalogPacks = [], context = {}) {
+  const list = Array.isArray(catalogPacks) ? catalogPacks : [];
+  if (!list.length) return [];
+  const charName = String(context?.charName || "").trim();
+  const charNameLower = charName.toLowerCase();
+  const descBlob = `${context?.charDescription || ""}\n${context?.charScenario || ""}`.toLowerCase();
+  const bookBlob = (Array.isArray(context?.bookNames) ? context.bookNames : []).join("\n").toLowerCase();
+  const hostWin = context?.hostWindow && typeof context.hostWindow === "object" ? context.hostWindow : null;
+
+  const matched = [];
+  const seen = new Set();
+  for (const entry of list) {
+    if (!entry || !entry.id || seen.has(entry.id)) continue;
+    const m = entry.match || {};
+    let hit = false;
+    if (hostWin && Array.isArray(m.windowGlobals) && m.windowGlobals.some((g) => Boolean(g && hostWin[g]))) {
+      hit = true;
+    }
+    if (!hit && charName && Array.isArray(m.cardNames)) {
+      hit = m.cardNames.some((n) => {
+        const clean = String(n || "").trim().toLowerCase();
+        return Boolean(clean && (charNameLower === clean || charNameLower.includes(clean)));
+      });
+    }
+    if (!hit && charName && Array.isArray(m.nameKeywords)) {
+      hit = m.nameKeywords.some((k) => {
+        const clean = String(k || "").trim().toLowerCase();
+        return Boolean(clean && charNameLower.includes(clean));
+      });
+    }
+    if (!hit && descBlob && Array.isArray(m.descriptionKeywords)) {
+      hit = m.descriptionKeywords.some((k) => {
+        const clean = String(k || "").trim().toLowerCase();
+        return Boolean(clean && descBlob.includes(clean));
+      });
+    }
+    if (!hit && bookBlob && Array.isArray(m.worldbookKeywords)) {
+      hit = m.worldbookKeywords.some((k) => {
+        const clean = String(k || "").trim().toLowerCase();
+        return Boolean(clean && bookBlob.includes(clean));
+      });
+    }
+    if (hit) {
+      seen.add(entry.id);
+      matched.push(entry);
+    }
+  }
+  return matched;
+}
+
+/**
+ * Fetch an official pack JS module from local plugin directory first, then CDN fallbacks.
+ */
+export async function fetchOfficialPackCode(
+  catalogEntry,
+  { sourceOrigin = "local", fetchImpl = globalThis.fetch, pluginRootUrl = null, timeoutMs = 12000 } = {}
+) {
+  const entry = catalogEntry?.entry || "";
+  const urls = resolvePackEntryUrls(entry, { sourceOrigin, pluginRootUrl });
+  if (!urls.length) return { ok: false, error: "清单中的联动包脚本路径无效" };
+  let lastErr = "下载失败";
+  for (let i = 0; i < urls.length; i++) {
+    const url = urls[i];
+    const isLocal = sourceOrigin === "local" && i === 0 && !/^https:\/\/(?:cdn|fastly)\.jsdelivr\.net|^https:\/\/raw\.githubusercontent\.com/i.test(url);
+    try {
+      const code = await fetchTextWithTimeout(url, { fetchImpl, timeoutMs });
+      return { ok: true, code, url, source: isLocal ? "local" : "remote" };
+    } catch (err) {
+      lastErr = `${err?.message || err} (${url})`;
+    }
+  }
+  return { ok: false, error: `未能加载官方联动包「${catalogEntry?.name || catalogEntry?.id || ""}」：${lastErr}` };
+}

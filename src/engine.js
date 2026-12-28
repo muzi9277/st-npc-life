@@ -153,8 +153,12 @@ import {
 } from "./worldbook.js";
 import {
   applyPackFeatureOverrides,
+  fetchOfficialPackCode,
+  getCachedOfficialPackCatalog,
   getLoadedPacks,
   getPackCleanPatterns,
+  loadOfficialPackCatalog,
+  matchCatalogPacksForContext,
   normalizePackLockedSlots,
   resolveActivePack,
   resolvePackFeatureToggles,
@@ -177,7 +181,9 @@ import {
   renderPromptTemplateSegments,
   resolveSlotText,
   setCharPresetBinding,
-  setWorkshopPackFeatureToggle as saveWorkshopPackFeatureToggle
+  setWorkshopPackEnabled,
+  setWorkshopPackFeatureToggle as saveWorkshopPackFeatureToggle,
+  upsertWorkshopPack
 } from "./workshop.js";
 import {
   getWorldbookIndexStats,
@@ -1891,7 +1897,122 @@ export function createNpcLifeEngine(host) {
     const bound = host.worldbook.getBoundNames?.() || { primary: null, additional: [] };
     const chatWb = host.worldbook.getChatWorldbookName?.() || null;
     const bookNames = [bound?.primary, ...(Array.isArray(bound?.additional) ? bound.additional : []), chatWb].filter(Boolean);
-    return { hostWindow, charName: charCardInfo?.name || "", bookNames };
+    return {
+      hostWindow,
+      charName: charCardInfo?.name || "",
+      charDescription: charCardInfo?.description || "",
+      charScenario: charCardInfo?.scenario || "",
+      bookNames
+    };
+  };
+
+  const dismissedCatalogSuggestions = new Set();
+
+  const ensureOfficialPackCatalog = async ({ force = false, fetchImpl = globalThis.fetch, pluginRootUrl = null } = {}) => {
+    const prev = getCachedOfficialPackCatalog();
+    const res = await loadOfficialPackCatalog({ force, fetchImpl, pluginRootUrl });
+    if (res?.ok && (!prev.ok || prev.packs.length !== res.packs.length)) {
+      emitChange();
+    }
+    return res;
+  };
+
+  const getOfficialPackCatalogStatus = (targetState = chatState) => {
+    const cat = getCachedOfficialPackCatalog();
+    const envCtx = buildPackEnvContext();
+    const packRes = resolveActivePack(envCtx, settings, targetState);
+    const installedList = loadWorkshopStore().packs || [];
+    const installedById = new Map(installedList.map((p) => [p.id, p]));
+    const matchedList = matchCatalogPacksForContext(cat.packs, envCtx);
+    const matchedIds = new Set(matchedList.map((m) => m.id));
+    const curChatId = String(host.chat.currentChatId?.() || "").trim();
+
+    const packs = cat.packs.map((entry) => {
+      const installed = installedById.get(entry.id) || null;
+      const isActive = Boolean(packRes.pack && !packRes.dormant && packRes.pack.id === entry.id);
+      const isDormant = Boolean(packRes.pack && packRes.dormant && packRes.pack.id === entry.id);
+      const isOverriddenOff = Boolean(packRes.overriddenOff && packRes.detectedPack?.id === entry.id);
+      const matched = matchedIds.has(entry.id);
+      return {
+        ...entry,
+        matched,
+        installed: Boolean(installed),
+        installedEnabled: Boolean(installed && installed.enabled !== false),
+        installedVersion: installed?.version || "",
+        active: isActive,
+        dormant: isDormant,
+        overriddenOff: isOverriddenOff,
+        dismissed: dismissedCatalogSuggestions.has(`${curChatId}|${entry.id}`)
+      };
+    });
+
+    const matchedPack = packs.find((p) => p.matched) || null;
+    const suggestedPack =
+      matchedPack && !matchedPack.active && !matchedPack.dormant && !matchedPack.overriddenOff && !matchedPack.dismissed
+        ? matchedPack
+        : null;
+
+    return {
+      loaded: Boolean(cat.ok),
+      source: cat.source || "none",
+      packs,
+      matchedPack,
+      suggestedPack
+    };
+  };
+
+  const dismissCatalogSuggestion = (packId) => {
+    const id = String(packId || "").trim();
+    if (!id) return false;
+    const curChatId = String(host.chat.currentChatId?.() || "").trim();
+    dismissedCatalogSuggestions.add(`${curChatId}|${id}`);
+    emitChange();
+    return true;
+  };
+
+  const enableCatalogPack = async (packId, { fetchImpl = globalThis.fetch, pluginRootUrl = null } = {}) => {
+    const targetId = String(packId || "").trim();
+    if (!targetId) return { ok: false, error: "无效的联动包 ID" };
+    const cat = await loadOfficialPackCatalog({ fetchImpl, pluginRootUrl });
+    const entry = cat.packs.find((p) => p.id === targetId);
+    if (!entry) return { ok: false, error: `清单中未找到联动包「${targetId}」` };
+
+    const store = loadWorkshopStore();
+    const existing = store.packs.find((p) => p.id === entry.id) || null;
+    let savedMeta = existing;
+
+    if (!existing || !String(existing.code || "").trim() || existing.version !== entry.version) {
+      const fetchRes = await fetchOfficialPackCode(entry, {
+        sourceOrigin: cat.source === "remote" ? "remote" : "local",
+        fetchImpl,
+        pluginRootUrl
+      });
+      if (!fetchRes.ok) return { ok: false, error: fetchRes.error || "加载联动包脚本失败" };
+      savedMeta = upsertWorkshopPack({
+        id: entry.id,
+        name: entry.name,
+        version: entry.version,
+        sourceUrl: fetchRes.url,
+        enabled: true,
+        featureToggles: existing?.featureToggles || {},
+        code: fetchRes.code
+      });
+    } else if (existing.enabled === false) {
+      savedMeta = setWorkshopPackEnabled(entry.id, true);
+    }
+
+    if (chatState.world?.packOverrideMode === "off") {
+      chatState.world.packOverrideMode = "auto";
+      chatState = saveChatState(host, chatState);
+    }
+
+    const curChatId = String(host.chat.currentChatId?.() || "").trim();
+    dismissedCatalogSuggestions.delete(`${curChatId}|${entry.id}`);
+    const reloadRes = await reloadActiveWorkshop();
+    if (reloadRes.errors?.length) {
+      return { ok: false, error: reloadRes.errors[0].error || "联动包加载异常", status: reloadRes.status };
+    }
+    return { ok: true, pack: savedMeta, status: getActiveWorkshopStatus(chatState) };
   };
 
   const resolvePackContext = (targetState = chatState) =>
@@ -2291,6 +2412,10 @@ export function createNpcLifeEngine(host) {
     syncPackRosterIfActive(chatState);
     syncActivePackLifecycle();
     await refreshPromptInjections();
+    const catSnap = getCachedOfficialPackCatalog();
+    if (!catSnap.ok && !catSnap.loadedAt) {
+      ensureOfficialPackCatalog().catch(() => {});
+    }
     emitChange();
     return {
       loadedCount: syncRes.loadedCount,
@@ -5141,6 +5266,10 @@ export function createNpcLifeEngine(host) {
     switchToNormalMode,
     restoreWorkshopMode,
     reloadActiveWorkshop,
+    ensureOfficialPackCatalog,
+    getOfficialPackCatalogStatus,
+    dismissCatalogSuggestion,
+    enableCatalogPack,
     getLoadedPackFeatureToggles,
     setWorkshopPackFeatureToggle,
     bindUiHooks,
