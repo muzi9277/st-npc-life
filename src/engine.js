@@ -1942,6 +1942,7 @@ export function createNpcLifeEngine(host) {
         sendTemperature: p.sendTemperature !== false,
         reasoningEffort: p.reasoningEffort || "default",
         extraBody: p.extraBody || "",
+        customHeaders: p.customHeaders || "",
         maxTokens: p.maxTokens,
         timeoutSec: p.timeoutSec,
         apiRetryCount: Number.isFinite(Number(p.apiRetryCount)) ? Math.max(0, Math.min(3, Math.round(Number(p.apiRetryCount)))) : 1

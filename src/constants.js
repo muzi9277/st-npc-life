@@ -225,7 +225,7 @@ export function createDefaultSettings() {
     uiLayout: "auto", // "auto" | "desktop" | "mobile"
 
     // Sub-API config (STRICTLY secondary API only, 0 main-model fallback)
-    apiProfiles: [], // [{ id, name, apiurl, key, model, direct, temperature, sendTemperature, reasoningEffort, extraBody, maxTokens, timeoutSec }]
+    apiProfiles: [], // [{ id, name, apiurl, key, model, direct, temperature, sendTemperature, reasoningEffort, extraBody, customHeaders, maxTokens, timeoutSec }]
     activeApiProfileId: "",
     api: {
       apiurl: "",
@@ -236,6 +236,7 @@ export function createDefaultSettings() {
       sendTemperature: true,
       reasoningEffort: "default",
       extraBody: "",
+      customHeaders: "",
       maxTokens: 4096,
       timeoutSec: 180,
       apiRetryCount: 1

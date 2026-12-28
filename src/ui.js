@@ -1574,9 +1574,9 @@ export function mountUi(host, engine) {
       <select class="nl4-input nl4-promise-status" data-p-field="状态">
         ${renderOpts(["进行中", "已完成", "已作废"], p["状态"] || "进行中")}
       </select>
-      <input class="nl4-input nl4-promise-time" data-p-field="时间" value="${esc(p["时间"] || "")}" placeholder="时间(可选)">
+      <input class="nl4-input nl4-promise-time" data-p-field="时间" value="${esc(p["时间"] || "")}" placeholder="时间（选填）">
       <input class="nl4-input nl4-promise-content" data-p-field="内容" value="${esc(p["内容"] || "")}" placeholder="具体约定 / 待办事项 *">
-      <input class="nl4-input nl4-promise-result" data-p-field="结果" value="${esc(p["结果"] || "")}" placeholder="完成结果(可选)">
+      <input class="nl4-input nl4-promise-result" data-p-field="结果" value="${esc(p["结果"] || "")}" placeholder="完成结果（选填）">
       <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="remove-promise-row" title="删除此事项">删</button>
     </div>`;
 
@@ -1758,7 +1758,7 @@ export function mountUi(host, engine) {
               <label class="nl4-span-2">近期关键事件<textarea class="nl4-textarea" rows="2" data-edit="近期关键事件">${esc(card["近期关键事件"])}</textarea></label>
               <label class="nl4-span-2">日常小圈子（最多2个，顿号/逗号分隔）<input class="nl4-input" data-edit="圈子" value="${esc((card["圈子"] || []).join("、"))}" placeholder="如：酒馆常客、码头班组"></label>
               <label class="nl4-span-2">TA 心里怎么记的（每行1条，★开头=极难忘核心记忆，最多4条）<textarea class="nl4-textarea" rows="3" data-edit="主观小记">${esc((card["主观小记"] || []).map((n) => (n.core ? `★${n.text}` : n.text)).join("\n"))}</textarea></label>
-              <label class="nl4-span-2">🎬 后台导演倾向备注（仅喂后台导演，永不注入正文）<textarea class="nl4-textarea" rows="2" data-edit="backstageTendencyHint" maxlength="120" placeholder="可选：给后台导演参考的剧情推进倾向，绝不会直漏给主对话">${esc(card.backstageTendencyHint || "")}</textarea></label>
+              <label class="nl4-span-2">🎬 后台导演倾向备注（仅喂后台导演，永不注入正文）<textarea class="nl4-textarea" rows="2" data-edit="backstageTendencyHint" maxlength="120" placeholder="选填：给后台导演参考的剧情推进倾向，绝不会直漏给主对话">${esc(card.backstageTendencyHint || "")}</textarea></label>
               ${getEnabledDetailFields(settings).length === 0 ? `<div class="nl4-span-2 nl4-muted" style="font-size:11.5px">💡 细碎状态栏（作息 / 衣着 / 伤势）当前未开后台自动采写；如需随正文自动更新，请在「设置 → 送入正文的档案详略 → 自定义勾选列」勾上对应项。</div>` : ""}
               <label>衣着/随身物<input class="nl4-input" data-edit="衣物/随身物" value="${esc(card["衣物/随身物"])}"></label>
               <label>伤势/体力<input class="nl4-input" data-edit="伤势/体力" value="${esc(card["伤势/体力"])}"></label>
@@ -1999,8 +1999,16 @@ export function mountUi(host, engine) {
                 habits.length < MAX_NPC_HABITS
                   ? `<div class="nl4-habit-add">
                       <input class="nl4-input" data-habit-input="label" placeholder="手动添加成型习惯/特质（≤28字）" maxlength="28">
-                      <input class="nl4-input nl4-habit-trigger-in" data-habit-input="trigger" placeholder="触发场合（可选）" maxlength="20">
+                      <input class="nl4-input nl4-habit-trigger-in" data-habit-input="trigger" placeholder="触发场合（选填，如：被人搭话或独处时）" maxlength="20">
                       <button type="button" class="nl4-btn nl4-btn-primary nl4-btn-sm" data-act="add-habit" data-npc="${esc(name)}">＋ 定型</button>
+                    </div>
+                    <div class="nl4-habit-chips">
+                      <span class="nl4-muted" style="font-size:10.5px">快捷填入：</span>
+                      <button type="button" class="nl4-habit-chip" data-act="fill-habit-trigger" data-val="紧张时">紧张时</button>
+                      <button type="button" class="nl4-habit-chip" data-act="fill-habit-trigger" data-val="独处时">独处时</button>
+                      <button type="button" class="nl4-habit-chip" data-act="fill-habit-trigger" data-val="被追问时">被追问时</button>
+                      <button type="button" class="nl4-habit-chip" data-act="fill-habit-trigger" data-val="见到主角时">见到主角时</button>
+                      <button type="button" class="nl4-habit-chip" data-act="fill-habit-trigger" data-val="亲密时">亲密时</button>
                     </div>`
                   : `<div class="nl4-muted" style="font-size:11px;margin-top:4px">已满 ${MAX_NPC_HABITS} 条上限，删除后可继续添加。</div>`;
               return `<div class="nl4-habit-box">
@@ -2024,7 +2032,7 @@ export function mountUi(host, engine) {
           <summary>＋ 手动添加角色</summary>
           <div class="nl4-form-grid" style="margin-top:8px">
             <label>角色名 *<input class="nl4-input" id="nl4-add-name" placeholder="如：林霜"></label>
-            <label>别名（可选）<input class="nl4-input" id="nl4-add-aliases" placeholder="如：霜姐、林铁匠"></label>
+            <label>别名（选填）<input class="nl4-input" id="nl4-add-aliases" placeholder="如：霜姐、林铁匠"></label>
             <label class="nl4-span-2">身份锚点<input class="nl4-input" id="nl4-add-anchor" placeholder="一句定型：身份/性格底色/典型一天作息"></label>
             <label>初始位置<input class="nl4-input" id="nl4-add-loc" placeholder="如：商业街 / 冒险者公会 / 宿舍"></label>
             <label>当前在做<input class="nl4-input" id="nl4-add-doing" placeholder="如：清点物品 / 整理资料"></label>
@@ -2121,7 +2129,7 @@ export function mountUi(host, engine) {
            <label>可见范围<select class="nl4-input" data-entry-field="visibility">${renderOpts([["暗流", "暗流（仅涉事方知情）"], ["传闻", "传闻（外头悄声议论）"], ["公开", "公开（众人皆知）"]], curVis)}</select></label>
            <label>状态<select class="nl4-input" data-entry-field="status">${renderOpts([["active", "进行中"], ["settled", "已平息"]], t.status === "active" ? "active" : "settled")}</select></label>
            <label class="nl4-span-2">当前进展 *<textarea class="nl4-textarea" rows="2" data-entry-field="content">${esc(t.content || "")}</textarea></label>
-           <label class="nl4-span-2">收尾余波（可选）<input class="nl4-input" data-entry-field="fallout" value="${esc(t.fallout || "")}" placeholder="事件结束后留下的影响或传闻"></label>`
+           <label class="nl4-span-2">收尾余波（选填）<input class="nl4-input" data-entry-field="fallout" value="${esc(t.fallout || "")}" placeholder="事件结束后留下的影响或传闻"></label>`
         )}</div>`;
       }
       const stIcon = stageIcons[curStage] || "🌍";
@@ -2185,7 +2193,7 @@ export function mountUi(host, engine) {
                  <label>状态<select class="nl4-input" data-entry-field="status">${renderOpts([["active", "进行中"], ["paused", "已暂停"], ["resolved", "已解除"], ["triggered", "已触发"]], c.status)}</select></label>
                  <label>阵营（可选）<select class="nl4-input" data-entry-field="faction">${renderOpts([["", "不限"], ...CLOCK_FACTIONS], c.faction || "")}</select></label>
                  <label>关联角色<input class="nl4-input" data-entry-field="npc" value="${esc(c.npc || "")}" placeholder="世界钟可留空"></label>
-                 <label>地点<input class="nl4-input" data-entry-field="location" value="${esc(c.location || "")}" placeholder="可选"></label>
+                 <label>地点<input class="nl4-input" data-entry-field="location" value="${esc(c.location || "")}" placeholder="选填"></label>
                  <label>已过天数<input class="nl4-input" type="number" min="0" data-entry-field="elapsedDays" value="${esc(c.elapsedDays ?? 0)}"></label>
                  <label>期限天数<input class="nl4-input" type="number" min="1" data-entry-field="deadlineDays" value="${esc(c.deadlineDays ?? 14)}"></label>
                  <label class="nl4-span-2">标题 *<input class="nl4-input" data-entry-field="title" value="${esc(c.title || "")}"></label>
@@ -2387,9 +2395,9 @@ export function mountUi(host, engine) {
             `<label>类型<select class="nl4-input" id="nl4-ec-kind"><option value="world">🌍 世界余响（外人滤镜/回旋镖）</option><option value="npc">💭 角色心底旧印</option></select></label>
              <label>归属角色（旧印填）<input class="nl4-input" id="nl4-ec-owner" placeholder="世界余响留空"></label>
              <label>触发钥匙（顿号分隔）<input class="nl4-input" id="nl4-ec-triggers" placeholder="如：帮忙、货款、商业街"></label>
-             <label>关联地点<input class="nl4-input" id="nl4-ec-loc" placeholder="可选"></label>
+             <label>关联地点<input class="nl4-input" id="nl4-ec-loc" placeholder="选填"></label>
              <label class="nl4-span-2">当年原事 *<input class="nl4-input" id="nl4-ec-cause" placeholder="如：在集市当众揭穿了摊主的短斤少两"></label>
-             <label class="nl4-span-2">潜伏/初始心态（可选）<input class="nl4-input" id="nl4-ec-form" placeholder="留空则沿用原事"></label>`,
+             <label class="nl4-span-2">潜伏/初始心态（选填）<input class="nl4-input" id="nl4-ec-form" placeholder="留空则沿用原事"></label>`,
             "add-echo"
           )}
         </div>
@@ -2567,7 +2575,7 @@ export function mountUi(host, engine) {
                      <label>当前拍数<input class="nl4-input" type="number" min="1" data-entry-field="step" value="${esc(a.step ?? 1)}"></label>
                      <label>总拍数<input class="nl4-input" type="number" min="1" data-entry-field="totalSteps" value="${esc(a.totalSteps ?? 3)}"></label>
                      <label class="nl4-span-2">最新进展<textarea class="nl4-textarea" rows="2" data-entry-field="lastBeatSummary">${esc(a.lastBeatSummary || "")}</textarea></label>
-                     <label class="nl4-span-2">余波（可选）<input class="nl4-input" data-entry-field="fallout" value="${esc(a.fallout || "")}"></label>`
+                     <label class="nl4-span-2">余波（选填）<input class="nl4-input" data-entry-field="fallout" value="${esc(a.fallout || "")}"></label>`
                   )}</div>`;
                 }
                 const statusBadge = isActive
@@ -2593,7 +2601,7 @@ export function mountUi(host, engine) {
             "add-arc",
             "添加支线",
             `<label>核心角色 *<input class="nl4-input" id="nl4-arc-npc" placeholder="角色正式名"></label>
-             <label>搭档/牵涉（可选）<input class="nl4-input" id="nl4-arc-partner" placeholder="可选"></label>
+             <label>搭档/牵涉（选填）<input class="nl4-input" id="nl4-arc-partner" placeholder="选填"></label>
              <label>支线标题 *<input class="nl4-input" id="nl4-arc-title" placeholder="如：筹钱还酒馆欠账"></label>
              <label>地点 / 拍数<div class="nl4-row-gap" style="flex-wrap:nowrap"><input class="nl4-input" id="nl4-arc-loc" placeholder="地点"><input class="nl4-input nl4-num" id="nl4-arc-steps" type="number" min="2" max="6" value="3"></div></label>
              <label class="nl4-span-2">起势进展<input class="nl4-input" id="nl4-arc-summary" placeholder="第 1 拍正在发生什么"></label>`,
@@ -2646,7 +2654,7 @@ export function mountUi(host, engine) {
             "add-rumor",
             "添加传闻",
             `<label>地点<input class="nl4-input" id="nl4-rm-loc" placeholder="如：冒险者公会"></label>
-             <label>传出角色（可选）<input class="nl4-input" id="nl4-rm-origin" placeholder="可选"></label>
+             <label>传出角色（选填）<input class="nl4-input" id="nl4-rm-origin" placeholder="选填"></label>
              <label class="nl4-span-2"><span class="nl4-row-gap"><input type="checkbox" id="nl4-rm-secret"> 设为暗中消息</span></label>
              <label class="nl4-span-2">传闻内容 *<input class="nl4-input" id="nl4-rm-content" placeholder="如：听说昨天有人把公会的悬赏板拆去劈柴了"></label>`,
             "add-rumor"
@@ -2685,7 +2693,7 @@ export function mountUi(host, engine) {
                               `<label>角色 A *<input class="nl4-input" data-entry-field="npcA" value="${esc(r.npcs?.[0] || "")}"></label>
                                <label>角色 B *<input class="nl4-input" data-entry-field="npcB" value="${esc(r.npcs?.[1] || "")}"></label>
                                <label>关系标签<input class="nl4-input" data-entry-field="tag" value="${esc(r.tag || "关联")}" placeholder="如：盟友 / 搭档 / 结怨"></label>
-                               <label>仅单方知情（可选）<input class="nl4-input" data-entry-field="secretTo" value="${esc(r.secretTo || "")}" placeholder="留空表示双方都知道"></label>
+                               <label>仅单方知情（选填）<input class="nl4-input" data-entry-field="secretTo" value="${esc(r.secretTo || "")}" placeholder="留空表示双方都知道"></label>
                                <label class="nl4-span-2">关系备注<input class="nl4-input" data-entry-field="note" value="${esc(r.note || "")}"></label>`
                             )}</div>`;
                           }
@@ -2718,7 +2726,7 @@ export function mountUi(host, engine) {
                 `<label>角色 A *<input class="nl4-input" id="nl4-rel-a" placeholder="角色名"></label>
                  <label>角色 B *<input class="nl4-input" id="nl4-rel-b" placeholder="另一角色名"></label>
                  <label>关系标签<input class="nl4-input" id="nl4-rel-tag" value="关联" placeholder="如：搭档 / 盟友 / 债主"></label>
-                 <label>仅单方知情（可选）<input class="nl4-input" id="nl4-rel-secret" placeholder="留空表示双方知情"></label>
+                 <label>仅单方知情（选填）<input class="nl4-input" id="nl4-rel-secret" placeholder="留空表示双方知情"></label>
                  <label class="nl4-span-2">备注<input class="nl4-input" id="nl4-rel-note" placeholder="简述这段关系的原因或状态"></label>`,
                 "add-relation"
               )}
@@ -2742,7 +2750,7 @@ export function mountUi(host, engine) {
                        <label>参与角色（顿号/逗号分隔）*<input class="nl4-input" data-entry-field="npcs" value="${esc((it.npcs || []).join("、"))}"></label>
                        <label>地点<input class="nl4-input" data-entry-field="location" value="${esc(it.location || "")}"></label>
                        <label class="nl4-span-2">事件经过 *<textarea class="nl4-textarea" rows="2" data-entry-field="summary">${esc(it.summary || "")}</textarea></label>
-                       <label class="nl4-span-2">实质余波（可选）<input class="nl4-input" data-entry-field="fallout" value="${esc(it.fallout || "")}"></label>`
+                       <label class="nl4-span-2">实质余波（选填）<input class="nl4-input" data-entry-field="fallout" value="${esc(it.fallout || "")}"></label>`
                     )}</div>`;
                   }
                   const kind = String(it.kind || "互动");
@@ -2776,9 +2784,9 @@ export function mountUi(host, engine) {
             `<label>类型<select class="nl4-input" id="nl4-ix-kind">${renderOpts(["合作", "交易", "赠物", "争执", "求助", "结盟", "撞破", "暗算", "传信", "互动"], "合作")}</select></label>
              <label>可见性<select class="nl4-input" id="nl4-ix-vis">${renderOpts([["mutual", "双方知情"], ["oneway", "单向（暗中）"]], "mutual")}</select></label>
              <label>参与角色（顿号/逗号分隔）*<input class="nl4-input" id="nl4-ix-npcs" placeholder="如：阿克娅、惠惠"></label>
-             <label>地点<input class="nl4-input" id="nl4-ix-loc" placeholder="可选"></label>
+             <label>地点<input class="nl4-input" id="nl4-ix-loc" placeholder="选填"></label>
              <label class="nl4-span-2">事件经过 *<input class="nl4-input" id="nl4-ix-summary" placeholder="两位角色在幕后一起做了什么"></label>
-             <label class="nl4-span-2">实质余波（可选）<input class="nl4-input" id="nl4-ix-fallout" placeholder="造成了什么结果"></label>`,
+             <label class="nl4-span-2">实质余波（选填）<input class="nl4-input" id="nl4-ix-fallout" placeholder="造成了什么结果"></label>`,
             "add-interaction"
           )}
         </div>
@@ -2905,6 +2913,10 @@ export function mountUi(host, engine) {
             })}
             ${renderToggleRow({ title: "浏览器直连副 API（推荐）", desc: "开启后直接请求上述端点（绝不经过酒馆主接口）；若遇跨域 CORS 拦截再关闭改走酒馆转发，且需新版酒馆助手支持 custom_api（旧版可能静默走主接口）", attrs: 'data-api="direct"', checked: api.direct !== false })}
           </div>
+          <label style="display:block;margin-top:8px">自定义请求头（选填）
+            <textarea class="nl4-textarea" id="nl4-api-custom-headers" rows="2" data-api="customHeaders" placeholder="每行一条 Key: Value，或填 JSON；支持 {{chatId}} 自动生成会话标识。示例：x-opencode-session: st-{{chatId}}">${esc(api.customHeaders || "")}</textarea>
+            <div class="nl4-muted" style="font-size:11px;margin-top:3px">留空不生效；浏览器直连模式需接口服务端支持该请求头的 CORS 跨域。</div>
+          </label>
           <details style="margin-top:8px" data-details-id="api-compat">
             <summary class="nl4-muted" style="cursor:pointer">🛠️ 进阶兼容（关深度思考 / 附加请求体参数 / 温度开关）</summary>
             <div class="nl4-setting-list" style="margin-top:8px">
@@ -4014,6 +4026,16 @@ export function mountUi(host, engine) {
           ? `已将「${targetNpc}」设为🐾 动物伙伴（已清理旧传闻并启用屏蔽罩）`
           : `已将「${targetNpc}」切回🧑 正常人物`
       );
+      return;
+    }
+    if (act === "fill-habit-trigger") {
+      const val = String(actBtn.dataset.val || "").trim();
+      const box = actBtn.closest?.(".nl4-habit-box") || panel;
+      const trigEl = box?.querySelector?.('[data-habit-input="trigger"]');
+      if (trigEl) {
+        trigEl.value = val;
+        trigEl.focus?.();
+      }
       return;
     }
     if (act === "add-habit") {

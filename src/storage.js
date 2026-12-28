@@ -86,6 +86,7 @@ export function sanitizeApiProfile(raw = {}, fallbackIdx = 0) {
     sendTemperature: src.sendTemperature !== false,
     reasoningEffort,
     extraBody: String(src.extraBody || "").trim(),
+    customHeaders: String(src.customHeaders || "").trim(),
     maxTokens: Number.isFinite(maxTok) && maxTok > 0 ? Math.round(maxTok) : 4096,
     timeoutSec: Number.isFinite(timeout) ? Math.max(15, Math.min(300, Math.round(timeout))) : 180,
     apiRetryCount
@@ -229,7 +230,8 @@ function mergeSettings(raw) {
       apiRetryCount,
       sendTemperature: raw.api?.sendTemperature !== false,
       reasoningEffort: validApiEffort,
-      extraBody: String(raw.api?.extraBody || "").trim()
+      extraBody: String(raw.api?.extraBody || "").trim(),
+      customHeaders: String(raw.api?.customHeaders || "").trim()
     },
     worldbook: {
       ...base.worldbook,

@@ -221,6 +221,149 @@ export function sleepWithAbort(ms, signal = null) {
   });
 }
 
+const HTTP_HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HTTP_HEADER_VALUE_RE = /^[\x20-\x7E\xA0-\xFF]*$/;
+const FORBIDDEN_CUSTOM_HEADERS = new Set([
+  "host",
+  "content-length",
+  "origin",
+  "referer",
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "upgrade",
+  "te",
+  "trailer",
+  "cookie",
+  "cookie2",
+  "date",
+  "dnt",
+  "expect",
+  "via",
+  "accept-encoding",
+  "access-control-request-headers",
+  "access-control-request-method"
+]);
+
+function hashChatIdToHex(chatId) {
+  const s = String(chatId ?? "").trim();
+  if (!s) return "default";
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + ((i + 1) & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
+}
+
+function mergeHttpHeaders(baseHeaders = {}, customHeaders = {}) {
+  const out = {};
+  const keyMap = new Map();
+  const assign = (src) => {
+    if (!src || typeof src !== "object") return;
+    for (const [k, v] of Object.entries(src)) {
+      const lower = String(k).toLowerCase();
+      if (keyMap.has(lower)) {
+        delete out[keyMap.get(lower)];
+      }
+      keyMap.set(lower, k);
+      out[k] = String(v);
+    }
+  };
+  assign(baseHeaders);
+  assign(customHeaders);
+  return out;
+}
+
+/**
+ * Safely parse user-supplied custom HTTP headers (JSON object or multiline Key: Value).
+ * - Replaces {{chatId}} with a stable pure-ASCII 16-char hex digest (or "default" when empty).
+ * - Rejects invalid HTTP tokens, browser-forbidden headers, and non-Latin-1 values to prevent fetch TypeError.
+ * - Never throws; logs console.warn and skips malformed entries.
+ */
+export function parseCustomHeaders(rawText, context = {}) {
+  const trimmed = String(rawText ?? "").trim();
+  if (!trimmed) return {};
+  const safeChatToken = hashChatIdToHex(context?.chatId);
+  const out = {};
+  const lowerKeys = new Map();
+
+  const pushHeader = (rawKey, rawVal, sourceLabel) => {
+    const key = String(rawKey ?? "").trim();
+    if (!key) {
+      console.warn(`[NPCLife v4] 自定义请求头已忽略（键为空）: ${sourceLabel}`);
+      return;
+    }
+    const lower = key.toLowerCase();
+    if (!HTTP_HEADER_TOKEN_RE.test(key)) {
+      console.warn(`[NPCLife v4] 自定义请求头已忽略（非法 Header 名称）: ${key}`);
+      return;
+    }
+    if (FORBIDDEN_CUSTOM_HEADERS.has(lower) || lower.startsWith("proxy-") || lower.startsWith("sec-")) {
+      console.warn(`[NPCLife v4] 自定义请求头已忽略（受限请求头）: ${key}`);
+      return;
+    }
+    if (rawVal === undefined || rawVal === null || typeof rawVal === "object") {
+      console.warn(`[NPCLife v4] 自定义请求头已忽略（值不是文本）: ${key}`);
+      return;
+    }
+    const val = String(rawVal)
+      .replace(/\{\{\s*chatId\s*\}\}/gi, safeChatToken)
+      .replace(/[\r\n]+/g, "")
+      .trim();
+    if (!HTTP_HEADER_VALUE_RE.test(val)) {
+      console.warn(`[NPCLife v4] 自定义请求头已忽略（值含非 ASCII/Latin-1 或控制字符）: ${key}`);
+      return;
+    }
+    if (lowerKeys.has(lower)) {
+      delete out[lowerKeys.get(lower)];
+    }
+    lowerKeys.set(lower, key);
+    out[key] = val;
+  };
+
+  let parsedJson = null;
+  let jsonTried = false;
+  try {
+    parsedJson = JSON.parse(trimmed);
+    jsonTried = true;
+  } catch {
+    if (trimmed.startsWith("{")) {
+      console.warn("[NPCLife v4] 自定义请求头 JSON 解析失败，已安全忽略本次自定义请求头");
+      return {};
+    }
+  }
+  if (jsonTried) {
+    if (!parsedJson || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+      console.warn("[NPCLife v4] 自定义请求头 JSON 必须是键值对象，已安全忽略");
+      return {};
+    }
+    for (const [k, v] of Object.entries(parsedJson)) {
+      pushHeader(k, v, `JSON.${k}`);
+    }
+    return out;
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+    const colonIdx = line.indexOf(":");
+    if (colonIdx <= 0) {
+      console.warn(`[NPCLife v4] 自定义请求头第 ${i + 1} 行缺少冒号或键为空，已跳过`);
+      continue;
+    }
+    const key = line.slice(0, colonIdx);
+    const val = line.slice(colonIdx + 1);
+    pushHeader(key, val, `第 ${i + 1} 行`);
+  }
+  return out;
+}
+
 function parseExtraBodyJson(raw) {
   const s = String(raw || "").trim();
   if (!s) return null;
@@ -276,10 +419,11 @@ function parseChatCompletionResponse(rawText, res, opts = {}) {
 
 async function fetchDirectOnce(api, messages, maxTokens, signal, opts = {}) {
   const url = normalizeEndpoint(api.apiurl);
-  const headers = { "Content-Type": "application/json" };
+  const baseHeaders = { "Content-Type": "application/json" };
   if (api.key && String(api.key).trim()) {
-    headers.Authorization = `Bearer ${String(api.key).trim()}`;
+    baseHeaders.Authorization = `Bearer ${String(api.key).trim()}`;
   }
+  const headers = mergeHttpHeaders(baseHeaders, opts.customHeaders);
   const body = {
     model: String(api.model).trim(),
     messages,
@@ -320,25 +464,40 @@ async function fetchViaStBackendOnce(host, api, messages, maxTokens, signal, opt
     role: m.role || "user",
     content: stripEjsTemplates(String(m.content || ""))
   }));
+  const customHeaders = opts.customHeaders && typeof opts.customHeaders === "object" ? opts.customHeaders : {};
+  const hasCustomHeaders = Object.keys(customHeaders).length > 0;
+  const reasoningExtra = buildReasoningPayload(api, opts.reasoningVariant || "primary");
+  const extra = parseExtraBodyJson(api.extraBody);
   const body = {
-    chat_completion_source: "openai",
-    reverse_proxy: reverseProxy,
-    proxy_password: proxyKey,
+    chat_completion_source: hasCustomHeaders ? "custom" : "openai",
     model,
     messages: cleanMessages,
     stream: false
   };
+  if (hasCustomHeaders) {
+    body.custom_url = reverseProxy;
+    const relayHeaders = mergeHttpHeaders(proxyKey ? { Authorization: `Bearer ${proxyKey}` } : {}, customHeaders);
+    body.custom_include_headers = JSON.stringify(relayHeaders);
+    const includeBody = {
+      ...(reasoningExtra && typeof reasoningExtra === "object" ? reasoningExtra : {}),
+      ...(extra || {})
+    };
+    if (Object.keys(includeBody).length > 0) {
+      body.custom_include_body = JSON.stringify(includeBody);
+    }
+  } else {
+    body.reverse_proxy = reverseProxy;
+    body.proxy_password = proxyKey;
+  }
   if (api.sendTemperature !== false) {
     body.temperature = Number.isFinite(Number(api.temperature)) ? Number(api.temperature) : 0.5;
   }
   if (maxTokens != null && Number(maxTokens) > 0) {
     body.max_tokens = Math.round(Number(maxTokens));
   }
-  const reasoningExtra = buildReasoningPayload(api, opts.reasoningVariant || "primary");
   if (reasoningExtra && typeof reasoningExtra === "object") {
     Object.assign(body, reasoningExtra);
   }
-  const extra = parseExtraBodyJson(api.extraBody);
   if (extra) {
     Object.assign(body, extra);
   }
@@ -468,6 +627,9 @@ export async function callSubApi(host, settings, messages, opts = {}) {
   const route = api.direct !== false ? "直连" : "酒馆转发";
   const timeoutMs = Math.max(15, Math.min(300, Number(api.timeoutSec) || 180)) * 1000;
   let maxTokens = opts.maxTokens != null ? opts.maxTokens : Number(api.maxTokens) || 4096;
+  const chatId = host?.chat?.currentChatId?.() || "";
+  const customHeaders = parseCustomHeaders(api.customHeaders, { chatId });
+  const hasCustomHeaders = Object.keys(customHeaders).length > 0;
 
   const externalSignal = opts.signal || null;
   const execOnce = async (mt, reasoningVariant = "primary") => {
@@ -497,11 +659,11 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       : null;
     try {
       if (api.direct !== false) {
-        return await fetchDirectOnce(api, messages, mt, controller?.signal, { kind, reasoningVariant });
+        return await fetchDirectOnce(api, messages, mt, controller?.signal, { kind, reasoningVariant, customHeaders });
       }
       const st = host?.getST?.();
       if (typeof st?.getRequestHeaders === "function" && typeof fetch === "function") {
-        return await fetchViaStBackendOnce(host, api, messages, mt, controller?.signal, { kind, reasoningVariant });
+        return await fetchViaStBackendOnce(host, api, messages, mt, controller?.signal, { kind, reasoningVariant, customHeaders });
       }
       return await callViaTavernRelayOnce(host, api, messages, mt, timeoutMs, externalSignal);
     } catch (err) {
@@ -649,7 +811,9 @@ export async function callSubApi(host, settings, messages, opts = {}) {
       reason += "（酒馆转发模式在开始新一轮正文时可能被酒馆中断；建议在「接口」开启「浏览器直连」实现与主正文真正并行续跑）";
     }
     if (api.direct !== false && /failed to fetch|networkerror|load failed|cors/i.test(reason)) {
-      reason += "（疑似浏览器跨域 CORS 拦截，请在「接口」关闭「浏览器直连」改走酒馆转发）";
+      reason += hasCustomHeaders
+        ? "（疑似浏览器跨域 CORS 拦截，可能因接口服务端未放行自定义请求头的 CORS 跨域；请在「接口」关闭「浏览器直连」改走酒馆转发）"
+        : "（疑似浏览器跨域 CORS 拦截，请在「接口」关闭「浏览器直连」改走酒馆转发）";
     }
     if (retryUsed > 0) {
       reason += `（已自动重试 ${retryUsed} 次仍失败）`;
@@ -691,9 +855,56 @@ export async function fetchModelList(host, settings) {
   if (!rawUrl) {
     return { ok: false, models: [], error: "请先填写 API 地址" };
   }
+  const chatId = host?.chat?.currentChatId?.() || "";
+  const customHeaders = parseCustomHeaders(api.customHeaders, { chatId });
+  const hasCustomHeaders = Object.keys(customHeaders).length > 0;
 
-  // Try TavernHelper.getModelList first when using relay mode
+  // Relay mode: when custom headers are set, use ST backend status endpoint to forward custom_include_headers
   if (api.direct === false) {
+    const st = host?.getST?.();
+    if (hasCustomHeaders && typeof st?.getRequestHeaders === "function" && typeof fetch === "function") {
+      try {
+        const proxyKey = String(api.key || "").trim();
+        const relayHeaders = mergeHttpHeaders(proxyKey ? { Authorization: `Bearer ${proxyKey}` } : {}, customHeaders);
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 20000) : null;
+        try {
+          const res = await fetch("/api/backends/chat-completions/status", {
+            method: "POST",
+            headers: { ...(st.getRequestHeaders() || {}), "Content-Type": "application/json" },
+            body: JSON.stringify({
+              chat_completion_source: "custom",
+              custom_url: normalizeRelayBaseUrl(rawUrl),
+              custom_include_headers: JSON.stringify(relayHeaders)
+            }),
+            signal: controller?.signal
+          });
+          const text = await res.text();
+          if (!res.ok) {
+            return { ok: false, models: [], error: `HTTP ${res.status}: ${text.slice(0, 160)}` };
+          }
+          const data = JSON.parse(text);
+          const rawList = Array.isArray(data?.data)
+            ? data.data
+            : Array.isArray(data?.models)
+              ? data.models
+              : Array.isArray(data)
+                ? data
+                : [];
+          const ids = rawList
+            .map((m) => (typeof m === "string" ? m : String(m?.id || m?.name || "").replace(/^models\//, "")))
+            .filter(Boolean)
+            .sort();
+          const unique = Array.from(new Set(ids));
+          if (!unique.length) return { ok: false, models: [], error: "接口返回的模型列表为空" };
+          return { ok: true, models: unique };
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch (err) {
+        return { ok: false, models: [], error: err?.name === "AbortError" ? "获取模型列表超时" : String(err?.message || err) };
+      }
+    }
     const th = host?.getTH?.();
     if (th && typeof th.getModelList === "function") {
       try {
@@ -710,10 +921,11 @@ export async function fetchModelList(host, settings) {
   }
 
   const url = normalizeModelsEndpoint(rawUrl);
-  const headers = {};
+  const baseHeaders = {};
   if (api.key && String(api.key).trim()) {
-    headers.Authorization = `Bearer ${String(api.key).trim()}`;
+    baseHeaders.Authorization = `Bearer ${String(api.key).trim()}`;
   }
+  const headers = mergeHttpHeaders(baseHeaders, customHeaders);
 
   try {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -745,7 +957,9 @@ export async function fetchModelList(host, settings) {
   } catch (err) {
     let errMsg = err?.name === "AbortError" ? "获取模型列表超时" : String(err?.message || err);
     if (api.direct !== false && /failed to fetch|networkerror|load failed|cors/i.test(errMsg)) {
-      errMsg += "（疑似浏览器跨域 CORS 拦截，请在「接口」关闭「浏览器直连」改走酒馆转发）";
+      errMsg += hasCustomHeaders
+        ? "（疑似浏览器跨域 CORS 拦截，可能因接口服务端未放行自定义请求头的 CORS 跨域；请在「接口」关闭「浏览器直连」改走酒馆转发）"
+        : "（疑似浏览器跨域 CORS 拦截，请在「接口」关闭「浏览器直连」改走酒馆转发）";
     }
     return {
       ok: false,
