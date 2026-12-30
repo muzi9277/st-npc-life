@@ -637,6 +637,43 @@ export function createHostAdapter(overrides = {}) {
     }
   };
 
+  const llm = {
+    isMainQuietAvailable() {
+      const st = getST();
+      return Boolean(st && typeof st.generateQuietPrompt === "function");
+    },
+    async generateQuiet(quietPrompt, { quietName = PLUGIN_NAME, responseLength = 420 } = {}) {
+      const st = getST();
+      if (!st || typeof st.generateQuietPrompt !== "function") {
+        throw new Error("当前酒馆版本不支持主 API 静默扩写（缺少 generateQuietPrompt），请改用「副 API 扩写」");
+      }
+      const promptStr = String(quietPrompt || "").trim();
+      if (!promptStr) throw new Error("扩写提示词为空");
+      const safeLen = Number.isFinite(Number(responseLength))
+        ? Math.max(120, Math.min(1200, Math.round(Number(responseLength))))
+        : 420;
+      let raw = "";
+      try {
+        raw = await st.generateQuietPrompt({
+          quietPrompt: promptStr,
+          quietToLoud: false,
+          skipWIAN: false,
+          quietName: String(quietName || PLUGIN_NAME),
+          responseLength: safeLen
+        });
+      } catch (err) {
+        // Fallback for older ST builds accepting positional args (quietPrompt, quietToLoud, skipWIAN, quietImage, quietName, responseLength)
+        const msg = String(err?.message || err || "");
+        if (/prompt|string|typeerror/i.test(msg)) {
+          raw = await st.generateQuietPrompt(promptStr, false, false, null, String(quietName || PLUGIN_NAME), safeLen);
+        } else {
+          throw err;
+        }
+      }
+      return String(raw ?? "").trim();
+    }
+  };
+
   return {
     getST,
     getTH,
@@ -645,7 +682,8 @@ export function createHostAdapter(overrides = {}) {
     storage,
     worldbook,
     prompt,
-    events
+    events,
+    llm
   };
 }
 

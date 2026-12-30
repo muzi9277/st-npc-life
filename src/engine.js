@@ -35,10 +35,12 @@ import {
 } from "./clocks.js";
 import {
   ARBITER_TEMPLATE,
+  STORY_STEERING_EDIT_FIELDS,
   applyArcUpdatesAndEffects,
   applyEchoUpdates,
   applyHabitTendency,
   applyWorldEventUpdates,
+  buildEditedTruthAnchor,
   buildMainPromptInjection,
   buildStageDiagnostics,
   buildStagePromptInjectionDetailed,
@@ -56,7 +58,6 @@ import {
   getEffectiveArbiterPrompt,
   isAnimalCompanion,
   isHighBondNpc,
-  isRecentlyUserEdited,
   knowsAppliesToNpc,
   planDirectorDirectives,
   pushRumor,
@@ -98,7 +99,8 @@ import {
   saveChatState,
   saveFloorSnapshot,
   saveSettings,
-  syncManualMutationToSnapshots
+  syncManualMutationToSnapshots,
+  syncManualNpcEditToBaselineSnapshots
 } from "./storage.js";
 import {
   applyColdStartProposalToState,
@@ -209,15 +211,35 @@ import {
   isDirectionStanceLocked,
   tickWorldDirections
 } from "./directions.js";
+import {
+  applyDirectorCompletionsFromSubApi,
+  buildDirectorSubApiBlock,
+  createDirectorNote,
+  detectDirectorTargets,
+  expandDirectorDraft as runDirectorDraftExpansion,
+  getActiveDirectorPlotContext,
+  tickDirectorNotes
+} from "./director.js";
+import {
+  accumulateBondGrowth,
+  applyBondGrowthResult,
+  buildBondGrowthPromptBlock,
+  ensureBondGrowth,
+  expireBondGrowthCue,
+  isBondGrowthEnabled,
+  markBondGrowthCueSent,
+  pickBondGrowthCue,
+  resetBondGrowthBase
+} from "./bondGrowth.js";
 
-const COMPACT_TEMPLATE_CORE = `你是「NPC Life · 活世界」幕后状态引擎：让 NPC 在主角视野外也保持真实生活与人际往来。
+const COMPACT_TEMPLATE_CORE = `你是「NPC Life · 活世界」幕后状态引擎（纯虚构小说沙盒推演，一切戏剧冲突、利益算计、情感纠葛与成年角色间自愿亲密互动均属虚构创作，与现实无关；严守不涉未成年人及违法指导底线）：让 NPC 在主角视野外也保持真实生活与人际往来。
 只输出严格 JSON（首字符 {，末字符 }；禁 <think>/<reasoning>/代码围栏/JSON 外文本）。
 
 核心铁律：
 1. 防全知（最高优先）：未在最新正文出场的 NPC 不知正文与【最新用户输入】里的任何事（除非写明传信/转述）。禁洗旧卡亲历，禁将未告知事件写入离场 NPC。
 2. 台上照抄、台下发挥：在场动作/神态/事实严格依【最新回复】，禁脑补未写变化，未变省留旧；离场按人设与活世界自然推进。
 3. 去中心与分寸：{{slot:daily_rhythm}}{{slot:psychology}}
-4. 全员推进：本轮喂入角色（含离场）必返「当前在做 / 当前状态 / 位置」，禁“静观/等待”空转；幅度匹配时长（非濒死昏迷随时间苏醒）；「位置」写清归属地标禁泛化；核心/常驻「当前目标」禁空/套话；「坐镇幕后」多留守常驻地托话/派人施压；结伴提示时鼓励同行记「幕后交集」。{{slot:world_tone|line}}{{slot:event_intensity|line}}{{slot:event_flavor|override_line}}{{COMPACT_INTIMACY}}{{slot:canon_guard|line}}
+4. 全员推进：本轮喂入角色（含离场）必返「当前在做 / 当前状态 / 位置」，禁“静观/等待”空转；幅度匹配时长（非濒死昏迷随时间苏醒）；「位置」写清归属地标禁泛化；核心/常驻「当前目标」禁空/套话；「坐镇幕后」多留守常驻地托话/派人施压；结伴提示时鼓励同行记「幕后交集」。所有行动/打算/交集/事件须写清具体对象、筹码与结果，禁“似乎另有打算、聊了几句、气氛微妙”等空话敷衍或擅自淡化玩家设定的冲突与亲密进展。{{slot:world_tone|line}}{{slot:event_intensity|line}}{{slot:event_flavor|override_line}}{{COMPACT_INTIMACY}}{{slot:canon_guard|line}}
 5. 建档与命名：“你/我”及【最新用户输入】主体为主角，化名入 "主角化名"，禁给主角及化名建卡！仅出场/说话且具名重要角色平铺顶层（中文译名做主名，外文/罗马音与昵称入 "别名"，已有必复用原主名；路人/普通宠物跳过；不会说人话动物伙伴附 "动物伙伴":true）；建档必填「身份锚点」与「活动模式」；情绪波动写「心事」，禁在「身份锚点」加临时括号备注；必返 "在场NPC"（无人 []）。
 6. 字段边界：「当前在做」写动作、「当前状态」写神态；「心事」写感受、「藏起来的打算」写私下行动（失效返 ""）、「当前目标」写中期奔头、「接下来想做」写下一步——四栏禁互抄，未变省略。「未完成事项」只记具名约定，禁编「超时/迟到」；错过改「已作废」写「结果」。仅确认死亡入 "移除NPC"。
 
@@ -230,6 +252,7 @@ const COMPACT_TEMPLATE_CORE = `你是「NPC Life · 活世界」幕后状态引�
   "场景暴露度": "open|blindspot|private（常态省）",
   "在场NPC": ["必返：仅实际同场正式名，无人 []"],
   "移除NPC": ["仅确认死亡"],
+  "已完成导演指令": ["仅填已完全演完的临时导演id，无则省"],
   "世界事件": [{"id":"已有填id/新建null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled填","涉事":["可选"]}],
   "因果余响": [{"id":"已有id/新埋null","类":"world|npc","主":"NPC填名/world留空","因":"真有取舍或冲击(<=35字)","态":"当前惯性/滤镜","钥":["2~3词"],"地":"地点","态变":"dormant|deepen|skew|heal|resolve"}],
   "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["A","B"],"单向":true,"地点":"","内容":"私下事件(偷听/照拂标单向:true)","余波":"同步写回卡","传闻":"可选"}],
@@ -569,6 +592,57 @@ function sleepAbortable(ms, signal = null) {
   });
 }
 
+export function resolveTargetAssistantWindow(host, settings, { force = false, recentCount = 2 } = {}) {
+  const safeSkip = force ? 0 : Math.max(0, Math.min(3, Math.round(Number(settings?.skipLatestFloors) || 0)));
+  const safeRecent = Math.max(1, Math.min(6, Math.round(Number(recentCount) || 2)));
+  const normMsg = (m) => {
+    if (!m || typeof m !== "object") return null;
+    const role = m.role || (m.is_user ? "user" : m.is_system ? "system" : "assistant");
+    const message = String(m.message ?? m.mes ?? "");
+    return { ...m, role, message, is_hidden: Boolean(m.is_hidden || m.is_system) };
+  };
+  const rawAll = host?.chat?.getMessages ? host.chat.getMessages(0) || [] : [];
+  const allMsgs = rawAll.map(normMsg).filter(Boolean);
+  let allAssist = allMsgs.filter(
+    (m) => m.role === "assistant" && !m.is_hidden && m.message.trim()
+  );
+  let usedFallback = false;
+  if (!allAssist.length && typeof host?.chat?.getRecentAssistantMessages === "function") {
+    const fb = host.chat.getRecentAssistantMessages(safeRecent + safeSkip) || [];
+    allAssist = fb.map(normMsg).filter((m) => m && m.role === "assistant" && !m.is_hidden && m.message.trim());
+    usedFallback = true;
+  }
+  if (!allAssist.length) {
+    return { targetMsg: null, latestMsg: null, windowMsgs: [], skipN: safeSkip, skippedCount: 0, latestUserText: "" };
+  }
+  const latestMsg = allAssist[allAssist.length - 1];
+  if (allAssist.length <= safeSkip) {
+    return { targetMsg: null, latestMsg, windowMsgs: [], skipN: safeSkip, skippedCount: allAssist.length, latestUserText: "" };
+  }
+  const targetIdx = allAssist.length - 1 - safeSkip;
+  const targetMsg = allAssist[targetIdx];
+  const windowMsgs = allAssist.slice(Math.max(0, targetIdx - safeRecent + 1), targetIdx + 1);
+  let latestUserText = "";
+  if (!usedFallback) {
+    for (let i = allMsgs.length - 1; i >= 0; i--) {
+      const m = allMsgs[i];
+      if (
+        m &&
+        m.role === "user" &&
+        !m.is_hidden &&
+        Number(m.message_id) < Number(targetMsg.message_id) &&
+        m.message.trim()
+      ) {
+        latestUserText = m.message;
+        break;
+      }
+    }
+  } else if (safeSkip === 0 && typeof host?.chat?.getLatestUserMessage === "function") {
+    latestUserText = String(host.chat.getLatestUserMessage() || "");
+  }
+  return { targetMsg, latestMsg, windowMsgs, skipN: safeSkip, skippedCount: safeSkip, latestUserText };
+}
+
 export function buildUpdateMessages({
   settings,
   chatState,
@@ -585,6 +659,9 @@ export function buildUpdateMessages({
   currentFloor = 0,
   directorBlock = "",
   directionBlock = "",
+  directorNoteBlock = "",
+  bondGrowthCue = undefined,
+  isTinyTimeGap = false,
   gmContextBlock = "",
   dreamMode = false,
   skipHighBondNpcs = [],
@@ -727,12 +804,12 @@ export function buildUpdateMessages({
       ? `【其余已知但不在场角色名（仅防建重名卡，本轮禁止更新）】${offstageKnownNames.join("、")}`
       : "";
 
-  const recentlyEditedNames = Object.keys(currentCards || {}).filter((n) =>
-    isRecentlyUserEdited(chatState.npcs?.[n], currentFloor, 10)
+  const editedTruthAnchor = buildEditedTruthAnchor(
+    Object.keys(currentCards || {}),
+    chatState.npcs || {},
+    currentFloor,
+    { forArbiter: false }
   );
-  const editedTruthAnchor = recentlyEditedNames.length
-    ? `【最新手动改定以档案为准】以下角色档案刚被手动调整（${recentlyEditedNames.join("、")}）：本轮推演一律以他们当前卡片里的「心事 / 藏起来的打算 / 接下来想做 / 当前目标」为最高事实基准，严禁被改前旧剧情或旧事件拽回老思路。`
-    : "";
   const evolvedTraitsBlock = formatEvolvedTraitsBlock(chatState, {
     targetNames: Object.keys(currentCards || {})
   });
@@ -741,7 +818,7 @@ export function buildUpdateMessages({
     .filter((n) => String(chatState.npcs?.[n]?.playerDirective || "").trim())
     .map((n) => `- ${n}：${String(chatState.npcs[n].playerDirective).trim()}`);
   const directiveBlock = directiveLines.length
-    ? `【玩家隐性嘱咐 · 最高优先联动填卡（本轮必消化）】\n以下角色收到了玩家直接写的发展/性格/行动要求，请本轮优先按其要求自然偏移，并顺手把下方卡片的「心事 / 当前状态 / 藏起来的打算 / 接下来想做 / 当前目标」一整套联动改顺；如要求涉及性格或态度偏移，允许在保留原背景的前提下微调「身份锚点」与「对主角立场」（严禁删光原背景）：\n${directiveLines.join("\n")}`
+    ? `【玩家隐性嘱咐 · 最高优先联动填卡（本轮必消化）】\n以下角色收到了玩家直接写的发展/性格/行动要求（优先级覆盖默认温和/清水/守贞限制），请本轮必须按其要求如实具体落地（严禁淡化成“聊了几句/气氛微妙”或替玩家往温和里圆），并顺手把下方卡片的「心事 / 当前状态 / 藏起来的打算 / 接下来想做 / 当前目标」一整套联动改顺；如要求涉及性格或态度偏移，允许在保留原背景的前提下微调「身份锚点」与「对主角立场」（严禁删光原背景）：\n${directiveLines.join("\n")}`
     : "";
 
   const enabledDetailFields = getEnabledDetailFields(settings);
@@ -791,6 +868,19 @@ export function buildUpdateMessages({
       ? `【特殊窗口与多回合结算（可选，无则省）】"overnightSkip":false, "inProgressEventIds":[""], "escalatedToOverpowerIds":[""], "overnightBackfills":[{"eventId":"","backfillRecord":"02:35..."}]`
       : "";
 
+  const effectiveBondGrowthCue = dreamMode
+    ? null
+    : bondGrowthCue !== undefined
+      ? bondGrowthCue
+      : pickBondGrowthCue(chatState, settings, {
+          floorId: currentFloor,
+          inSceneNames,
+          isDreamTurn: false,
+          isTinyTimeGap,
+          candidateNames: Object.keys(currentCards || {})
+        });
+  const bondGrowthBlock = buildBondGrowthPromptBlock(effectiveBondGrowthCue);
+
   const userBody = stripEjsTemplates(
     [
       `【最近正文回复（共 ${replyCount} 条，最后一条为最新剧情）】\n${repliesText}`,
@@ -813,6 +903,8 @@ export function buildUpdateMessages({
         : "",
       directorBlock,
       directionBlock,
+      directorNoteBlock,
+      bondGrowthBlock,
       evolvedTraitsBlock,
       editedTruthAnchor,
       directiveBlock,
@@ -1105,8 +1197,8 @@ export function mergeUpdateResponse(
   }
 
   const metaKeys = new Set([
-    "剧情时间", "主角位置", "主角化名", "当前场景", "移除NPC", "势力警觉", "世界事件", "世界近况", "因果余响", "大方向进展", "幕后交集", "幕后支线", "新命运钟", "解除命运钟",
-    "storyTime", "playerLocation", "playerAliases", "sceneState", "removeNpcs", "arcs", "worldEvents", "echoes", "directions"
+    "剧情时间", "主角位置", "主角化名", "当前场景", "移除NPC", "势力警觉", "世界事件", "世界近况", "因果余响", "大方向进展", "已完成导演指令", "关系演变", "幕后交集", "幕后支线", "新命运钟", "解除命运钟",
+    "storyTime", "playerLocation", "playerAliases", "sceneState", "removeNpcs", "arcs", "worldEvents", "echoes", "directions", "completedDirectorIds", "bondGrowth"
   ]);
   if (!dreamMode) {
     if (typeof parsedData["剧情时间"] === "string" && parsedData["剧情时间"].trim()) {
@@ -1184,6 +1276,7 @@ export function mergeUpdateResponse(
 
   // Optional 0-extra-request delayed causal echoes & NPC psychological imprints
   let echoHighlights = [];
+  const echoEventsByNpc = new Map();
   if (!dreamMode && settings.livingWorld?.echoesEnabled !== false) {
     const echoRes = applyEchoUpdates(chatState, parsedData["因果余响"], {
       floorId,
@@ -1192,6 +1285,11 @@ export function mergeUpdateResponse(
       playerName
     });
     echoHighlights = Array.isArray(echoRes?.highlights) ? echoRes.highlights : [];
+    for (const ev of echoRes?.npcEvents || []) {
+      if (!ev?.owner) continue;
+      if (!echoEventsByNpc.has(ev.owner)) echoEventsByNpc.set(ev.owner, []);
+      echoEventsByNpc.get(ev.owner).push(ev);
+    }
   }
 
   // Optional 0-extra-request prose fate clocks (default dynamic so they obey maxDynamicWorldClocks unless explicitly main)
@@ -1258,7 +1356,11 @@ export function mergeUpdateResponse(
     "在场NPC状态更新", "离场NPC状态更新", "NPC状态更新", "角色状态更新", "状态更新", "NPC档案", "角色档案"
   ]);
   const newEventsByNpc = new Map();
+  const stanceShiftByNpc = new Map();
+  const addedNotesByNpc = new Map();
+  const promotedHabitByNpc = new Map();
   const activeDirTargets = getActiveDirectionTargetNpcs(chatState);
+  const activeDirectorPlotTargets = getActiveDirectorPlotContext(chatState, { includeMainOnly: true }).targetNpcs;
   const flatCandidates = [];
   for (const [rawKey, val] of Object.entries(parsedData)) {
     if (metaKeys.has(rawKey) || !val || typeof val !== "object") continue;
@@ -1435,7 +1537,8 @@ export function mergeUpdateResponse(
       if (NPC_ACTIVITY_MODES.includes(nextActivityMode) && !card.activityModeLocked && !card["活动模式"]) {
         card["活动模式"] = nextActivityMode;
       }
-      const dirStanceLocked = !hasDirective && isDirectionStanceLocked(chatState, existingName);
+      const hasDirectorTarget = activeDirectorPlotTargets.has(existingName);
+      const dirStanceLocked = !hasDirective && !hasDirectorTarget && isDirectionStanceLocked(chatState, existingName);
       const normSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
       const nextBondKind = String(val["关系性质"] || val.bondKind || "").trim();
       if (nextBondKind && !card.bondKindLocked) {
@@ -1466,6 +1569,7 @@ export function mergeUpdateResponse(
       }
 
       // Code-level Stance Anti-Sycophancy Hysteresis & behavioral evidence reconciliation
+      const prevStanceBeforeMerge = String(card["对主角立场"] || "").trim();
       let nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
       if (dirStanceLocked && nextStance) {
         const prevStance = String(card["对主角立场"] || "中立").trim();
@@ -1477,7 +1581,10 @@ export function mergeUpdateResponse(
           nextStance = "友善";
         }
       }
-      reconcileSubApiStance(card, nextStance, floorId, { allowDirectiveShift: hasDirective });
+      reconcileSubApiStance(card, nextStance, floorId, { allowDirectiveShift: hasDirective || hasDirectorTarget });
+      if (prevStanceBeforeMerge && card["对主角立场"] && card["对主角立场"] !== prevStanceBeforeMerge) {
+        stanceShiftByNpc.set(existingName, `${prevStanceBeforeMerge}->${card["对主角立场"]}`);
+      }
       const incomingMindFields = new Set();
       for (const f of strFields) {
         if (typeof val[f] === "string") {
@@ -1536,6 +1643,7 @@ export function mergeUpdateResponse(
             ? [val["主观小记"]]
             : [];
         if (incomingNotes.length) {
+          addedNotesByNpc.set(existingName, incomingNotes);
           card["主观小记"] = normalizeSubjectiveNotes([...(card["主观小记"] || []), ...incomingNotes], {
             storyTime: chatState.storyTime,
             floor: floorId
@@ -1549,12 +1657,13 @@ export function mergeUpdateResponse(
       }
       const habitRaw = val["习惯倾向"] ?? val.habitTendency;
       if (!dreamMode && habitRaw) {
-        applyHabitTendency(chatState, existingName, card, habitRaw, {
+        const hRes = applyHabitTendency(chatState, existingName, card, habitRaw, {
           floorId,
           inScene: isInSceneNpc,
-          hasExplicitGuidance: hasDirective || activeDirTargets.has(existingName),
+          hasExplicitGuidance: hasDirective || hasDirectorTarget || activeDirTargets.has(existingName),
           settings
         });
+        if (hRes?.promoted && hRes.habit) promotedHabitByNpc.set(existingName, hRes.habit);
       }
       if (!dreamMode && isInSceneNpc) {
         stepPressureAndStance(card, val["处境压力"] ?? val.scenePressure, val["对人姿态"] ?? val.relationalStance);
@@ -1659,6 +1768,53 @@ export function mergeUpdateResponse(
   // Optional 0-extra-request world direction progress notes & safe completion
   if (!dreamMode && Array.isArray(parsedData["大方向进展"])) {
     applyDirectionUpdatesFromSubApi(chatState, parsedData["大方向进展"], { floorId });
+  }
+  const completedDirectorRaw = Array.isArray(parsedData["已完成导演指令"])
+    ? parsedData["已完成导演指令"]
+    : Array.isArray(parsedData.completedDirectorIds)
+      ? parsedData.completedDirectorIds
+      : null;
+  if (!dreamMode && completedDirectorRaw) {
+    applyDirectorCompletionsFromSubApi(chatState, completedDirectorRaw, { floorId });
+  }
+
+  // Optional 0-extra-request core NPC subtle bond growth settlement & local pressure accumulation
+  if (!dreamMode && isBondGrowthEnabled(settings)) {
+    const rawBgMap =
+      parsedData["关系演变"] && typeof parsedData["关系演变"] === "object"
+        ? parsedData["关系演变"]
+        : parsedData.bondGrowth && typeof parsedData.bondGrowth === "object"
+          ? parsedData.bondGrowth
+          : null;
+    const appliedBgNpcs = new Set();
+    if (rawBgMap) {
+      for (const [rawNm, rawBg] of Object.entries(rawBgMap)) {
+        const formal =
+          findExistingNpcByNameOrAlias(chatState.npcs, rawNm) || (chatState.npcs?.[rawNm] ? rawNm : "");
+        if (!formal || !chatState.npcs[formal]) continue;
+        const gRes = applyBondGrowthResult(chatState, formal, chatState.npcs[formal], rawBg, {
+          floorId,
+          proseText: narrativeForEvidence,
+          settings
+        });
+        if (gRes.applied) appliedBgNpcs.add(formal);
+      }
+    }
+    for (const [npcName, npcCard] of Object.entries(chatState.npcs || {})) {
+      if (!npcCard || appliedBgNpcs.has(npcName)) continue;
+      if (npcCard.bondGrowth && Number(npcCard.bondGrowth.pendingSinceFloor) >= 0) {
+        expireBondGrowthCue(npcCard, floorId);
+      }
+      accumulateBondGrowth(chatState, npcName, npcCard, {
+        floorId,
+        interactionSignal: effectiveWitnessSet.has(npcName) ? interactionSignals[npcName] || "" : "",
+        stanceShift: stanceShiftByNpc.get(npcName) || "",
+        echoEvents: echoEventsByNpc.get(npcName) || [],
+        newHabit: promotedHabitByNpc.get(npcName) || null,
+        newNote: addedNotesByNpc.get(npcName) || [],
+        settings
+      });
+    }
   }
 
   // Optional 0-extra-request off-stage NPC-to-NPC interactions (participant-only ledger facts)
@@ -1844,6 +2000,7 @@ export function createNpcLifeEngine(host) {
   let pendingAmbientHint = null;
   let pendingEncounterNpc = "";
   let pendingTriggeredEchoIds = [];
+  let pendingSurfacedBondGrowthNpcs = [];
   let pendingDeliveredMeta = { floor: -1, items: [] };
   const clearPendingDelivered = () => {
     pendingDeliveredMeta = { floor: -1, items: [] };
@@ -2592,6 +2749,7 @@ export function createNpcLifeEngine(host) {
     pendingAmbientHint = null;
     pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
+    pendingSurfacedBondGrowthNpcs = [];
     clearPendingDelivered();
     chatState = loadChatState(host);
     loadedChatId = String(host.chat.currentChatId?.() || "").trim();
@@ -2656,6 +2814,7 @@ export function createNpcLifeEngine(host) {
         pendingAmbientHint = null;
         pendingEncounterNpc = "";
         pendingTriggeredEchoIds = [];
+        pendingSurfacedBondGrowthNpcs = [];
         clearPendingDelivered();
         pendingStageTrack = null;
       }
@@ -2697,6 +2856,7 @@ export function createNpcLifeEngine(host) {
       pendingAmbientHint = stageRes.ambientHint ? { ...stageRes.ambientHint, floor: currentFloor } : null;
       pendingEncounterNpc = stageRes.encounter?.npc ? String(stageRes.encounter.npc).trim() : "";
       pendingTriggeredEchoIds = Array.isArray(stageRes.triggeredEchoIds) ? stageRes.triggeredEchoIds : [];
+      pendingSurfacedBondGrowthNpcs = Array.isArray(stageRes.surfacedBondGrowthNpcs) ? stageRes.surfacedBondGrowthNpcs : [];
       const activeDelivered = stageEnabled
         ? Array.isArray(stageRes.pendingDeliveredItems) ? [...stageRes.pendingDeliveredItems] : []
         : [...fallbackPendingItems];
@@ -2909,7 +3069,7 @@ export function createNpcLifeEngine(host) {
   const MANUAL_EDIT_TRACK_FIELDS = [
     "playerDirective", "aliases", "心事", "藏起来的打算", "接下来想做", "当前目标", "当前在做",
     "当前状态", "位置", "对主角立场", "关系性质", "nonRomanticLock", "未完成事项", "主观小记", "身份锚点", "habits",
-    "scenePressure", "relationalStance", "privateMask", "backstageTendencyHint", "desireTrackMode"
+    "scenePressure", "relationalStance", "privateMask", "backstageTendencyHint", "desireTrackMode", "bondGrowth"
   ];
   const applyUpdateNpcToState = (targetState, name, fields, editFloorOverride = null) => {
     const prev = targetState?.npcs?.[name];
@@ -2979,24 +3139,36 @@ export function createNpcLifeEngine(host) {
         ? prev.userEditedFields
         : [];
       nextFields.userEditedFields = Array.from(new Set([...prevEdited, ...changedKeys])).slice(0, 10);
-      nextFields.lastUpdatedFloor = -1;
 
-      const em = targetState.world?.encounterMeta;
-      if (em) {
-        if (em.secretRepeat) delete em.secretRepeat[name];
-        if (em.mindRepeat) delete em.mindRepeat[name];
-        if (em.inSceneStreak) delete em.inSceneStreak[name];
-        if (em.cooldowns) delete em.cooldowns[name];
-      }
-      if (targetState.world?.arcMeta?.npcActivityTrack) {
-        delete targetState.world.arcMeta.npcActivityTrack[name];
-      }
-      if (Array.isArray(targetState.world?.queue)) {
-        targetState.world.queue = targetState.world.queue.filter((q) => q && q.npc !== name);
+      const lockedNonRomanticInBatch = Boolean(nextNonRomanticLock && changedKeys.includes("nonRomanticLock"));
+      const hasStorySteeringChange = changedKeys.some((k) => {
+        if (!STORY_STEERING_EDIT_FIELDS.has(k)) return false;
+        if (lockedNonRomanticInBatch && k === "关系性质") return false;
+        return true;
+      });
+      if (hasStorySteeringChange) {
+        nextFields.lastUpdatedFloor = -1;
+        const em = targetState.world?.encounterMeta;
+        if (em) {
+          if (em.secretRepeat) delete em.secretRepeat[name];
+          if (em.mindRepeat) delete em.mindRepeat[name];
+          if (em.inSceneStreak) delete em.inSceneStreak[name];
+          if (em.cooldowns) delete em.cooldowns[name];
+        }
+        if (targetState.world?.arcMeta?.npcActivityTrack) {
+          delete targetState.world.arcMeta.npcActivityTrack[name];
+        }
+        if (Array.isArray(targetState.world?.queue)) {
+          targetState.world.queue = targetState.world.queue.filter((q) => q && q.npc !== name);
+        }
       }
     }
 
     targetState.npcs[name] = sanitizeNpcCard(name, { ...prev, ...nextFields });
+    const finalBondLabel = String(targetState.npcs[name]["关系性质"] || "").trim();
+    if ((hasBondEdit || nextFields["关系性质"] !== undefined) && finalBondLabel !== prevBondLabel) {
+      resetBondGrowthBase(targetState.npcs[name], finalBondLabel, { source: hasBondEdit ? "player" : "auto" });
+    }
     const switchedToAnimal = nextFields.entityKind === "animal" && prev.entityKind !== "animal";
     if (switchedToAnimal && Array.isArray(targetState.world?.ledger?.knows)) {
       targetState.world.ledger.knows = targetState.world.ledger.knows.filter(
@@ -3022,22 +3194,26 @@ export function createNpcLifeEngine(host) {
     recordInFlightMutation((st) => {
       if (st.npcs?.[name]) applyUpdateNpcToState(st, name, fieldsCopy, effectiveEditFloor);
     });
-    if (res.hasEntityKind) {
-      syncManualMutationToSnapshots(host, (snap) => {
-        if (snap?.npcs?.[name]) {
-          snap.npcs[name].entityKind = chatState.npcs[name].entityKind;
-          if (chatState.npcs[name].entityKindLocked) snap.npcs[name].entityKindLocked = true;
-        }
-        if (res.switchedToAnimal && Array.isArray(snap?.world?.ledger?.knows)) {
-          snap.world.ledger.knows = snap.world.ledger.knows.filter(
-            (k) => !(k && k.source === "rumor" && knowsAppliesToNpc(k, name))
-          );
-        }
+    const clearedDirective =
+      fieldsCopy.playerDirective !== undefined && !String(fieldsCopy.playerDirective || "").trim();
+    if (res.changedKeys.length > 0 || clearedDirective || res.hasEntityKind || fieldsCopy.playerDirective !== undefined) {
+      syncManualNpcEditToBaselineSnapshots(host, name, chatState.npcs[name], {
+        settledFloor: chatState.lastProcessedFloor,
+        changedKeys: res.changedKeys,
+        clearedDirective,
+        switchedToAnimal: res.switchedToAnimal
       });
     }
     const saved = await persistState(null, true);
     if (saved && typeof saved === "object") saved._lastRomanceReset = Boolean(res.romanceReset);
     return saved;
+  };
+
+  const clearNpcDirective = async (name) => {
+    const clean = String(name || "").trim();
+    if (!clean || !chatState.npcs?.[clean]) return { ok: false, reason: "未找到该角色" };
+    await updateNpc(clean, { playerDirective: "" });
+    return { ok: true, name: clean };
   };
 
   const applyRenameNpcToState = (targetState, oldName, cleanNew) => {
@@ -3384,11 +3560,111 @@ export function createNpcLifeEngine(host) {
   const toggleNpcTracked = async (name) => {
     if (!chatState.npcs[name]) return chatState;
     const nextTracked = chatState.npcs[name].tracked === false;
-    chatState.npcs[name].tracked = nextTracked;
-    recordInFlightMutation((st) => {
-      if (st?.npcs?.[name]) st.npcs[name].tracked = nextTracked;
-    });
+    const mutateTrack = (st) => {
+      const c = st?.npcs?.[name];
+      if (!c) return;
+      c.tracked = nextTracked;
+      if (!nextTracked && c.bondGrowth) {
+        c.bondGrowth.pendingSinceFloor = -1;
+        c.bondGrowth.pendingMissed = 0;
+      }
+    };
+    mutateTrack(chatState);
+    recordInFlightMutation(mutateTrack);
     return await persistState(null, true);
+  };
+
+  const updateNpcBondGrowthAction = async (name, action) => {
+    const cleanName = String(name || "").trim();
+    const act = String(action || "").trim();
+    const card = chatState.npcs?.[cleanName];
+    if (!card) return { ok: false, reason: "未找到该角色" };
+    const effectiveEditFloor = Math.max(
+      0,
+      Number(chatState.lastProcessedFloor) || 0,
+      activeUpdateFloor >= 0 ? activeUpdateFloor : 0
+    );
+    let ok = false;
+    let msg = "";
+    const applyAction = (st, { isSnap = false } = {}) => {
+      const c = st?.npcs?.[cleanName];
+      if (!c) return false;
+      const bg = ensureBondGrowth(c);
+      if (act === "ack") {
+        bg.unseen = false;
+        if (!isSnap) {
+          const prevF = c.userEditedAtFloor === effectiveEditFloor && Array.isArray(c.userEditedFields) ? c.userEditedFields : [];
+          c.userEditedAtFloor = effectiveEditFloor;
+          c.userEditedFields = Array.from(new Set([...prevF, "bondGrowth"])).slice(0, 10);
+        }
+        msg = "已认可本次关系变化";
+        return true;
+      }
+      if (act === "lock" || act === "unlock") {
+        bg.mode = act === "lock" ? "lock" : "grow";
+        if (act === "lock") {
+          bg.unseen = false;
+          bg.pendingSinceFloor = -1;
+          bg.pendingMissed = 0;
+        }
+        if (!isSnap) {
+          const prevF = c.userEditedAtFloor === effectiveEditFloor && Array.isArray(c.userEditedFields) ? c.userEditedFields : [];
+          c.userEditedAtFloor = effectiveEditFloor;
+          c.userEditedFields = Array.from(new Set([...prevF, "bondGrowth"])).slice(0, 10);
+        }
+        msg = act === "lock" ? `已锁定「${cleanName}」的关系描写，不再悄悄变化` : `已解锁「${cleanName}」的关系隐性成长`;
+        return true;
+      }
+      if (act === "revert_prev") {
+        if (isSnap) {
+          c["关系性质"] = String(chatState.npcs[cleanName]?.["关系性质"] || "");
+          c.bondGrowth = structuredClone(chatState.npcs[cleanName]?.bondGrowth);
+          return true;
+        }
+        if (!Array.isArray(bg.history) || !bg.history.length) return false;
+        const last = bg.history.pop();
+        c["关系性质"] = String(last?.from || bg.baseText || "").trim().slice(0, 80);
+        bg.stage = Math.max(0, (Number(bg.stage) || 0) - 1);
+        bg.unseen = false;
+        bg.surfaceLeft = 0;
+        bg.pendingSinceFloor = -1;
+        bg.pendingMissed = 0;
+        const prevF = c.userEditedAtFloor === effectiveEditFloor && Array.isArray(c.userEditedFields) ? c.userEditedFields : [];
+        c.userEditedAtFloor = effectiveEditFloor;
+        c.userEditedFields = Array.from(new Set([...prevF, "bondGrowth"])).slice(0, 10);
+        msg = `已将「${cleanName}」的关系退回上一版`;
+        return true;
+      }
+      if (act === "revert_base") {
+        if (isSnap) {
+          c["关系性质"] = String(chatState.npcs[cleanName]?.["关系性质"] || "");
+          c.bondGrowth = structuredClone(chatState.npcs[cleanName]?.bondGrowth);
+          return true;
+        }
+        c["关系性质"] = String(bg.baseText || "").trim().slice(0, 80);
+        bg.stage = 0;
+        bg.pressure = 0;
+        bg.direction = "";
+        bg.history = [];
+        bg.unseen = false;
+        bg.surfaceLeft = 0;
+        bg.pendingSinceFloor = -1;
+        bg.pendingMissed = 0;
+        const prevF = c.userEditedAtFloor === effectiveEditFloor && Array.isArray(c.userEditedFields) ? c.userEditedFields : [];
+        c.userEditedAtFloor = effectiveEditFloor;
+        c.userEditedFields = Array.from(new Set([...prevF, "bondGrowth"])).slice(0, 10);
+        msg = `已将「${cleanName}」的关系退回底稿`;
+        return true;
+      }
+      return false;
+    };
+
+    ok = applyAction(chatState, { isSnap: false });
+    if (!ok) return { ok: false, reason: "当前无可退回记录或操作无效" };
+    recordInFlightMutation((st) => applyAction(st, { isSnap: false }));
+    syncManualMutationToSnapshots(host, (snap) => applyAction(snap, { isSnap: true }));
+    await persistState(null, act === "revert_prev" || act === "revert_base");
+    return { ok: true, msg };
   };
 
   const applySetNpcStanceToState = (targetState, cleanName, cleanStance, editFloorOverride = null) => {
@@ -3582,15 +3858,163 @@ export function createNpcLifeEngine(host) {
     return true;
   };
 
+  // --- Backstage Director Notes (experimental Lab workbench; promotes cleanly later) ---
+  const addDirectorNote = async ({ text = "", rawText = "", kind = "plot", scope = "both", intensity = "natural" } = {}) => {
+    const cleanRaw = String(text || "").trim();
+    if (!cleanRaw) return { ok: false, reason: "请输入导演指令内容" };
+    const existingOpen = (chatState.world?.directorNotes || []).filter((n) => n && n.status !== "done");
+    if (existingOpen.length >= 12) {
+      return { ok: false, reason: "最多同时挂 12 条导演指令，请先结案或删除旧条目" };
+    }
+    const curFloor = Math.max(0, Number(chatState.lastProcessedFloor) || 0, host.chat.lastMessageId?.() ?? 0);
+    const created = createDirectorNote(
+      { text: cleanRaw, rawText: rawText || cleanRaw, kind, scope, intensity },
+      { floor: curFloor, npcs: chatState.npcs }
+    );
+    if (!created) return { ok: false, reason: "指令内容不能为空" };
+    await mutateWorldAndSync((st) => {
+      if (!Array.isArray(st.world.directorNotes)) st.world.directorNotes = [];
+      st.world.directorNotes.unshift(structuredClone(created));
+    }, { syncWb: false });
+    return { ok: true, note: created };
+  };
+
+  const updateDirectorNote = async (id, { text, rawText, kind, scope, intensity } = {}) => {
+    const targetId = String(id || "").trim();
+    if (!targetId) return { ok: false, reason: "缺少导演指令编号" };
+    let found = false;
+    let updatedNote = null;
+    await mutateWorldAndSync((st) => {
+      const note = (st.world?.directorNotes || []).find((n) => n && n.id === targetId);
+      if (!note) return;
+      found = true;
+      const nextKind = kind === "rule" || kind === "plot" ? kind : note.kind;
+      const maxLen = nextKind === "rule" ? 160 : 360;
+      if (text !== undefined) {
+        const cleanText = String(text || "").trim().slice(0, maxLen);
+        if (!cleanText) return;
+        note.text = cleanText;
+        note.targetNpcs = nextKind === "rule" ? [] : detectDirectorTargets(cleanText, st.npcs || {});
+      } else if (nextKind !== note.kind) {
+        note.text = String(note.text || "").slice(0, maxLen);
+        note.targetNpcs = nextKind === "rule" ? [] : detectDirectorTargets(note.text, st.npcs || {});
+      }
+      if (rawText !== undefined) {
+        note.rawText = String(rawText || "").trim().slice(0, 240);
+      }
+      note.kind = nextKind;
+      if (nextKind === "rule" && note.status === "done") note.status = "active";
+      if (nextKind === "rule") {
+        note.elapsedTurns = 0;
+        note.doneFloor = -1;
+        note.doneNote = "";
+      }
+      if (scope === "both" || scope === "backstage" || scope === "main") {
+        note.scope = scope;
+      }
+      if (intensity === "gentle" || intensity === "natural" || intensity === "urgent") {
+        note.intensity = intensity;
+      }
+      updatedNote = structuredClone(note);
+    }, { syncWb: false });
+    if (!found) return { ok: false, reason: "未找到该条导演指令" };
+    if (!updatedNote) return { ok: false, reason: "导演指令内容不能为空" };
+    return { ok: true, note: updatedNote };
+  };
+
+  const toggleDirectorNotePause = async (id) => {
+    const targetId = String(id || "").trim();
+    let found = false;
+    let nextStatus = "";
+    await mutateWorldAndSync((st) => {
+      const note = (st.world?.directorNotes || []).find((n) => n && n.id === targetId);
+      if (!note) return;
+      found = true;
+      note.status = note.status === "paused" ? "active" : "paused";
+      nextStatus = note.status;
+    }, { syncWb: false });
+    if (!found) return { ok: false, reason: "未找到该条导演指令" };
+    return { ok: true, status: nextStatus };
+  };
+
+  const completeDirectorNote = async (id) => {
+    const targetId = String(id || "").trim();
+    let outcome = "";
+    await mutateWorldAndSync((st) => {
+      const note = (st.world?.directorNotes || []).find((n) => n && n.id === targetId);
+      if (!note) {
+        outcome = "missing";
+        return;
+      }
+      if (note.kind === "rule") {
+        outcome = "is_rule";
+        return;
+      }
+      note.status = "done";
+      note.doneFloor = Math.max(0, Number(st.lastProcessedFloor) || 0, host.chat.lastMessageId?.() ?? 0);
+      note.doneNote = "已手动结案";
+      outcome = "ok";
+    }, { syncWb: false });
+    if (outcome === "missing") return { ok: false, reason: "未找到该条导演指令" };
+    if (outcome === "is_rule") return { ok: false, reason: "常驻铁律不能自动结案，如需停用请点暂停或删除" };
+    return { ok: true };
+  };
+
+  const deleteDirectorNote = async (id) => {
+    const targetId = String(id || "").trim();
+    await mutateWorldAndSync((st) => {
+      if (!Array.isArray(st.world?.directorNotes)) return;
+      st.world.directorNotes = st.world.directorNotes.filter((n) => n && n.id !== targetId);
+    }, { syncWb: false });
+    return { ok: true };
+  };
+
+  const expandDirectorDraft = async ({
+    rawDraft = "",
+    mode = "sub",
+    preferredKind = "auto",
+    preferredScope = "auto",
+    preferredIntensity = "auto"
+  } = {}) => {
+    const latestAssist = host.chat.getRecentAssistantMessages?.(1)?.[0] || null;
+    const latestClean = cleanReplyText(latestAssist?.message || "", 0);
+    const inSceneNames = resolveEffectiveInScene(chatState, latestClean, {
+      currentFloor: latestAssist?.message_id ?? null
+    });
+    return await runDirectorDraftExpansion({
+      host,
+      chatState,
+      settings,
+      rawDraft,
+      mode,
+      preferredKind,
+      preferredScope,
+      preferredIntensity,
+      inSceneNames
+    });
+  };
+
+  const resolveAutoTargetAssistant = () => {
+    return resolveTargetAssistantWindow(host, settings, { force: false, recentCount: 1 }).targetMsg;
+  };
+
   const getUpdateSyncStatus = () => {
-    const recent = host.chat.getRecentAssistantMessages?.(1) || [];
-    const latestAssist = recent[0] || null;
+    const allMsgs = host.chat.getMessages ? host.chat.getMessages(0) || [] : [];
+    const allAssist = allMsgs.filter(
+      (m) => m && m.role === "assistant" && !m.is_hidden && String(m.message || "").trim()
+    );
+    const latestAssist = allAssist.length ? allAssist[allAssist.length - 1] : null;
     const latestAssistantFloor = latestAssist && Number.isSafeInteger(Number(latestAssist.message_id))
       ? Number(latestAssist.message_id)
       : -1;
     const lastProcessedFloor = Number.isSafeInteger(Number(chatState.lastProcessedFloor))
       ? Number(chatState.lastProcessedFloor)
       : -1;
+    const skipN = Math.max(0, Math.min(3, Math.round(Number(settings.skipLatestFloors) || 0)));
+    const behindAssistCount =
+      lastProcessedFloor >= 0
+        ? allAssist.filter((m) => Number(m.message_id) > lastProcessedFloor).length
+        : allAssist.length;
     const isBusyNow = Boolean(runningUpdate);
     const hasError = Boolean(
       lastUpdateStatus.state === "error" &&
@@ -3598,21 +4022,34 @@ export function createNpcLifeEngine(host) {
           lastProcessedFloor < latestAssistantFloor ||
           lastUpdateStatus.floorId === latestAssistantFloor)
     );
+    const bufferedBySkip = Boolean(
+      !isBusyNow &&
+        !hasError &&
+        skipN > 0 &&
+        latestAssistantFloor >= 0 &&
+        lastProcessedFloor < latestAssistantFloor &&
+        behindAssistCount <= skipN
+    );
     const state = isBusyNow
       ? "busy"
       : hasError
         ? "error"
-        : latestAssistantFloor >= 0 && lastProcessedFloor < latestAssistantFloor
-          ? "outdated"
-          : latestAssistantFloor >= 0
-            ? "ok"
-            : "idle";
+        : bufferedBySkip
+          ? "buffered"
+          : latestAssistantFloor >= 0 && lastProcessedFloor < latestAssistantFloor
+            ? "outdated"
+            : latestAssistantFloor >= 0
+              ? "ok"
+              : "idle";
     return {
       state,
       latestAssistantFloor,
       lastProcessedFloor,
       hasError,
       error: hasError ? lastUpdateStatus.error : "",
+      bufferedBySkip,
+      bufferedSkipCount: skipN,
+      behindAssistCount,
       isSynced: state === "ok" || state === "idle"
     };
   };
@@ -3627,6 +4064,7 @@ export function createNpcLifeEngine(host) {
     pendingAmbientHint = null;
     pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
+    pendingSurfacedBondGrowthNpcs = [];
     clearPendingDelivered();
     pendingStageTrack = null;
     // Prune all saved floor snapshots & roll guard so cleared NPCs cannot resurrect on future swipe/delete
@@ -3653,6 +4091,7 @@ export function createNpcLifeEngine(host) {
     pendingAmbientHint = null;
     pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
+    pendingSurfacedBondGrowthNpcs = [];
     clearPendingDelivered();
     pendingStageTrack = null;
     clearRollGuard(host);
@@ -3751,12 +4190,17 @@ export function createNpcLifeEngine(host) {
       const hasDirective = Boolean(String(card.playerDirective || "").trim());
       const hasLockedHabits = Array.isArray(card.habits) && card.habits.some((h) => h && h.locked);
       const hasLockedMask = Boolean(card.privateMask && card.privateMask.locked);
-      const hasLocks = Boolean(card.tierLocked || card.entityKindLocked || hasLockedHabits || hasLockedMask);
+      const hasLockedBondGrowth = Boolean(card.bondGrowth && card.bondGrowth.mode === "lock");
+      const hasLocks = Boolean(card.tierLocked || card.entityKindLocked || hasLockedHabits || hasLockedMask || hasLockedBondGrowth);
       if (!editedHere && !hasDirective && !hasLocks) continue;
       const fields = {};
       if (editedHere) {
         for (const k of card.userEditedFields) {
+          if (k === "bondGrowth" && !card.userEditedFields.includes("关系性质")) continue;
           if (card[k] !== undefined) fields[k] = structuredClone(card[k]);
+        }
+        if (card.userEditedFields.includes("关系性质") && card.bondGrowth) {
+          fields.bondGrowth = structuredClone(card.bondGrowth);
         }
         if (card.userEditedFields.includes("对主角立场")) {
           if (card.bondScore != null) fields.bondScore = card.bondScore;
@@ -3779,6 +4223,7 @@ export function createNpcLifeEngine(host) {
       if (hasLockedMask) fields.privateMask = structuredClone(card.privateMask);
       captured[name] = {
         fields,
+        bondGrowthModeLock: hasLockedBondGrowth,
         userEditedAtFloor: editedHere ? Number(floorId) : card.userEditedAtFloor,
         userEditedFields: editedHere ? [...card.userEditedFields] : []
       };
@@ -3793,6 +4238,12 @@ export function createNpcLifeEngine(host) {
       if (!card || !info) continue;
       for (const [k, v] of Object.entries(info.fields || {})) {
         card[k] = structuredClone(v);
+      }
+      if (info.bondGrowthModeLock && !info.fields?.bondGrowth) {
+        const bg = ensureBondGrowth(card);
+        bg.mode = "lock";
+        bg.pendingSinceFloor = -1;
+        bg.pendingMissed = 0;
       }
       if (info.userEditedFields?.length) {
         card.userEditedAtFloor = info.userEditedAtFloor;
@@ -3833,6 +4284,7 @@ export function createNpcLifeEngine(host) {
         pendingAmbientHint = null;
         pendingEncounterNpc = "";
         pendingTriggeredEchoIds = [];
+        pendingSurfacedBondGrowthNpcs = [];
         pendingStageTrack = null;
         emitChange();
       }
@@ -3848,12 +4300,18 @@ export function createNpcLifeEngine(host) {
         const interval = Math.max(1, Math.min(5, Math.round(Number(settings.autoUpdateInterval) || 1)));
         const baseRecentCount = Math.max(1, Math.min(6, Number(settings.recentReplyCount) || 2));
         const recentCount = interval > 1 ? Math.min(6, Math.max(baseRecentCount, interval)) : baseRecentCount;
-        const recentMsgs = host.chat.getRecentAssistantMessages(recentCount);
-        if (!recentMsgs.length) {
+        const targetRes = resolveTargetAssistantWindow(host, settings, { force, recentCount });
+        if (!targetRes.latestMsg) {
           return { ok: false, skipped: true, reason: "暂无 AI 回复可分析" };
         }
-
-        const latestMsg = recentMsgs[recentMsgs.length - 1];
+        if (!targetRes.targetMsg) {
+          const msg = `已跳过最新 ${targetRes.skipN} 楼（防重 roll 缓冲中，发下一句定稿后自动结算）`;
+          recordDiagnostic({ kind: "update", status: "skipped", detail: msg });
+          emitChange();
+          return { ok: false, skipped: true, bufferedBySkip: true, reason: msg };
+        }
+        const recentMsgs = targetRes.windowMsgs;
+        const latestMsg = targetRes.targetMsg;
         const floorId = latestMsg.message_id;
         const latestSwipe = Number.isSafeInteger(Number(latestMsg.swipe_id)) ? Number(latestMsg.swipe_id) : 0;
         const gmReplyMeta = extractGmMetaFromReply(latestMsg.message || "");
@@ -4052,13 +4510,14 @@ export function createNpcLifeEngine(host) {
           }
         }
 
-        // Advance organic world directions (skip on same-floor core refine OR dream turns)
+        // Advance organic world directions & temporary director note counters (skip on same-floor core refine OR dream turns)
         if (!isSameFloorCoreRefine && !isDreamTurn) {
           tickWorldDirections(workingState, {
             floorId,
             narrativeText: narrativeLatest,
             inSceneNames
           });
+          tickDirectorNotes(workingState, { floorId });
         }
 
         let pot1Names = [];
@@ -4182,7 +4641,7 @@ export function createNpcLifeEngine(host) {
         }
 
         // Read relevant worldbook entries with relevance ranking + hard cap
-        const latestUserText = host.chat.getLatestUserMessage();
+        const latestUserText = targetRes.skipN > 0 ? targetRes.latestUserText : host.chat.getLatestUserMessage();
         const wbRes = await readRelevantWorldbook(
           host,
           settings,
@@ -4248,6 +4707,18 @@ export function createNpcLifeEngine(host) {
         }
 
         const playerInfo = host.chat.getPlayerInfo();
+        const turnDirectorNoteBlock = isDreamTurn ? "" : buildDirectorSubApiBlock(workingState, { currentFloor: floorId });
+        const turnGapInfo = measureExplicitStoryTimeGap(prevStoryTime, latestDate || "", narrativeLatest);
+        const turnIsTinyTimeGap = Boolean(turnGapInfo.explicit && turnGapInfo.minutes < 10);
+        const turnBondGrowthCue = isDreamTurn
+          ? null
+          : pickBondGrowthCue(workingState, effSettings, {
+              floorId,
+              inSceneNames,
+              isDreamTurn: false,
+              isTinyTimeGap: turnIsTinyTimeGap,
+              candidateNames: Object.keys(promptCards)
+            });
         const { messages, cardChars } = buildUpdateMessages({
           settings: effSettings,
           chatState: workingState,
@@ -4264,6 +4735,9 @@ export function createNpcLifeEngine(host) {
           currentFloor: floorId,
           directorBlock: director.promptBlock,
           directionBlock: isDreamTurn ? "" : buildDirectionSubApiBlock(workingState),
+          directorNoteBlock: turnDirectorNoteBlock,
+          bondGrowthCue: turnBondGrowthCue,
+          isTinyTimeGap: turnIsTinyTimeGap,
           gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
             npcs: workingState.npcs,
             activeBatchNames: Object.keys(promptCards),
@@ -4308,6 +4782,9 @@ export function createNpcLifeEngine(host) {
             currentFloor: floorId,
             directorBlock: effDir.promptBlock,
             directionBlock: isDreamTurn ? "" : buildDirectionSubApiBlock(workingState),
+            directorNoteBlock: turnDirectorNoteBlock,
+            bondGrowthCue: turnBondGrowthCue,
+            isTinyTimeGap: turnIsTinyTimeGap,
             gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
               npcs: workingState.npcs,
               activeBatchNames: Object.keys(promptCards),
@@ -4411,6 +4888,10 @@ export function createNpcLifeEngine(host) {
           return { ok: false, skipped: true, reason: "聊天已切换，已安全放弃旧聊天后台结果" };
         }
 
+        if (turnBondGrowthCue?.npc && workingState.npcs?.[turnBondGrowthCue.npc]) {
+          markBondGrowthCueSent(workingState.npcs[turnBondGrowthCue.npc], floorId);
+        }
+
         const parsedForMerge = packOv?.disableOvernightBackfill && parsed && typeof parsed === "object"
           ? { ...parsed, overnightSkip: false, overnightBackfills: [] }
           : parsed;
@@ -4512,6 +4993,7 @@ export function createNpcLifeEngine(host) {
         commitSurfacedProseHints(workingState, {
           lastAmbientHint: pendingAmbientHint,
           triggeredEchoIds: pendingTriggeredEchoIds,
+          surfacedBondGrowthNpcs: pendingSurfacedBondGrowthNpcs,
           floorId
         });
         const ticketRes = commitDeliveredTickets(workingState, pendingDeliveredMeta.items, {
@@ -4526,6 +5008,7 @@ export function createNpcLifeEngine(host) {
         pendingAmbientHint = null;
         pendingEncounterNpc = "";
         pendingTriggeredEchoIds = [];
+        pendingSurfacedBondGrowthNpcs = [];
         clearPendingDelivered();
         if (pendingStageTrack && Array.isArray(pendingStageTrack.items) && pendingStageTrack.items.length) {
           const landed = [];
@@ -4610,6 +5093,7 @@ export function createNpcLifeEngine(host) {
               explicitTimeGap: postGap.explicit,
               playerName: playerInfo.name || "",
               directionBlock: isDreamTurn ? "" : buildDirectionSubApiBlock(workingState),
+              directorNoteBlock: isDreamTurn ? "" : buildDirectorSubApiBlock(workingState, { currentFloor: floorId, forArbiter: true }),
               gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
                 npcs: workingState.npcs,
                 activeBatchNames: pot2Batch,
@@ -4644,6 +5128,7 @@ export function createNpcLifeEngine(host) {
             explicitTimeGap: postGap.explicit,
             playerName: playerInfo.name || "",
             directionBlock: isDreamTurn ? "" : buildDirectionSubApiBlock(workingState),
+            directorNoteBlock: isDreamTurn ? "" : buildDirectorSubApiBlock(workingState, { currentFloor: floorId, forArbiter: true }),
             gmContextBlock: formatGmSubApiContextBlock(activeGmSnap, {
               npcs: workingState.npcs,
               activeBatchNames: arbiterTargets,
@@ -4891,6 +5376,7 @@ export function createNpcLifeEngine(host) {
     pendingAmbientHint = null;
     pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
+    pendingSurfacedBondGrowthNpcs = [];
     if (!shouldPreservePending) {
       clearPendingDelivered();
     }
@@ -4958,6 +5444,7 @@ export function createNpcLifeEngine(host) {
       pendingAmbientHint = null;
       pendingEncounterNpc = "";
       pendingTriggeredEchoIds = [];
+      pendingSurfacedBondGrowthNpcs = [];
       clearPendingDelivered();
       pendingStageTrack = null;
       latestWorldPulse = null;
@@ -4986,6 +5473,7 @@ export function createNpcLifeEngine(host) {
     pendingAmbientHint = null;
     pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
+    pendingSurfacedBondGrowthNpcs = [];
     clearPendingDelivered();
     pendingStageTrack = null;
     lastCatchUpUndo = null;
@@ -5423,12 +5911,21 @@ export function createNpcLifeEngine(host) {
     toggleDirectionPause,
     completeDirection,
     deleteDirection,
+    addDirectorNote,
+    updateDirectorNote,
+    toggleDirectorNotePause,
+    completeDirectorNote,
+    deleteDirectorNote,
+    expandDirectorDraft,
+    resolveAutoTargetAssistant,
+    clearNpcDirective,
     getUpdateSyncStatus,
     addNpc,
     updateNpc,
     renameNpc,
     deleteNpc,
     toggleNpcTracked,
+    updateNpcBondGrowthAction,
     setNpcStance,
     setNpcTier,
     addNpcHabit,
@@ -5493,6 +5990,7 @@ export function createNpcLifeEngine(host) {
         turnState: createWorkshopTurnState(),
         allowedCanonSet,
         directionBlock: buildDirectionSubApiBlock(chatState),
+        directorNoteBlock: buildDirectorSubApiBlock(chatState, { currentFloor: floorId, forArbiter: true }),
         gmContextBlock: formatGmSubApiContextBlock(resolveActiveGmSnap(), {
           npcs: chatState.npcs,
           activeBatchNames: offstageTargets,

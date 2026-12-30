@@ -33,6 +33,11 @@ import {
 } from "./api.js";
 import { addClockWithRules, createClock, isDeceased, reviveOrUndoClock } from "./clocks.js";
 import { getDirectionPhaseMeta } from "./directions.js";
+import {
+  DIRECTOR_INTENSITY_LABELS,
+  DIRECTOR_KIND_LABELS,
+  DIRECTOR_SCOPE_LABELS
+} from "./director.js";
 import { getEffectiveSystemPrompt } from "./engine.js";
 import {
   diagnoseEncounterStatus,
@@ -170,6 +175,16 @@ export function mountUi(host, engine) {
   let dirSelectedHorizon = "mid";
   let editingDirId = null;
   let editingDirHorizon = "mid";
+  let directorDraft = "";
+  let directorOriginalDraft = "";
+  let directorKind = "plot";
+  let directorKindTouched = false;
+  let directorScope = "both";
+  let directorScopeTouched = false;
+  let directorIntensity = "natural";
+  let directorIntensityTouched = false;
+  let editingDirectorId = null;
+  let directorExpanding = "";
   let busyText = "";
   let fetchedModels = [];
   let rosterFilter = "";
@@ -760,6 +775,8 @@ export function mountUi(host, engine) {
     } else if (!isEngineRunning && sync && sync.latestAssistantFloor >= 0) {
       if (sync.hasError) {
         syncBadgeHtml = ` · <span class="nl4-sync-error" title="${esc(sync.error || "更新失败")}">🔴 #${esc(sync.latestAssistantFloor)}失败</span>`;
+      } else if (sync.bufferedBySkip) {
+        syncBadgeHtml = ` · <span class="nl4-sync-buffered" title="已跳过最新 ${esc(sync.bufferedSkipCount)} 楼（防重 roll 缓冲中，发下一句定稿后自动结算，或点「手动更新」强算本楼）">⏸ 缓冲最新${esc(sync.bufferedSkipCount)}楼</span>`;
       } else if (sync.state === "outdated") {
         syncBadgeHtml = ` · <span class="nl4-sync-outdated" title="已记录到第 ${esc(sync.lastProcessedFloor >= 0 ? sync.lastProcessedFloor : "—")} 楼，最新为第 ${esc(sync.latestAssistantFloor)} 楼">🟠 #${esc(sync.latestAssistantFloor)}未更</span>`;
       } else if (sync.state === "ok") {
@@ -1535,9 +1552,9 @@ export function mountUi(host, engine) {
       const npcB = String(vals.npcB || "").trim();
       if (!npcA || !npcB || npcA === npcB) return { warn: "请填写两位不同的角色名" };
       item.npcs = [npcA, npcB];
-      item.tag = String(vals.tag || "").trim().slice(0, 12) || "关联";
+      item.tag = String(vals.tag || "").trim().slice(0, 24) || "关联";
       item.secretTo = String(vals.secretTo || "").trim();
-      item.note = String(vals.note || "").trim().slice(0, 160);
+      item.note = String(vals.note || "").trim().slice(0, 200);
       return { syncWb: false, msg: "已保存人物关系" };
     },
     interaction: ({ w, id, vals }) => {
@@ -1704,6 +1721,7 @@ export function mountUi(host, engine) {
             <span class="nl4-roster-name">${esc(name)}</span>
             <span>
               ${inScene.has(name) && !isDeadRow ? '<span class="nl4-badge nl4-badge-scene">在场</span>' : ""}
+              ${!isDeadRow && String(card?.playerDirective || "").trim() ? '<span class="nl4-badge nl4-badge-directive" title="有待执行嘱咐">✨</span>' : ""}
               ${renderAffiliationBadge(card)}
               ${renderTierBadge(card, isDeadRow)}
               ${isDeadRow && !hideSpoiler ? '<span class="nl4-badge nl4-badge-dead">已故</span>' : ""}
@@ -1802,10 +1820,11 @@ export function mountUi(host, engine) {
                 </select>
               </label>
               <label class="nl4-span-2">关系性质
-                <input class="nl4-input" data-edit="关系性质" maxlength="16" value="${esc(card["关系性质"] || "")}" placeholder="自由输入（选填，留空自动识别${resolveNpcBondKind(card) ? `；当前：${esc(resolveNpcBondKind(card))}` : ""}）">
+                <textarea class="nl4-textarea" rows="2" data-edit="关系性质" maxlength="80" placeholder="自由描写对主角的关系与心态（选填，≤80字；留空自动识别${resolveNpcBondKind(card) ? `；当前：${esc(resolveNpcBondKind(card))}` : ""}）">${esc(card["关系性质"] || "")}</textarea>
                 <div class="nl4-habit-chips" style="margin-top:4px" aria-label="关系性质快捷标签">
                   ${NPC_REL_QUICK_PICKS.map((b) => `<button type="button" class="nl4-habit-chip" data-act="pick-rel-chip" data-val="${esc(b)}">${esc(b)}</button>`).join("")}
                 </div>
+                <div class="nl4-muted" style="font-size:11px;margin-top:4px">提示：用【】圈住的词句会在隐性成长中被永久保留，例如「表面客套，【其实一直把对方当家人】」。</div>
               </label>
               <label class="nl4-span-2" style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px">
                 <input type="checkbox" data-edit="nonRomanticLock" ${card.nonRomanticLock ? "checked" : ""}>
@@ -1954,6 +1973,13 @@ export function mountUi(host, engine) {
               </div>
             </div>
 
+            ${String(card.playerDirective || "").trim() && !deadInfo ? `<div class="nl4-directive-banner">
+              <div class="nl4-directive-banner-text"><b>✨ 待执行嘱咐（下轮生效）：</b>${esc(card.playerDirective)}</div>
+              <div class="nl4-row-gap">
+                <button type="button" class="nl4-btn nl4-btn-sm" data-act="edit-npc-directive" data-npc="${esc(name)}">修改</button>
+                <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="clear-npc-directive" data-npc="${esc(name)}">撤回</button>
+              </div>
+            </div>` : ""}
             ${deathBannerHtml}
             ${(() => {
               const capsules = getActiveMaskCapsules(card, settings);
@@ -1987,9 +2013,59 @@ export function mountUi(host, engine) {
             ${(() => {
               const bk = resolveNpcBondKind(card);
               const nu = describeRelationshipNuance(card);
-              if (!bk && !nu.label) return "";
+              const bgMode = settings.livingWorld?.bondGrowthMode || "show";
+              const bg = card.bondGrowth && typeof card.bondGrowth === "object" ? card.bondGrowth : null;
+              const isCore = resolveNpcTier(card) === "core" && card.entityKind !== "animal" && !deadInfo;
+              const showLockInline = bgMode !== "off" && isCore && (!bg || (Number(bg.stage) || 0) === 0);
               const parts = [bk, nu.label].filter(Boolean).join(" · ");
-              return `<div class="nl4-muted" style="font-size:12px;margin:4px 0 6px" title="${esc(nu.reason)}">🤝 关系判断：<b>${esc(parts)}</b>${nu.reason ? ` <span style="opacity:.8">（${esc(nu.reason)}）</span>` : ""}</div>`;
+              const mainLine =
+                bk || nu.label || showLockInline
+                  ? `<div class="nl4-muted nl4-rel-line" style="font-size:12px;margin:4px 0 6px" title="${esc(nu.reason)}">${
+                      parts
+                        ? `🤝 关系判断：<b>${esc(parts)}</b>${nu.reason ? ` <span style="opacity:.8">（${esc(nu.reason)}）</span>` : ""}`
+                        : "🤝 关系判断：<b>待形成</b>"
+                    }${
+                      showLockInline
+                        ? bg?.mode === "lock"
+                          ? ` <span class="nl4-badge">🔒 关系已锁</span> <button type="button" class="nl4-btn nl4-btn-sm nl4-bg-inline-btn" data-act="bg-unlock" data-npc="${esc(name)}">解锁成长</button>`
+                          : ` <button type="button" class="nl4-btn nl4-btn-sm nl4-bg-inline-btn" data-act="bg-lock" data-npc="${esc(name)}" title="锁定当前关系描写，不再悄悄演变">🔒 锁定不变</button>`
+                        : ""
+                    }</div>`
+                  : "";
+              let growthBox = "";
+              if (bgMode !== "off" && bg && (Number(bg.stage) || 0) > 0) {
+                const hist = Array.isArray(bg.history) ? bg.history : [];
+                const isSilent = bgMode === "silent";
+                const showDot = !isSilent && Boolean(bg.unseen);
+                const summaryTitle = isSilent
+                  ? `🌱 关系变化记录（${hist.length || bg.stage}）`
+                  : `🌱 第 ${bg.stage} 次悄悄变化`;
+                const lockTag = bg.mode === "lock" ? ' <span class="nl4-badge">🔒 已锁定</span>' : "";
+                const histHtml = hist.length
+                  ? hist
+                      .slice()
+                      .reverse()
+                      .map(
+                        (h) =>
+                          `<div class="nl4-bg-hist-item"><span class="nl4-muted">#${esc(h.floor)}${h.storyTime ? `·${esc(h.storyTime)}` : ""}：</span>${esc(h.from || "（初设）")} → <b>${esc(h.to)}</b>${h.reason ? `<span class="nl4-muted">（依据：${esc(h.reason)}）</span>` : ""}</div>`
+                      )
+                      .join("")
+                  : '<div class="nl4-muted" style="font-size:11.5px">暂无历史记录</div>';
+                growthBox = `<details class="nl4-bg-box" data-details-id="npc-bond-growth-${esc(name)}" ${persistedOpenDetails.has(`npc-bond-growth-${name}`) ? "open" : ""}>
+                  <summary class="nl4-bg-summary"><span>${summaryTitle}${showDot ? '<span class="nl4-bg-dot" title="有新的关系变化"></span>' : ""}${lockTag}</span></summary>
+                  <div class="nl4-bg-body">
+                    <div class="nl4-muted" style="font-size:11.5px">底稿：${esc(bg.baseText || "（自动初设）")}</div>
+                    ${histHtml}
+                    <div class="nl4-bg-actions">
+                      ${showDot ? `<button type="button" class="nl4-btn nl4-btn-sm nl4-btn-primary" data-act="bg-ack" data-npc="${esc(name)}">认可</button>` : ""}
+                      ${hist.length ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="bg-revert-prev" data-npc="${esc(name)}">退回上一版</button>` : ""}
+                      <button type="button" class="nl4-btn nl4-btn-sm" data-act="bg-revert-base" data-npc="${esc(name)}">退回底稿</button>
+                      <button type="button" class="nl4-btn nl4-btn-sm" data-act="${bg.mode === "lock" ? "bg-unlock" : "bg-lock"}" data-npc="${esc(name)}">${bg.mode === "lock" ? "解锁成长" : "锁定不再变"}</button>
+                    </div>
+                  </div>
+                </details>`;
+              }
+              return `${mainLine}${growthBox}`;
             })()}
             <div class="nl4-stance-bar" title="核心角色每轮必更且可用顶栏「⭐ 仅更核心」精修；常驻与边缘按轮换间隔节省 Token 防偷懒">
               <span class="nl4-muted">重要度：</span>
@@ -2108,8 +2184,28 @@ export function mountUi(host, engine) {
       }
     }
 
+    const pendingDirectiveNpcs = livingNames.filter((n) => String(chatState.npcs?.[n]?.playerDirective || "").trim());
+    const pendingDirectivesBarHtml = pendingDirectiveNpcs.length
+      ? `<div class="nl4-directive-bar" role="region" aria-label="待执行角色嘱咐">
+          <span class="nl4-directive-bar-label">✨ 待执行嘱咐（${pendingDirectiveNpcs.length}）：</span>
+          <div class="nl4-directive-bar-chips">
+            ${pendingDirectiveNpcs
+              .map((n) => {
+                const rawD = String(chatState.npcs[n].playerDirective || "").trim();
+                const shortD = rawD.length > 16 ? `${rawD.slice(0, 16)}…` : rawD;
+                return `<span class="nl4-directive-chip">
+                  <button type="button" class="nl4-directive-chip-main" data-act="edit-npc-directive" data-npc="${esc(n)}" title="${esc(rawD)}"><b>${esc(n)}</b>：${esc(shortD)}</button>
+                  <button type="button" class="nl4-directive-chip-x" data-act="clear-npc-directive" data-npc="${esc(n)}" title="撤回嘱咐" aria-label="撤回${esc(n)}的嘱咐">×</button>
+                </span>`;
+              })
+              .join("")}
+          </div>
+        </div>`
+      : "";
+
     return `
       <div class="nl4-section">
+        ${pendingDirectivesBarHtml}
         <div class="nl4-npc-split">
           <div class="nl4-npc-roster">${rosterHtml}</div>
           <div class="nl4-npc-detail">${detailHtml}</div>
@@ -2811,9 +2907,9 @@ export function mountUi(host, engine) {
                               rid,
                               `<label>角色 A *<input class="nl4-input" data-entry-field="npcA" value="${esc(r.npcs?.[0] || "")}"></label>
                                <label>角色 B *<input class="nl4-input" data-entry-field="npcB" value="${esc(r.npcs?.[1] || "")}"></label>
-                               <label>关系标签<input class="nl4-input" data-entry-field="tag" value="${esc(r.tag || "关联")}" placeholder="如：盟友 / 搭档 / 结怨"></label>
+                               <label>关系标签<input class="nl4-input" data-entry-field="tag" maxlength="24" value="${esc(r.tag || "关联")}" placeholder="如：盟友 / 搭档 / 表面客套的同行"></label>
                                <label>仅单方知情（选填）<input class="nl4-input" data-entry-field="secretTo" value="${esc(r.secretTo || "")}" placeholder="留空表示双方都知道"></label>
-                               <label class="nl4-span-2">关系备注<input class="nl4-input" data-entry-field="note" value="${esc(r.note || "")}"></label>`
+                               <label class="nl4-span-2">关系备注<textarea class="nl4-textarea" rows="2" maxlength="200" data-entry-field="note" placeholder="可细腻描写两人之间的渊源、心结或相处分寸（≤200字）">${esc(r.note || "")}</textarea></label>`
                             )}</div>`;
                           }
                           const toneClass = /^(结怨|情敌|掌握把柄|暗中掌握\/盯梢)$/.test(r.tag || "")
@@ -2844,9 +2940,9 @@ export function mountUi(host, engine) {
                 "添加关系",
                 `<label>角色 A *<input class="nl4-input" id="nl4-rel-a" placeholder="角色名"></label>
                  <label>角色 B *<input class="nl4-input" id="nl4-rel-b" placeholder="另一角色名"></label>
-                 <label>关系标签<input class="nl4-input" id="nl4-rel-tag" value="关联" placeholder="如：搭档 / 盟友 / 债主"></label>
+                 <label>关系标签<input class="nl4-input" id="nl4-rel-tag" maxlength="24" value="关联" placeholder="如：搭档 / 盟友 / 表面客套的同行"></label>
                  <label>仅单方知情（选填）<input class="nl4-input" id="nl4-rel-secret" placeholder="留空表示双方知情"></label>
-                 <label class="nl4-span-2">备注<input class="nl4-input" id="nl4-rel-note" placeholder="简述这段关系的原因或状态"></label>`,
+                 <label class="nl4-span-2">备注<textarea class="nl4-textarea" rows="2" maxlength="200" id="nl4-rel-note" placeholder="可细腻描写两人之间的渊源、心结或相处分寸（≤200字）"></textarea></label>`,
                 "add-relation"
               )}
             </details>`;
@@ -3195,6 +3291,16 @@ export function mountUi(host, engine) {
               </div>`
             })}
             ${renderControlRow({
+              title: "跳过最新回复数（防重 roll 耗费）",
+              desc: "设为 1 后永远跳过刚出的最新 1 楼，重 roll 十次都不花副 API 钱；发下一句定稿后自动补算上一楼（手动点「手动更新」照常强算最新楼）",
+              controlHtml: `<select class="nl4-input nl4-select-sm" data-setting-int="skipLatestFloors">
+                <option value="0" ${(Number(settings.skipLatestFloors) || 0) === 0 ? "selected" : ""}>0（关闭 · 实时更新）</option>
+                <option value="1" ${(Number(settings.skipLatestFloors) || 0) === 1 ? "selected" : ""}>1（跳过最新 1 楼 · 推荐重 roll 党）</option>
+                <option value="2" ${(Number(settings.skipLatestFloors) || 0) === 2 ? "selected" : ""}>2（跳过最新 2 楼）</option>
+                <option value="3" ${(Number(settings.skipLatestFloors) || 0) === 3 ? "selected" : ""}>3（跳过最新 3 楼）</option>
+              </select>`
+            })}
+            ${renderControlRow({
               title: "偶遇与重逢频率",
               desc: "不规则冷却防机械卡点；回家与同地地标照面不受全局冷却限制",
               controlHtml: `<div class="nl4-slider-wrap">
@@ -3391,6 +3497,22 @@ export function mountUi(host, engine) {
                       .map(
                         ([k, lbl]) =>
                           `<button type="button" class="nl4-seg-btn ${(lw.traitEvolutionPace || "standard") === k ? "active" : ""}" data-act="set-lw-seg" data-lw-key="traitEvolutionPace" data-val="${k}">${lbl}</button>`
+                      )
+                      .join("")}
+                  </div>`
+                })}
+                ${renderControlRow({
+                  title: "关系隐性成长",
+                  desc: "仅核心角色参与，0 额外请求；静默模式不出红点仅留历史，适合自己从正文里发现变化",
+                  controlHtml: `<div class="nl4-seg-group" role="group" aria-label="关系隐性成长">
+                    ${[
+                      ["off", "关闭"],
+                      ["silent", "静默（盲盒）"],
+                      ["show", "显示"]
+                    ]
+                      .map(
+                        ([k, lbl]) =>
+                          `<button type="button" class="nl4-seg-btn ${(lw.bondGrowthMode || "show") === k ? "active" : ""}" data-act="set-lw-seg" data-lw-key="bondGrowthMode" data-val="${k}">${lbl}</button>`
                       )
                       .join("")}
                   </div>`
@@ -3729,6 +3851,121 @@ export function mountUi(host, engine) {
     </div>`;
   };
 
+  // Standalone Backstage Director section (incubating in Lab; designed for 1-line promotion to Living World)
+  const renderBackstageDirectorSection = (_settings, chatState) => {
+    const allNotes = Array.isArray(chatState?.world?.directorNotes) ? chatState.world.directorNotes : [];
+    const ruleNotes = allNotes.filter((n) => n && n.kind === "rule");
+    const activePlots = allNotes.filter((n) => n && n.kind === "plot" && n.status !== "done");
+    const donePlots = allNotes.filter((n) => n && n.kind === "plot" && n.status === "done");
+    const showRestore = Boolean(directorOriginalDraft && directorOriginalDraft !== directorDraft);
+    const isExpanding = Boolean(directorExpanding);
+    const showIntensity = directorKind !== "rule";
+
+    const renderNoteCard = (n) => {
+      const isRule = n.kind === "rule";
+      const isPaused = n.status === "paused";
+      const isEditingThis = editingDirectorId === n.id;
+      const scopeLabel = DIRECTOR_SCOPE_LABELS[n.scope] || "台前+幕后";
+      const iLabel = DIRECTOR_INTENSITY_LABELS[n.intensity] || "自然推进";
+      const remind = !isRule && n.status === "active" && (Number(n.elapsedTurns) || 0) >= 10;
+      return `<div class="nl4-dir2-card ${isPaused ? "is-paused" : ""} ${isEditingThis ? "is-editing" : ""}">
+        <div class="nl4-dir2-card-top">
+          <div class="nl4-row-gap" style="flex-wrap:wrap;gap:4px">
+            <span class="nl4-badge ${isRule ? "nl4-badge-directive" : "nl4-badge-scene"}">${isRule ? "🔒 常驻铁律" : "🎬 临时剧情"}</span>
+            <span class="nl4-badge">${esc(scopeLabel)}</span>
+            ${!isRule ? `<span class="nl4-badge">${esc(iLabel)}</span>` : ""}
+            ${!isRule ? `<span class="nl4-muted" style="font-size:11px">已挂 ${esc(n.elapsedTurns || 0)} 轮</span>` : ""}
+            ${isPaused ? '<span class="nl4-badge">已暂停</span>' : ""}
+            ${remind ? '<span class="nl4-dir2-remind">⏰ 演完了吗？</span>' : ""}
+          </div>
+          <div class="nl4-row-gap" style="flex-wrap:wrap;gap:4px">
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="director-edit" data-id="${esc(n.id)}">编辑</button>
+            ${!isRule ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="director-complete" data-id="${esc(n.id)}">结案</button>` : ""}
+            <button type="button" class="nl4-btn nl4-btn-sm" data-act="director-pause" data-id="${esc(n.id)}">${isPaused ? "恢复" : "暂停"}</button>
+            <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="director-delete" data-id="${esc(n.id)}">删除</button>
+          </div>
+        </div>
+        <div class="nl4-dir2-card-text">${esc(n.text)}</div>
+      </div>`;
+    };
+
+    const listsHtml =
+      ruleNotes.length || activePlots.length
+        ? `<div class="nl4-dir2-lists">
+            ${ruleNotes.length ? `<div class="nl4-dir2-group">
+              <div class="nl4-dir2-group-title">🔒 常驻铁律（永不自动删除，手动停用或删除）</div>
+              ${ruleNotes.map(renderNoteCard).join("")}
+            </div>` : ""}
+            ${activePlots.length ? `<div class="nl4-dir2-group">
+              <div class="nl4-dir2-group-title">🎬 进行中的临时剧情（演完自动结案，重 roll 自动复活）</div>
+              ${activePlots.map(renderNoteCard).join("")}
+            </div>` : ""}
+          </div>`
+        : `<div class="nl4-muted" style="font-size:11.5px;margin-top:8px">暂无生效中的导演指令。写一句大白话后直接点「确认生效」，或先点扩写润色后再改再确认。</div>`;
+
+    const doneHtml = donePlots.length
+      ? `<details class="nl4-dir2-done" data-details-id="director-done" ${persistedOpenDetails.has("director-done") ? "open" : ""}>
+          <summary>✅ 已完成记录（${donePlots.length}）</summary>
+          <div class="nl4-dir2-done-list">
+            ${donePlots
+              .slice()
+              .reverse()
+              .map(
+                (n) => `<div class="nl4-dir2-done-row">
+                  <span class="nl4-muted" style="flex:1;min-width:0">${esc(n.text)}${n.doneFloor >= 0 ? ` <small>(#${esc(n.doneFloor)}楼)</small>` : ""}</span>
+                  <button type="button" class="nl4-btn nl4-btn-sm nl4-btn-danger" data-act="director-delete" data-id="${esc(n.id)}">删除</button>
+                </div>`
+              )
+              .join("")}
+          </div>
+        </details>`
+      : "";
+
+    return `<div class="nl4-box nl4-dir2-box" id="nl4-sec-director">
+      <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+        <div class="nl4-row-gap">
+          <h3 class="nl4-h3">🎬 后台导演</h3>
+          <span class="nl4-badge">实验孵化中</span>
+        </div>
+        ${showRestore ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="director-restore-raw" title="退回扩写前你写的最初草稿">↩ 还原原文</button>` : ""}
+      </div>
+      <div class="nl4-muted" style="font-size:11.5px;margin-top:4px;line-height:1.45">输入大白话后先扩写去人机味，或直接确认生效。<b>临时剧情</b>演完自动结案且重 roll 不丢单；<b>常驻铁律</b>一直生效，确认后随时改字、暂停或删除，保存立刻刷新注入。</div>
+      <textarea class="nl4-textarea nl4-dir2-input" id="nl4-director-input" rows="3" maxlength="360" placeholder="写一句想安排的走向或长期规则，如：让离场角色借雨夜契机找上门说明隐情；或：本世界严格保持现代日常写实，不出现超自然设定">${esc(directorDraft)}</textarea>
+      <div class="nl4-dir2-pills">
+        <label class="nl4-dir2-pill">类型
+          <select class="nl4-input nl4-select-sm" id="nl4-director-kind">
+            <option value="plot" ${directorKind !== "rule" ? "selected" : ""}>临时剧情（演完收工）</option>
+            <option value="rule" ${directorKind === "rule" ? "selected" : ""}>常驻铁律（一直生效）</option>
+          </select>
+        </label>
+        <label class="nl4-dir2-pill">范围
+          <select class="nl4-input nl4-select-sm" id="nl4-director-scope">
+            <option value="both" ${directorScope === "both" ? "selected" : ""}>台前+幕后同步</option>
+            <option value="backstage" ${directorScope === "backstage" ? "selected" : ""}>仅幕后演（防剧透）</option>
+            <option value="main" ${directorScope === "main" ? "selected" : ""}>仅推正文</option>
+          </select>
+        </label>
+        <label class="nl4-dir2-pill" id="nl4-director-intensity-wrap" ${showIntensity ? "" : 'style="display:none"'}>力度
+          <select class="nl4-input nl4-select-sm" id="nl4-director-intensity">
+            <option value="gentle" ${directorIntensity === "gentle" ? "selected" : ""}>轻度铺垫</option>
+            <option value="natural" ${directorIntensity === "natural" ? "selected" : ""}>自然推进</option>
+            <option value="urgent" ${directorIntensity === "urgent" ? "selected" : ""}>尽快落地</option>
+          </select>
+        </label>
+      </div>
+      <div class="nl4-dir2-expand-row">
+        <button type="button" class="nl4-btn nl4-btn-sm" data-act="director-expand-sub" ${isExpanding ? "disabled" : ""}>${directorExpanding === "sub" ? "⏳ 副 API 扩写中…" : "✨ 用副 API 扩写"}</button>
+        <button type="button" class="nl4-btn nl4-btn-sm" data-act="director-expand-main" ${isExpanding ? "disabled" : ""}>${directorExpanding === "main" ? "⏳ 主 API 扩写中…" : "🪄 用主 API 扩写（走主预设）"}</button>
+      </div>
+      <div class="nl4-dir2-confirm-row">
+        <button type="button" class="nl4-btn nl4-btn-primary nl4-dir2-confirm-btn" data-act="director-submit" ${isExpanding ? "disabled" : ""}>${editingDirectorId ? "💾 保存修改" : "✅ 确认生效"}</button>
+        ${editingDirectorId ? `<button type="button" class="nl4-btn nl4-btn-sm" data-act="director-cancel-edit">取消编辑</button>` : ""}
+      </div>
+      ${listsHtml}
+      ${doneHtml}
+    </div>`;
+  };
+
   const renderWorkshopTab = (settings, chatState) => {
     const store = loadWorkshopStore();
     const ws = engine.getActiveWorkshopStatus?.() || { hasActive: false, activeName: "", autoPaused: false, lastFallback: "" };
@@ -3844,13 +4081,7 @@ export function mountUi(host, engine) {
           ${ws.active && ws.featureToggles?.length ? renderPackToggleListHtml(ws.id, ws.featureToggles) : ""}
         </div>
 
-        <div class="nl4-box nl4-lab-placeholder" role="note" aria-label="后台导演占位">
-          <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
-            <h3 class="nl4-h3">🎬 后台导演</h3>
-            <span class="nl4-badge">构思中，暂未开放</span>
-          </div>
-          <div class="nl4-muted" style="font-size:12px;margin-top:4px;line-height:1.45">预留用于 OOC 防护型剧情微调与动机扩写；本轮暂不包含任何扩写接口或提示词注入改动。</div>
-        </div>
+        ${renderBackstageDirectorSection(settings, chatState)}
 
         <div class="nl4-box">
           <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
@@ -4352,6 +4583,198 @@ export function mountUi(host, engine) {
       editingNpc = actBtn.dataset.npc;
       render();
       focusFirstField(".nl4-card-editing");
+      return;
+    }
+
+    if (act === "edit-npc-directive") {
+      const targetName = actBtn.dataset.npc || "";
+      if (!targetName) return;
+      selectedNpc = targetName;
+      editingEntry = null;
+      editingNpc = targetName;
+      render();
+      const ta = panel.querySelector('.nl4-card-editing [data-edit="playerDirective"]');
+      ta?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      ta?.focus?.();
+      return;
+    }
+
+    if (act === "clear-npc-directive") {
+      const targetName = actBtn.dataset.npc || "";
+      if (!targetName) return;
+      const res = await engine.clearNpcDirective(targetName);
+      if (res?.ok) {
+        notify("success", `已撤回「${targetName}」的待执行嘱咐（重 roll 也不会再出现）`);
+        render();
+      } else {
+        notify("warn", res?.reason || "撤回失败");
+      }
+      return;
+    }
+
+    if (act === "director-expand-sub" || act === "director-expand-main") {
+      const inp = panel.querySelector("#nl4-director-input");
+      const rawTxt = (inp ? inp.value : directorDraft).trim();
+      if (!rawTxt) return notify("warn", "请先输入你想安排的大白话草稿");
+      directorDraft = rawTxt;
+      if (!directorOriginalDraft) directorOriginalDraft = rawTxt;
+      const mode = act === "director-expand-main" ? "main" : "sub";
+      directorExpanding = mode;
+      render();
+      try {
+        const res = await engine.expandDirectorDraft({
+          rawDraft: rawTxt,
+          mode,
+          preferredKind: directorKindTouched ? directorKind : "auto",
+          preferredScope: directorScopeTouched ? directorScope : "auto",
+          preferredIntensity: directorIntensityTouched ? directorIntensity : "auto"
+        });
+        if (res?.ok) {
+          directorDraft = res.text;
+          if (res.kind === "rule" || res.kind === "plot") directorKind = res.kind;
+          if (res.scope) directorScope = res.scope;
+          if (res.intensity) directorIntensity = res.intensity;
+          notify("success", `扩写完成（${DIRECTOR_KIND_LABELS[res.kind] || "临时剧情"} · ${DIRECTOR_SCOPE_LABELS[res.scope] || "台前+幕后"}），可继续改字后点确认`);
+        } else {
+          notify("warn", res?.error || "扩写失败，请重试");
+        }
+      } finally {
+        directorExpanding = "";
+        render();
+      }
+      return;
+    }
+
+    if (act === "director-restore-raw") {
+      if (!directorOriginalDraft) return;
+      directorDraft = directorOriginalDraft;
+      directorOriginalDraft = "";
+      notify("info", "已还原你最初写的草稿");
+      render();
+      return;
+    }
+
+    if (act === "director-submit") {
+      const inp = panel.querySelector("#nl4-director-input");
+      const finalTxt = (inp ? inp.value : directorDraft).trim();
+      if (!finalTxt) return notify("warn", "请先输入导演指令内容");
+      if (editingDirectorId) {
+        const res = await engine.updateDirectorNote(editingDirectorId, {
+          text: finalTxt,
+          rawText: directorOriginalDraft || finalTxt,
+          kind: directorKind === "rule" ? "rule" : "plot",
+          scope: directorScope,
+          intensity: directorIntensity
+        });
+        if (res?.ok) {
+          editingDirectorId = null;
+          directorDraft = "";
+          directorOriginalDraft = "";
+          directorKind = "plot";
+          directorKindTouched = false;
+          directorScope = "both";
+          directorScopeTouched = false;
+          directorIntensity = "natural";
+          directorIntensityTouched = false;
+          notify("success", "已保存导演指令并立即刷新注入（回聊天重 roll 即生效）");
+          render();
+        } else {
+          notify("warn", res?.reason || "保存失败");
+        }
+      } else {
+        const res = await engine.addDirectorNote({
+          text: finalTxt,
+          rawText: directorOriginalDraft || finalTxt,
+          kind: directorKind === "rule" ? "rule" : "plot",
+          scope: directorScope,
+          intensity: directorIntensity
+        });
+        if (res?.ok) {
+          directorDraft = "";
+          directorOriginalDraft = "";
+          directorKind = "plot";
+          directorKindTouched = false;
+          directorScope = "both";
+          directorScopeTouched = false;
+          directorIntensity = "natural";
+          directorIntensityTouched = false;
+          const kLabel = DIRECTOR_KIND_LABELS[res.note?.kind] || "临时剧情";
+          const sLabel = DIRECTOR_SCOPE_LABELS[res.note?.scope] || "台前+幕后";
+          notify("success", `已挂入「${kLabel} · ${sLabel}」并刷新注入，回聊天重 roll 即可生效`);
+          render();
+        } else {
+          notify("warn", res?.reason || "添加失败");
+        }
+      }
+      return;
+    }
+
+    if (act === "director-edit") {
+      const targetId = actBtn.dataset.id || "";
+      const note = (engine.getChatState()?.world?.directorNotes || []).find((n) => n && n.id === targetId);
+      if (!note) return;
+      editingDirectorId = note.id;
+      directorDraft = note.text || "";
+      directorOriginalDraft = note.rawText && note.rawText !== note.text ? note.rawText : "";
+      directorKind = note.kind === "rule" ? "rule" : "plot";
+      directorKindTouched = true;
+      directorScope = note.scope || "both";
+      directorScopeTouched = true;
+      directorIntensity = note.intensity || "natural";
+      directorIntensityTouched = true;
+      render();
+      const inp = panel.querySelector("#nl4-director-input");
+      inp?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      inp?.focus?.();
+      return;
+    }
+
+    if (act === "director-cancel-edit") {
+      editingDirectorId = null;
+      directorDraft = "";
+      directorOriginalDraft = "";
+      directorKind = "plot";
+      directorKindTouched = false;
+      directorScope = "both";
+      directorScopeTouched = false;
+      directorIntensity = "natural";
+      directorIntensityTouched = false;
+      render();
+      return;
+    }
+
+    if (act === "director-complete") {
+      const res = await engine.completeDirectorNote(actBtn.dataset.id || "");
+      if (res?.ok) {
+        notify("success", "已标记结案并立即刷新注入");
+        render();
+      } else {
+        notify("warn", res?.reason || "结案失败");
+      }
+      return;
+    }
+
+    if (act === "director-pause") {
+      const res = await engine.toggleDirectorNotePause(actBtn.dataset.id || "");
+      if (res?.ok) {
+        notify("info", res.status === "paused" ? "已暂停该条指令（已同步刷新注入）" : "已恢复该条指令（已同步刷新注入）");
+        render();
+      } else {
+        notify("warn", res?.reason || "操作失败");
+      }
+      return;
+    }
+
+    if (act === "director-delete") {
+      const targetId = actBtn.dataset.id || "";
+      if (editingDirectorId === targetId) {
+        editingDirectorId = null;
+        directorDraft = "";
+        directorOriginalDraft = "";
+      }
+      await engine.deleteDirectorNote(targetId);
+      notify("info", "已删除导演指令并立即刷新注入");
+      render();
       return;
     }
 
@@ -4988,12 +5411,35 @@ export function mountUi(host, engine) {
       render();
       return;
     }
+    if (act === "bg-ack" || act === "bg-revert-prev" || act === "bg-revert-base" || act === "bg-lock" || act === "bg-unlock") {
+      const targetNpc = actBtn.dataset.npc || "";
+      const map = {
+        "bg-ack": "ack",
+        "bg-revert-prev": "revert_prev",
+        "bg-revert-base": "revert_base",
+        "bg-lock": "lock",
+        "bg-unlock": "unlock"
+      };
+      const res = await engine.updateNpcBondGrowthAction(targetNpc, map[act]);
+      if (res?.ok) {
+        notify("success", res.msg || "已更新关系成长状态");
+        render();
+      } else {
+        notify("warn", res?.reason || "操作未生效");
+      }
+      return;
+    }
     if (act === "pick-rel-chip") {
       const val = String(actBtn.dataset.val || "").trim();
       const box = actBtn.closest?.(".nl4-card-editing") || panel;
-      const inp = box?.querySelector?.('input[data-edit="关系性质"]');
+      const inp = box?.querySelector?.('[data-edit="关系性质"]');
       if (inp && val) {
-        inp.value = val;
+        const cur = String(inp.value || "").trim();
+        if (!cur || cur.length <= 6) {
+          inp.value = val;
+        } else if (!cur.includes(val)) {
+          inp.value = `${cur} · ${val}`.slice(0, 80);
+        }
         inp.focus?.();
       }
       return;
@@ -5144,8 +5590,8 @@ export function mountUi(host, engine) {
       const newRel = {
         id: `rel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
         npcs: [npcA, npcB],
-        tag: panel.querySelector("#nl4-rel-tag")?.value?.trim().slice(0, 12) || "关联",
-        note: panel.querySelector("#nl4-rel-note")?.value?.trim().slice(0, 160) || "",
+        tag: panel.querySelector("#nl4-rel-tag")?.value?.trim().slice(0, 24) || "关联",
+        note: panel.querySelector("#nl4-rel-note")?.value?.trim().slice(0, 200) || "",
         secretTo: panel.querySelector("#nl4-rel-secret")?.value?.trim() || "",
         updatedFloor: Math.max(0, chatState.lastProcessedFloor || 0),
         storyTime: chatState.storyTime || ""
@@ -5603,6 +6049,10 @@ export function mountUi(host, engine) {
     if (e.target.id === "nl4-sys-prompt-edit") {
       e.target.dataset.dirty = "true";
     }
+    if (e.target.id === "nl4-director-input") {
+      directorDraft = e.target.value;
+      return;
+    }
     if (e.target.id === "nl4-ws-url") {
       wsUrlVal = e.target.value;
       const trustEl = panel.querySelector("#nl4-ws-url-trust");
@@ -5704,6 +6154,36 @@ export function mountUi(host, engine) {
         notify("error", `导入失败：${err?.message || err}`);
       } finally {
         el.value = "";
+      }
+      return;
+    }
+    if (el.id === "nl4-director-kind") {
+      directorKind = el.value === "rule" ? "rule" : "plot";
+      directorKindTouched = true;
+      const wrap = panel.querySelector("#nl4-director-intensity-wrap");
+      if (wrap) wrap.style.display = directorKind === "rule" ? "none" : "";
+      return;
+    }
+    if (el.id === "nl4-director-scope") {
+      directorScope = el.value || "both";
+      directorScopeTouched = true;
+      return;
+    }
+    if (el.id === "nl4-director-intensity") {
+      directorIntensity = el.value || "natural";
+      directorIntensityTouched = true;
+      return;
+    }
+    if (el.dataset.settingInt) {
+      const k = el.dataset.settingInt;
+      if (k === "skipLatestFloors") {
+        const val = Math.max(0, Math.min(3, Math.round(Number(el.value) || 0)));
+        engine.updateSettings((s) => {
+          s.skipLatestFloors = val;
+          return s;
+        });
+        notify("info", val > 0 ? `已开启防重 roll 缓冲：自动更新跳过最新 ${val} 楼` : "已关闭跳过最新回复，恢复每轮实时更新");
+        render();
       }
       return;
     }

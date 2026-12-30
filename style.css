@@ -3727,3 +3727,308 @@ select.nl4-input:focus {
   justify-content: flex-end;
   flex-wrap: wrap;
 }
+
+/* ===== v4.7.2: Skip-Latest Buffer Badge, NPC Directive Bar & Backstage Director Workbench ===== */
+.nl4-sync-buffered {
+  color: var(--nl4-accent-text, #e5c07b);
+  font-weight: 600;
+}
+
+.nl4-badge-directive {
+  background: rgba(124, 156, 255, 0.16);
+  color: #8eb0ff;
+  border: 1px solid rgba(124, 156, 255, 0.38);
+}
+
+.nl4-directive-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  border: 1px dashed rgba(124, 156, 255, 0.45);
+  background: rgba(124, 156, 255, 0.08);
+}
+
+.nl4-directive-bar-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nl4-ink);
+  white-space: nowrap;
+}
+
+.nl4-directive-bar-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+
+.nl4-directive-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid rgba(124, 156, 255, 0.42);
+  background: var(--nl4-surface-2);
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.nl4-directive-chip-main {
+  border: 0;
+  background: transparent;
+  color: var(--nl4-ink);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.nl4-directive-chip-main:hover {
+  background: rgba(124, 156, 255, 0.14);
+}
+
+.nl4-directive-chip-x {
+  border: 0;
+  border-left: 1px solid rgba(124, 156, 255, 0.25);
+  background: transparent;
+  color: var(--nl4-muted);
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+
+.nl4-directive-chip-x:hover {
+  color: var(--nl4-danger);
+  background: rgba(255, 90, 90, 0.12);
+}
+
+.nl4-directive-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(124, 156, 255, 0.5);
+  background: rgba(124, 156, 255, 0.08);
+  font-size: 12.5px;
+}
+
+.nl4-directive-banner-text {
+  flex: 1;
+  min-width: 180px;
+  line-height: 1.45;
+  color: var(--nl4-ink);
+}
+
+.nl4-dir2-input {
+  width: 100%;
+  margin-top: 8px;
+  resize: vertical;
+  min-height: 70px;
+}
+
+.nl4-dir2-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.nl4-dir2-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--nl4-muted);
+}
+
+.nl4-dir2-expand-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.nl4-dir2-confirm-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.nl4-dir2-confirm-btn {
+  flex: 1;
+  justify-content: center;
+}
+
+.nl4-dir2-lists {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.nl4-dir2-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nl4-dir2-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--nl4-muted);
+}
+
+.nl4-dir2-card {
+  border: 1px solid var(--nl4-line);
+  border-radius: 9px;
+  background: var(--nl4-surface-2);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.nl4-dir2-card.is-paused {
+  opacity: 0.68;
+}
+
+.nl4-dir2-card.is-editing {
+  border-color: var(--nl4-accent);
+}
+
+.nl4-dir2-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nl4-dir2-card-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--nl4-ink);
+  white-space: pre-wrap;
+}
+
+.nl4-dir2-remind {
+  font-size: 11px;
+  color: var(--nl4-accent-text, #e5a857);
+  font-weight: 600;
+}
+
+.nl4-dir2-done {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--nl4-muted);
+}
+
+.nl4-dir2-done summary {
+  cursor: pointer;
+}
+
+.nl4-dir2-done-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.nl4-dir2-done-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--nl4-surface-2);
+}
+
+.nl4-root[data-layout="mobile"] .nl4-dir2-expand-row {
+  grid-template-columns: 1fr;
+}
+
+@media (max-width: 560px) {
+  .nl4-dir2-expand-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ===== Core NPC Subtle Bond Growth ===== */
+.nl4-rel-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  line-height: 1.45;
+}
+
+.nl4-bg-inline-btn {
+  padding: 1px 6px;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.nl4-bg-box {
+  margin: 2px 0 8px;
+  border: 1px solid var(--nl4-line);
+  border-radius: 8px;
+  background: var(--nl4-surface-2);
+  padding: 5px 9px;
+}
+
+.nl4-bg-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nl4-ink);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nl4-bg-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #e5534b;
+  margin-left: 5px;
+  vertical-align: middle;
+}
+
+.nl4-bg-body {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.nl4-bg-hist-item {
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.08);
+  word-break: break-word;
+}
+
+.nl4-bg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}

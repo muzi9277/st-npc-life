@@ -53,7 +53,7 @@ export function normalizeScenePressure(raw) {
 export function normalizeRelationalStance(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const target = String(raw.target ?? raw["对象"] ?? "").trim().slice(0, 20);
-  const stance = String(raw.stance ?? raw["姿态"] ?? raw["态度"] ?? "").trim().slice(0, 24);
+  const stance = String(raw.stance ?? raw["姿态"] ?? raw["态度"] ?? "").trim().slice(0, 60);
   const triggerFact = String(raw.triggerFact ?? raw["依据"] ?? raw["触发事实"] ?? "").trim().slice(0, 60);
   if (!target || !stance || !triggerFact) return null;
   const rawTtl = raw.ttl != null ? Number(raw.ttl) : 2;

@@ -13,14 +13,14 @@ import {
 } from "./constants.js";
 import { fastHash, textMentionsNpc } from "./text.js";
 
-const BOND_ROMANTIC_RE =
+export const BOND_ROMANTIC_RE =
   /(恋人|伴侣|妻子|太太|老婆|丈夫|老公|未婚妻|未婚夫|女友|男友|爱人|暗恋|爱慕|倾心|心悦|暧昧|情愫|心动|恋心)/;
 const ROMANTIC_LABEL_EXACT = new Set([...NPC_REL_POOL_ROMANTIC, "暧昧恋人"]);
 const DARK_LABEL_EXACT = new Set(NPC_REL_POOL_DARK);
-const DARK_SIDE_CUE_RE = /(占有|控制欲|偏执|病态|病娇|依存|执念|执着|缺乏安全感|独占|监视|扭曲|囚禁|不放手|强迫)/;
+export const DARK_SIDE_CUE_RE = /(占有|控制欲|偏执|病态|病娇|依存|执念|执着|缺乏安全感|独占|监视|扭曲|囚禁|不放手|强迫)/;
 const EXPLICIT_ROMANCE_PROSE_RE =
   /(?:调情|撩拨|暧昧|亲吻|接吻|吻住|吻了|吻上|轻吻|深吻|表白|告白|喜欢你|爱你|心悦|成为恋人|确认关系|在一起吧|做我(?:的)?(?:女友|男友|恋人|伴侣|妻子|丈夫)|恋人|伴侣|吃醋|醋意|拥吻|十指相扣|贴耳|耳鬓厮磨|床第|温存|缠绵|占有欲|心动|情愫|相拥而眠|同床|求婚|结婚)/;
-const EXPLICIT_CONFESSION_OR_COMMIT_RE =
+export const EXPLICIT_CONFESSION_OR_COMMIT_RE =
   /(?:表白|告白|确认关系|成为恋人|在一起|做我(?:的)?(?:女友|男友|恋人|伴侣|妻子|丈夫)|求婚|结婚|互诉衷肠|两情相悦)/;
 
 /**
@@ -100,7 +100,7 @@ export function reconcileSubApiBondKind(
   proposedRaw,
   { interactionSignal = "", proseText = "", npcName = "" } = {}
 ) {
-  const proposed = String(proposedRaw || "").trim().slice(0, 16);
+  const proposed = String(proposedRaw || "").trim().slice(0, 80);
   const prev = String(card?.["关系性质"] || "").trim();
   if (!card || !proposed) return { label: prev, intercepted: false, reason: "" };
   if (card.bondKindLocked) return { label: prev, intercepted: false, reason: "user_locked" };
@@ -152,8 +152,8 @@ const BOND_MENTOR_FAM_RE =
 const BOND_FRIEND_RE =
   /(挚友|死党|好友|战友|搭档|同袍|兄弟|闺蜜|伙伴|同伴|队友|同学|同事)/;
 
-const DIARY_WARM_RE = /(感激|可靠|放心|顺眼|喜欢|在乎|真好|护着|仗义|信任|帮了我|值得托付|暖心|动心|牵挂)/;
-const DIARY_WARY_RE = /(防备|提防|记仇|可恨|利用|虚伪|靠不住|别有用心|算计|怨恨|厌恶|讨厌|警惕|怀恨)/;
+export const DIARY_WARM_RE = /(感激|可靠|放心|顺眼|喜欢|在乎|真好|护着|仗义|信任|帮了我|值得托付|暖心|动心|牵挂)/;
+export const DIARY_WARY_RE = /(防备|提防|记仇|可恨|利用|虚伪|靠不住|别有用心|算计|怨恨|厌恶|讨厌|警惕|怀恨)/;
 
 function clamp100(v) {
   const n = Number(v);

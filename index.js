@@ -159,16 +159,18 @@ async function boot() {
     autoTimer = setTimeout(async () => {
       autoTimer = null;
       if (engine.isPackDormant?.()) return;
-      const latest = host.chat.getRecentAssistantMessages(1)[0];
-      if (!latest) return;
+      const newest = host.chat.getRecentAssistantMessages(1)[0];
+      if (!newest) return;
       if (
         source === "CHARACTER_MESSAGE_RENDERED" &&
         eventMesId != null &&
         Number.isSafeInteger(Number(eventMesId)) &&
-        Number(eventMesId) !== latest.message_id
+        Number(eventMesId) !== newest.message_id
       ) {
         return;
       }
+      const latest = engine.resolveAutoTargetAssistant?.() ?? null;
+      if (!latest) return;
       const activeChatId = host.chat.currentChatId();
       const swipeId = Number.isSafeInteger(Number(latest.swipe_id)) ? Number(latest.swipe_id) : 0;
       const contentHash = computeProseIdempotencyHash(latest.message, {

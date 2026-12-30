@@ -49,6 +49,7 @@ export const MAX_NPC_HABITS = 3;
 export const HABIT_STAGES = ["seed", "forming", "wavering", "formed"];
 export const HABIT_SOURCES = ["worldbook", "prose", "panel"];
 export const TRAIT_EVOLUTION_PACES = ["slow", "standard", "fast"];
+export const BOND_GROWTH_MODES = ["off", "silent", "show"];
 export const INTIMACY_PACES = ["restrained", "normal", "active"];
 export const ADULT_INTIMACY_BOUNDARIES = ["strict", "harem", "open"];
 export const INTIMACY_PACE_MULT = { restrained: 0.7, normal: 1.0, active: 1.4 };
@@ -189,6 +190,10 @@ export const MAX_WORLD_ECHOES = 4;
 export const MAX_NPC_ECHOES_PER_NPC = 2;
 export const ECHO_STAGES = ["dormant", "ripe", "surfaced", "healed", "resolved"];
 export const MAX_WORLD_DIRECTIONS = 3;
+export const MAX_DIRECTOR_NOTES = 12;
+export const DIRECTOR_KINDS = ["plot", "rule"];
+export const DIRECTOR_SCOPES = ["both", "backstage", "main"];
+export const DIRECTOR_INTENSITIES = ["gentle", "natural", "urgent"];
 export const DIRECTION_HORIZONS = {
   near: { key: "near", label: "近期", icon: "🔥", rangeLabel: "约3~6轮", minTurns: 3, maxTurns: 6 },
   mid: { key: "mid", label: "中期", icon: "🌊", rangeLabel: "约7~14轮", minTurns: 7, maxTurns: 14 },
@@ -223,6 +228,7 @@ export function createDefaultSettings() {
     enabled: true,
     autoUpdate: true,
     autoUpdateInterval: 1, // 1..5: update every N assistant replies
+    skipLatestFloors: 0, // 0..3: skip latest N unstable assistant replies on auto-update (anti-reroll waste)
     autoTrack: true,
     minReplyChars: 120,
     recentReplyCount: 2,
@@ -303,6 +309,7 @@ export function createDefaultSettings() {
       echoesEnabled: true, // Delayed consequences (world) & triggerable psychological imprints (NPC)
       detailStatusFields: false, // Default OFF: prevents sub-API from inventing outfit/stamina/routine conflicts with card status bars
       traitEvolutionPace: "standard", // "slow" | "standard" | "fast"
+      bondGrowthMode: "show", // "off" | "silent" | "show" (core NPCs only, 0 extra API calls)
       privateFacetEnabled: true, // Dynamic Mask Modulator: private facet & active intimacy
       intimacyPace: "normal", // "restrained" | "normal" | "active" (0.7 / 1.0 / 1.4)
       adultBackstageEnabled: true, // Realistic adult backstage ledger (default ON per user request)
@@ -360,6 +367,7 @@ export function createEmptyChatState() {
       },
       clocks: [],
       directions: [], // [{ id, text, horizon, status, progress, targetTurns, elapsedTurns, createdFloor, lastTickFloor, lastTwist, lastNote, targetNpcs, doneFloor, createdAt }]
+      directorNotes: [], // [{ id, kind, scope, intensity, text, rawText, status, targetNpcs, elapsedTurns, createdFloor, lastTickFloor, doneFloor, doneNote, createdAt }]
       echoes: [], // [{ id, kind, owner, originCause, currentForm, evolutionLog, triggers, location, stage, createdFloor, readyFloor, lastTriggeredFloor, triggerCount, revealed, storyTime, createdAt }]
       deletedEchoSigs: [],
       deceased: {}, // { [name]: { at, reason, clockId, revealed, revealedAt, location, traces } }

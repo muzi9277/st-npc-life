@@ -1,9 +1,13 @@
 import {
   ADULT_INTIMACY_BOUNDARIES,
   ARBITER_MODES,
+  BOND_GROWTH_MODES,
   DELIVERY_STATES,
   DESIRE_GROUP_MODES,
   DESIRE_TRACK_MODES,
+  DIRECTOR_INTENSITIES,
+  DIRECTOR_KINDS,
+  DIRECTOR_SCOPES,
   DIRECTION_HORIZONS,
   ECHO_STAGES,
   EVENT_EXPOSURES,
@@ -17,6 +21,7 @@ import {
   MASK_VISIBILITIES,
   MAX_ARCS,
   MAX_DESIRE_HISTORY,
+  MAX_DIRECTOR_NOTES,
   MAX_FLOOR_ROLL_VERSIONS,
   MAX_FLOOR_SNAPSHOTS,
   MAX_NPC_CIRCLES,
@@ -119,6 +124,8 @@ function mergeSettings(raw) {
   const stageInjectRole = lwRaw.stageInjectRole === "user" ? "user" : "system";
   const rawInterval = toFiniteNumber(raw.autoUpdateInterval);
   const autoUpdateInterval = Number.isFinite(rawInterval) ? Math.max(1, Math.min(5, Math.round(rawInterval))) : 1;
+  const rawSkipLatest = toFiniteNumber(raw.skipLatestFloors);
+  const skipLatestFloors = Number.isFinite(rawSkipLatest) ? Math.max(0, Math.min(3, Math.round(rawSkipLatest))) : 0;
 
   const profiles = Array.isArray(raw.apiProfiles)
     ? raw.apiProfiles.filter((p) => p && typeof p === "object").map((p, idx) => sanitizeApiProfile(p, idx))
@@ -196,6 +203,7 @@ function mergeSettings(raw) {
     echoesEnabled: lwRaw.echoesEnabled !== false,
     detailStatusFields: lwRaw.detailStatusFields === true,
     traitEvolutionPace: TRAIT_EVOLUTION_PACES.includes(lwRaw.traitEvolutionPace) ? lwRaw.traitEvolutionPace : "standard",
+    bondGrowthMode: BOND_GROWTH_MODES.includes(lwRaw.bondGrowthMode) ? lwRaw.bondGrowthMode : "show",
     privateFacetEnabled: lwRaw.privateFacetEnabled !== false,
     intimacyPace: INTIMACY_PACES.includes(lwRaw.intimacyPace) ? lwRaw.intimacyPace : "normal",
     adultBackstageEnabled: lwRaw.adultBackstageEnabled !== false,
@@ -220,6 +228,7 @@ function mergeSettings(raw) {
     showOrbPulse: raw.showOrbPulse !== false,
     autoCheckUpdate: raw.autoCheckUpdate !== false,
     autoUpdateInterval,
+    skipLatestFloors,
     apiProfiles: profiles,
     activeApiProfileId,
     api: {
@@ -442,7 +451,7 @@ export function sanitizeNpcCard(name, raw = {}) {
   }
   const rawStance = String(src["对主角立场"] || src["对主角态度"] || src.stance || "").trim();
   card["对主角立场"] = NPC_STANCES.includes(rawStance) ? rawStance : "";
-  const rawBondKind = String(src["关系性质"] || src.bondKind || "").trim().slice(0, 16);
+  const rawBondKind = String(src["关系性质"] || src.bondKind || "").trim().slice(0, 80);
   card["关系性质"] = rawBondKind;
   if (src.bondKindLocked) card.bondKindLocked = true;
   if (src.nonRomanticLock) card.nonRomanticLock = true;
@@ -576,11 +585,70 @@ export function sanitizeNpcCard(name, raw = {}) {
   if (src.relProfile && typeof src.relProfile === "object") {
     card.relProfile = sanitizeRelProfile(src.relProfile);
   }
+  if (src.bondGrowth && typeof src.bondGrowth === "object") {
+    const normBg = normalizeBondGrowth(src.bondGrowth);
+    if (normBg) card.bondGrowth = normBg;
+  }
   if (card.nonRomanticLock) {
     if (card.relProfile) card.relProfile.romance = 0;
     delete card.intimateTurns;
   }
   return card;
+}
+
+export function normalizeBondGrowth(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const baseText = String(raw.baseText || "").trim().slice(0, 80);
+  const baseSource = raw.baseSource === "player" ? "player" : "auto";
+  const mode = raw.mode === "lock" ? "lock" : "grow";
+  const stage = Math.max(0, Math.min(20, Math.round(Number(raw.stage) || 0)));
+  const pressure = Math.max(0, Math.min(200, Math.round(Number(raw.pressure) || 0)));
+  const rawDir = String(raw.direction || "").trim().toLowerCase();
+  const direction = rawDir === "warm" || rawDir === "cool" || rawDir === "bend" ? rawDir : "";
+  const evidence = Array.isArray(raw.evidence)
+    ? raw.evidence
+        .filter((e) => e && typeof e === "object" && String(e.note || e.tag || "").trim())
+        .slice(-4)
+        .map((e) => ({
+          floor: Number.isSafeInteger(toSafeInt(e.floor)) ? toSafeInt(e.floor) : 0,
+          tag: String(e.tag || "").trim().slice(0, 16),
+          note: String(e.note || "").trim().slice(0, 48)
+        }))
+    : [];
+  const lastShiftFloor = Number.isSafeInteger(toSafeInt(raw.lastShiftFloor)) ? toSafeInt(raw.lastShiftFloor) : -1;
+  const pendingSinceFloor = Number.isSafeInteger(toSafeInt(raw.pendingSinceFloor)) ? toSafeInt(raw.pendingSinceFloor) : -1;
+  const pendingMissed = Math.max(0, Math.min(5, Math.round(Number(raw.pendingMissed) || 0)));
+  const surfaceLeft = Math.max(0, Math.min(2, Math.round(Number(raw.surfaceLeft) || 0)));
+  const lastSurfacedFloor = Number.isSafeInteger(toSafeInt(raw.lastSurfacedFloor)) ? toSafeInt(raw.lastSurfacedFloor) : -1;
+  const history = Array.isArray(raw.history)
+    ? raw.history
+        .filter((h) => h && typeof h === "object" && String(h.to || "").trim())
+        .slice(-5)
+        .map((h) => ({
+          floor: Number.isSafeInteger(toSafeInt(h.floor)) ? toSafeInt(h.floor) : 0,
+          storyTime: String(h.storyTime || "").trim().slice(0, 32),
+          from: String(h.from || "").trim().slice(0, 80),
+          to: String(h.to || "").trim().slice(0, 80),
+          reason: String(h.reason || "").trim().slice(0, 40)
+        }))
+    : [];
+  const unseen = Boolean(raw.unseen);
+  return {
+    baseText,
+    baseSource,
+    mode,
+    stage,
+    pressure,
+    direction,
+    evidence,
+    lastShiftFloor,
+    pendingSinceFloor,
+    pendingMissed,
+    surfaceLeft,
+    lastSurfacedFloor,
+    history,
+    unseen
+  };
 }
 
 /**
@@ -889,6 +957,48 @@ export function normalizeDirection(raw = {}, { floor = 0 } = {}) {
       ? Array.from(new Set(src.targetNpcs.map((x) => String(x || "").trim()).filter(Boolean))).slice(0, 6)
       : [],
     doneFloor: Number.isSafeInteger(toSafeInt(src.doneFloor)) ? toSafeInt(src.doneFloor) : -1,
+    createdAt: Number(src.createdAt) || Date.now()
+  };
+}
+
+export function normalizeDirectorNote(raw = {}, { floor = 0 } = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const safeFloor = Number.isSafeInteger(toSafeInt(floor)) ? toSafeInt(floor) : 0;
+  const rawKind = String(src.kind || "").trim().toLowerCase();
+  const kind = DIRECTOR_KINDS.includes(rawKind) ? rawKind : "plot";
+  const rawScope = String(src.scope || "").trim().toLowerCase();
+  const scope = DIRECTOR_SCOPES.includes(rawScope) ? rawScope : "both";
+  const rawIntensity = String(src.intensity || "").trim().toLowerCase();
+  const intensity = DIRECTOR_INTENSITIES.includes(rawIntensity) ? rawIntensity : "natural";
+  const maxLen = kind === "rule" ? 160 : 360;
+  const text = String(src.text || "").trim().slice(0, maxLen);
+  const rawText = String(src.rawText || "").trim().slice(0, 240);
+  const rawStatus = String(src.status || "").trim().toLowerCase();
+  // Physical lock: permanent rules ("rule") can NEVER transition to "done"
+  const status =
+    kind === "rule"
+      ? rawStatus === "paused"
+        ? "paused"
+        : "active"
+      : rawStatus === "paused" || rawStatus === "done"
+        ? rawStatus
+        : "active";
+  return {
+    id: String(src.id || `dn_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`).trim(),
+    kind,
+    scope,
+    intensity,
+    text,
+    rawText,
+    status,
+    targetNpcs: Array.isArray(src.targetNpcs)
+      ? Array.from(new Set(src.targetNpcs.map((x) => String(x || "").trim()).filter(Boolean))).slice(0, 6)
+      : [],
+    elapsedTurns: kind === "rule" ? 0 : Math.max(0, Math.round(Number(src.elapsedTurns) || 0)),
+    createdFloor: Number.isSafeInteger(toSafeInt(src.createdFloor)) ? toSafeInt(src.createdFloor) : safeFloor,
+    lastTickFloor: Number.isSafeInteger(toSafeInt(src.lastTickFloor)) ? toSafeInt(src.lastTickFloor) : -1,
+    doneFloor: status === "done" && Number.isSafeInteger(toSafeInt(src.doneFloor)) ? toSafeInt(src.doneFloor) : -1,
+    doneNote: String(src.doneNote || "").trim().slice(0, 80),
     createdAt: Number(src.createdAt) || Date.now()
   };
 }
@@ -1213,6 +1323,16 @@ export function normalizeChatState(raw) {
             return [...open, ...done];
           })()
         : [],
+      directorNotes: Array.isArray(w.directorNotes)
+        ? (() => {
+            const norm = w.directorNotes
+              .map((n) => normalizeDirectorNote(n))
+              .filter((n) => n.text);
+            const open = norm.filter((n) => n.status !== "done").slice(0, MAX_DIRECTOR_NOTES);
+            const done = norm.filter((n) => n.kind === "plot" && n.status === "done").slice(-6);
+            return [...open, ...done];
+          })()
+        : [],
       deletedEchoSigs: Array.isArray(w.deletedEchoSigs)
         ? Array.from(new Set(w.deletedEchoSigs.map((x) => String(x || "").trim().slice(0, 48)).filter(Boolean))).slice(-16)
         : [],
@@ -1453,8 +1573,16 @@ export function restoreStateFromSnap(currentState, snap, maxSnapshotFloor = null
   const preservedWbIndex = state.world?.worldbookIndex
     ? deepClone(state.world.worldbookIndex)
     : { hash: "", entities: [], updatedAt: 0 };
+  const snapHasDirectorNotes = Boolean(snap.world && Array.isArray(snap.world.directorNotes));
+  const preservedRuleNotes =
+    !snapHasDirectorNotes && Array.isArray(state.world?.directorNotes)
+      ? state.world.directorNotes.filter((n) => n && n.kind === "rule").map((n) => deepClone(n))
+      : [];
   state.npcs = normalizeChatState({ npcs: snap.npcs }).npcs;
   state.world = normalizeChatState({ world: snap.world }).world;
+  if (!snapHasDirectorNotes && preservedRuleNotes.length) {
+    state.world.directorNotes = preservedRuleNotes;
+  }
   if (!state.world.worldbookIndex?.hash && preservedWbIndex.hash) {
     state.world.worldbookIndex = preservedWbIndex;
   } else if (preservedWbIndex.entities?.length && !state.world.worldbookIndex?.entities?.length) {
@@ -1650,6 +1778,100 @@ export function syncManualMutationToSnapshots(host, mutatorFn) {
   }
   if (msgMetaChanged) {
     host.storage.flushChatSave?.();
+  }
+}
+
+/**
+ * Sync a user's manual NPC card edit or playerDirective onto the latest settled baseline FLOOR_SNAP
+ * and any pending ROLL_GUARD preSnap entries for future/current floors so rerolling or swiping the
+ * next AI reply NEVER erases the user's edit or directive (while explicit withdrawal clears it too).
+ */
+export function syncManualNpcEditToBaselineSnapshots(
+  host,
+  name,
+  updatedCard,
+  { settledFloor = -1, changedKeys = [], clearedDirective = false, switchedToAnimal = false } = {}
+) {
+  if (!host?.storage || !name || !updatedCard || typeof updatedCard !== "object") return;
+  const safeSettled = toSafeInt(settledFloor);
+  const keysToCopy = new Set([
+    ...(Array.isArray(changedKeys) ? changedKeys : []),
+    "tierLocked",
+    "tier",
+    "activityModeLocked",
+    "bondKindLocked",
+    "entityKindLocked",
+    "entityKind",
+    "nonRomanticLock",
+    "relProfile",
+    "privateMask",
+    "habits",
+    "intimateTurns",
+    "bondScore",
+    "hostilityScore"
+  ]);
+  if (Array.isArray(changedKeys) && (changedKeys.includes("关系性质") || changedKeys.includes("bondGrowth"))) {
+    keysToCopy.add("bondGrowth");
+  }
+
+  const applyToSnap = (snap) => {
+    if (!snap || typeof snap !== "object" || !snap.npcs || !snap.npcs[name]) return false;
+    const dst = snap.npcs[name];
+    for (const k of keysToCopy) {
+      if (updatedCard[k] !== undefined) {
+        dst[k] = deepClone(updatedCard[k]);
+      }
+    }
+    if (Array.isArray(changedKeys) && changedKeys.length > 0) {
+      if (updatedCard.userEditedAtFloor != null) dst.userEditedAtFloor = updatedCard.userEditedAtFloor;
+      if (Array.isArray(updatedCard.userEditedFields)) dst.userEditedFields = [...updatedCard.userEditedFields];
+      dst.lastUpdatedFloor = -1;
+    }
+    const dirTxt = String(updatedCard.playerDirective || "").trim();
+    if (dirTxt) {
+      dst.playerDirective = dirTxt;
+    } else if (clearedDirective) {
+      delete dst.playerDirective;
+    }
+    if (switchedToAnimal && Array.isArray(snap.world?.ledger?.knows)) {
+      const targetLower = String(name).trim().toLowerCase();
+      snap.world.ledger.knows = snap.world.ledger.knows.filter((k) => {
+        if (!k || k.source !== "rumor") return true;
+        if (Array.isArray(k.npcs) && k.npcs.some((n) => String(n || "").trim().toLowerCase() === targetLower)) return false;
+        const owner = String(k.npc || "").trim().toLowerCase();
+        if (owner === targetLower) return false;
+        if (owner.includes(" × ") && owner.split(" × ").some((p) => p.trim() === targetLower)) return false;
+        return true;
+      });
+    }
+    return true;
+  };
+
+  // 1. Update preSnap entries in ROLL_GUARD for floors >= settledFloor (when settledFloor >= 0) or all pending preSnaps
+  const guard = loadRollGuard(host);
+  let guardChanged = false;
+  for (const entry of guard.floors || []) {
+    if (!entry || typeof entry !== "object" || !entry.preSnap) continue;
+    const entryFloor = toSafeInt(entry.floor);
+    const shouldSyncPre =
+      Number.isSafeInteger(safeSettled) && safeSettled >= 0
+        ? Number.isSafeInteger(entryFloor) && entryFloor >= safeSettled
+        : true;
+    if (shouldSyncPre && applyToSnap(entry.preSnap)) {
+      guardChanged = true;
+    }
+  }
+  if (guardChanged) {
+    saveRollGuard(host, guard);
+  }
+
+  // 2. Update FLOOR_SNAP at the latest settled floor so DELETE/ROLLBACK/REGENERATE restores user's edits & directive
+  if (Number.isSafeInteger(safeSettled) && safeSettled >= 0) {
+    const snap = host.storage.readMessageMeta?.(safeSettled, KEYS.FLOOR_SNAP);
+    if (snap && typeof snap === "object" && snap.npcs && applyToSnap(snap)) {
+      host.storage.writeMessageMeta?.(safeSettled, KEYS.FLOOR_SNAP, snap, { deferSave: true });
+      host.storage.flushChatSave?.();
+    }
   }
 }
 
