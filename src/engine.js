@@ -142,6 +142,7 @@ import {
   stepPrivateMask
 } from "./maskModulator.js";
 import {
+  cleanupSelectedPluginWorldbooks,
   collectAllRelevantBooks,
   findNpcPersonaRef,
   formatPublicLivingWorldDigest,
@@ -149,6 +150,7 @@ import {
   isLegacyBifaEntry,
   isOwnWorldbookEntry,
   readRelevantWorldbook,
+  scanOrphanPluginWorldbooks,
   syncWorldbook
 } from "./worldbook.js";
 import {
@@ -415,6 +417,63 @@ export function isSameSettledFloorProse(chatState, floorId, swipeId, cleanedPros
     return Boolean(cleanedProseHash) && String(cleanedProseHash) === lastHash;
   }
   return Number.isSafeInteger(lastSwipe) && lastSwipe >= 0 && curSwipe === lastSwipe;
+}
+
+function toValidFloorInt(v) {
+  if (v === null || v === undefined || v === "" || typeof v === "boolean") return -1;
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n >= 0 ? n : -1;
+}
+
+/**
+ * Pure helper computing public snapshot syncStatus ("empty" | "pending" | "matched" | "stale").
+ * Always validates the last settled floor BEFORE checking lag so an edited/swiped settled floor
+ * reports "stale" instead of "pending". Legacy saves lacking lastProcessedHash conservatively
+ * report "stale" without changing internal isSameSettledFloorProse behavior.
+ */
+export function computePublicSyncStatus({
+  chatState,
+  latestFloor = -1,
+  settledMessage = null,
+  extraCleanPatterns = [],
+  chatIdMismatch = false
+} = {}) {
+  if (chatIdMismatch) return "stale";
+
+  const lastProcessedFloor = toValidFloorInt(chatState?.lastProcessedFloor);
+  const safeLatestFloor = toValidFloorInt(latestFloor);
+
+  if (lastProcessedFloor < 0) {
+    return safeLatestFloor < 0 ? "empty" : "pending";
+  }
+
+  if (safeLatestFloor < 0 || lastProcessedFloor > safeLatestFloor) {
+    return "stale";
+  }
+
+  if (
+    !settledMessage ||
+    typeof settledMessage !== "object" ||
+    toValidFloorInt(settledMessage.message_id) !== lastProcessedFloor ||
+    settledMessage.role !== "assistant" ||
+    settledMessage.is_hidden ||
+    !String(settledMessage.message || "").trim()
+  ) {
+    return "stale";
+  }
+
+  const lastHash = String(chatState?.lastProcessedHash || "").trim();
+  if (!lastHash) {
+    return "stale";
+  }
+
+  const settledHash = computeProseIdempotencyHash(settledMessage.message, { extraCleanPatterns });
+  const matched = isSameSettledFloorProse(chatState, lastProcessedFloor, settledMessage.swipe_id, settledHash);
+  if (!matched) {
+    return "stale";
+  }
+
+  return lastProcessedFloor === safeLatestFloor ? "matched" : "pending";
 }
 
 export function buildAdaptiveRepliesPayload(
@@ -1759,6 +1818,7 @@ export function mergeUpdateResponse(
 export function createNpcLifeEngine(host) {
   let settings = loadSettings(host);
   let chatState = loadChatState(host);
+  let loadedChatId = String(host.chat.currentChatId?.() || "").trim();
   const budget = createTurnBudget(settings.cost?.maxSubApiCallsPerTurn ?? 3);
 
   const listeners = new Set();
@@ -2534,6 +2594,7 @@ export function createNpcLifeEngine(host) {
     pendingTriggeredEchoIds = [];
     clearPendingDelivered();
     chatState = loadChatState(host);
+    loadedChatId = String(host.chat.currentChatId?.() || "").trim();
     syncPackRosterIfActive(chatState);
     syncActivePackLifecycle();
     emitChange();
@@ -2554,6 +2615,7 @@ export function createNpcLifeEngine(host) {
       const nextC = loadChatState(host);
       if (Object.keys(nextC.npcs || {}).length > 0 || (nextC.world?.clocks || []).length > 0) {
         chatState = nextC;
+        loadedChatId = String(host.chat.currentChatId?.() || "").trim();
         migrated = true;
       }
     }
@@ -2668,6 +2730,9 @@ export function createNpcLifeEngine(host) {
   };
 
   const persistState = async (floorId = null, shouldSyncWb = true) => {
+    if (!loadedChatId) {
+      loadedChatId = String(host.chat.currentChatId?.() || "").trim();
+    }
     if (Number.isSafeInteger(floorId) && floorId >= 0) {
       chatState = saveFloorSnapshot(host, chatState, floorId);
     } else {
@@ -3573,6 +3638,7 @@ export function createNpcLifeEngine(host) {
       ...host,
       storage: { ...host.storage, readChatMeta: () => null, readLegacyChat: () => null }
     });
+    loadedChatId = String(host.chat.currentChatId?.() || "").trim();
     return await persistState(null, true);
   };
 
@@ -3591,6 +3657,7 @@ export function createNpcLifeEngine(host) {
     pendingStageTrack = null;
     clearRollGuard(host);
     chatState = normalizeChatState(rawObj);
+    loadedChatId = String(host.chat.currentChatId?.() || "").trim();
     return await persistState(null, true);
   };
 
@@ -4951,12 +5018,48 @@ export function createNpcLifeEngine(host) {
   };
 
   const getPublicSnapshot = () => {
+    const liveChatId = String(host.chat.currentChatId?.() || "").trim();
+    const hasChatMismatch = Boolean(
+      (loadedChatId && liveChatId && loadedChatId !== liveChatId) ||
+      (!loadedChatId && liveChatId)
+    );
+    const snapshotChatId = hasChatMismatch ? (loadedChatId || "") : (loadedChatId || liveChatId || "");
+    const safeLastProcessedFloor = toValidFloorInt(chatState.lastProcessedFloor);
+
+    let latestFloor = -1;
+    let syncStatus = "stale";
+    if (!hasChatMismatch) {
+      const latestAssist = host.chat.getRecentAssistantMessages?.(1)?.[0] || null;
+      latestFloor = toValidFloorInt(latestAssist?.message_id);
+      let settledMessage = null;
+      if (safeLastProcessedFloor >= 0 && latestFloor >= safeLastProcessedFloor) {
+        const hitList = host.chat.getMessages ? host.chat.getMessages(safeLastProcessedFloor, safeLastProcessedFloor) : [];
+        settledMessage = Array.isArray(hitList)
+          ? hitList.find((m) => m && toValidFloorInt(m.message_id) === safeLastProcessedFloor) || hitList[0] || null
+          : null;
+      }
+      const activePackRes = resolvePackContext(chatState);
+      const packCleanPatterns = getPackCleanPatterns(activePackRes.pack);
+      syncStatus = computePublicSyncStatus({
+        chatState,
+        latestFloor,
+        settledMessage,
+        extraCleanPatterns: packCleanPatterns,
+        chatIdMismatch: false
+      });
+    }
+
     const enabledDetails = getEnabledDetailFields(settings);
     const deceased = chatState.world?.deceased || {};
     const npcsPublic = {};
     for (const [name, card] of Object.entries(chatState.npcs || {})) {
       if (!card || card.tracked === false || deceased[name]) continue;
       const item = {
+        aliases: Array.isArray(card.aliases) ? card.aliases.map((a) => String(a || "").trim()).filter(Boolean) : [],
+        lastSeenFloor: toValidFloorInt(card.lastSeenFloor),
+        lastContactFloor: toValidFloorInt(card.lastContactFloor),
+        lastContactTime: typeof card.lastContactTime === "string" ? card.lastContactTime.trim() : "",
+        lastUpdatedFloor: toValidFloorInt(card.lastUpdatedFloor),
         位置: String(card["位置"] || ""),
         当前在做: String(card["当前在做"] || ""),
         当前状态: String(card["当前状态"] || ""),
@@ -5005,15 +5108,20 @@ export function createNpcLifeEngine(host) {
       }));
     return {
       version: VERSION,
+      chatId: snapshotChatId,
+      enabled: Boolean(settings.enabled),
+      busy: Boolean(runningUpdate),
+      latestFloor,
+      syncStatus,
       storyTime: chatState.storyTime || "",
       playerLocation: chatState.playerLocation || "",
-      lastProcessedFloor: chatState.lastProcessedFloor ?? -1,
+      lastProcessedFloor: safeLastProcessedFloor,
       npcs: npcsPublic,
       worldEvents,
       interactions,
       rumors,
       digestText: formatPublicLivingWorldDigest(chatState, settings, {
-        currentFloor: chatState.lastProcessedFloor ?? -1
+        currentFloor: safeLastProcessedFloor
       })
     };
   };
@@ -5307,6 +5415,8 @@ export function createNpcLifeEngine(host) {
     clearTrendUnreadDot,
     rebuildWorldbookIndexNow,
     getWorldbookIndexStatus,
+    scanOrphanWorldbooks: () => scanOrphanPluginWorldbooks(host),
+    cleanupOrphanWorldbooks: (selections, opts) => cleanupSelectedPluginWorldbooks(host, selections, opts),
     addDirection,
     updateDirection,
     nudgeDirection,

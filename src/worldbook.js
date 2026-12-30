@@ -375,3 +375,169 @@ export async function syncWorldbook(host, chatState, settings, opts = {}) {
 
   return { ok: true, bookName, chars: content.length };
 }
+
+/**
+ * Returns true ONLY for entries written by NPC Life v4 or legacy Bifa 3.x.
+ * User-authored and third-party (e.g. RUBY) entries always return false.
+ */
+export function isPluginManagedWorldbookEntry(entry) {
+  return Boolean(isOwnWorldbookEntry(entry) || isLegacyBifaEntry(entry));
+}
+
+/**
+ * Read-only scan across SillyTavern worldbooks for plugin-managed leftover entries.
+ * Strictly skips books used by the current chat / current character.
+ * Separates pure orphan books (0 external entries, unbound, non-global) from mixed/bound books.
+ */
+export async function scanOrphanPluginWorldbooks(host) {
+  if (!host?.worldbook?.isAvailable?.() || typeof host.worldbook.listAllNames !== "function") {
+    return {
+      ok: false,
+      unavailable: true,
+      error: "需要启用「酒馆助手（JS-Slash-Runner）」才能扫描世界书",
+      orphanBooks: [],
+      otherBooks: [],
+      skippedCurrentBooks: [],
+      scannedCount: 0
+    };
+  }
+  const allNames = Array.from(
+    new Set((host.worldbook.listAllNames() || []).map((n) => String(n || "").trim()).filter(Boolean))
+  );
+  const currentBooks = new Set((await collectAllRelevantBooks(host)).filter(Boolean));
+  const charBoundBooks = new Set((host.worldbook.getAllCharacterBoundNames?.() || []).map((n) => String(n || "").trim()).filter(Boolean));
+  const globalBooks = new Set((host.worldbook.getGlobalNames?.() || []).map((n) => String(n || "").trim()).filter(Boolean));
+
+  const orphanBooks = [];
+  const otherBooks = [];
+  const skippedCurrentBooks = [];
+  let scannedCount = 0;
+
+  for (const bookName of allNames) {
+    if (currentBooks.has(bookName)) {
+      skippedCurrentBooks.push(bookName);
+      continue;
+    }
+    scannedCount++;
+    const entries = await host.worldbook.getEntries(bookName);
+    if (!Array.isArray(entries) || !entries.length) continue;
+    const pluginCount = entries.filter(isPluginManagedWorldbookEntry).length;
+    if (pluginCount === 0) continue;
+    const externalCount = entries.length - pluginCount;
+    const isBoundToChar = charBoundBooks.has(bookName);
+    const isGlobal = globalBooks.has(bookName);
+    const isOrphanBook = !isBoundToChar && !isGlobal && externalCount === 0;
+    const reasons = [];
+    if (isGlobal) reasons.push("已全局启用");
+    if (isBoundToChar) reasons.push("已绑定角色卡");
+    if (externalCount > 0) reasons.push(`含 ${externalCount} 条外部条目`);
+    const item = {
+      bookName,
+      totalCount: entries.length,
+      pluginCount,
+      externalCount,
+      isBoundToChar,
+      isGlobal,
+      isOrphanBook,
+      canDeleteEmptyBook: isOrphanBook,
+      reason: isOrphanBook ? "未绑定且仅含本插件条目" : reasons.join(" · ")
+    };
+    if (isOrphanBook) orphanBooks.push(item);
+    else otherBooks.push(item);
+  }
+
+  return {
+    ok: true,
+    unavailable: false,
+    error: "",
+    orphanBooks,
+    otherBooks,
+    skippedCurrentBooks,
+    scannedCount
+  };
+}
+
+/**
+ * Safely remove ONLY plugin-managed entries from selected non-current worldbooks.
+ * Whole-book deletion is physically gated by 5 live checks: explicit opt-in, 0 external entries before delete,
+ * unbound & non-global & non-current, live re-read confirms 0 entries left, and deleteBook API present.
+ */
+export async function cleanupSelectedPluginWorldbooks(host, selections = [], { deleteEmptyOrphanBooks = false } = {}) {
+  if (!host?.worldbook?.isAvailable?.()) {
+    return {
+      ok: false,
+      error: "需要启用「酒馆助手（JS-Slash-Runner）」才能清理世界书",
+      processedBooks: 0,
+      removedEntries: 0,
+      deletedBooks: [],
+      skipped: [],
+      errors: []
+    };
+  }
+  const currentBooks = new Set((await collectAllRelevantBooks(host)).filter(Boolean));
+  const charBoundBooks = new Set((host.worldbook.getAllCharacterBoundNames?.() || []).map((n) => String(n || "").trim()).filter(Boolean));
+  const globalBooks = new Set((host.worldbook.getGlobalNames?.() || []).map((n) => String(n || "").trim()).filter(Boolean));
+
+  const seen = new Set();
+  const normalized = [];
+  for (const raw of Array.isArray(selections) ? selections : []) {
+    const bookName = String(typeof raw === "string" ? raw : raw?.bookName || "").trim();
+    if (!bookName || seen.has(bookName)) continue;
+    seen.add(bookName);
+    const deleteIfEmpty = typeof raw === "object" && raw !== null && raw.deleteIfEmpty !== undefined
+      ? Boolean(raw.deleteIfEmpty)
+      : Boolean(deleteEmptyOrphanBooks);
+    normalized.push({ bookName, deleteIfEmpty });
+  }
+
+  let processedBooks = 0;
+  let removedEntries = 0;
+  const deletedBooks = [];
+  const skipped = [];
+  const errors = [];
+
+  for (const { bookName, deleteIfEmpty } of normalized) {
+    if (currentBooks.has(bookName)) {
+      skipped.push({ bookName, reason: "当前聊天正在使用，已跳过" });
+      continue;
+    }
+    try {
+      const beforeEntries = await host.worldbook.getEntries(bookName);
+      if (!Array.isArray(beforeEntries) || !beforeEntries.length) {
+        skipped.push({ bookName, reason: "世界书为空或不可读取" });
+        continue;
+      }
+      const pluginBefore = beforeEntries.filter(isPluginManagedWorldbookEntry).length;
+      const extBefore = beforeEntries.length - pluginBefore;
+      if (pluginBefore === 0) {
+        skipped.push({ bookName, reason: "不含本插件条目" });
+        continue;
+      }
+
+      await host.worldbook.removeEntries(bookName, isPluginManagedWorldbookEntry);
+      processedBooks++;
+      removedEntries += pluginBefore;
+
+      // 5-guard whole-book deletion gate
+      const isProtected = currentBooks.has(bookName) || charBoundBooks.has(bookName) || globalBooks.has(bookName);
+      if (deleteIfEmpty && extBefore === 0 && !isProtected && typeof host.worldbook.deleteBook === "function") {
+        const afterEntries = await host.worldbook.getEntries(bookName);
+        if (Array.isArray(afterEntries) && afterEntries.length === 0) {
+          const okDel = await host.worldbook.deleteBook(bookName);
+          if (okDel) deletedBooks.push(bookName);
+        }
+      }
+    } catch (err) {
+      errors.push({ bookName, error: String(err?.message || err) });
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    processedBooks,
+    removedEntries,
+    deletedBooks,
+    skipped,
+    errors
+  };
+}

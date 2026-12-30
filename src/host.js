@@ -461,6 +461,74 @@ export function createHostAdapter(overrides = {}) {
       try {
         await th.deleteWorldbookEntries(bookName, matcher);
       } catch {}
+    },
+
+    listAllNames() {
+      const th = getTH();
+      if (typeof th?.getWorldbookNames !== "function") return [];
+      try {
+        const list = th.getWorldbookNames();
+        if (!Array.isArray(list)) return [];
+        return Array.from(new Set(list.map((n) => String(n || "").trim()).filter(Boolean)));
+      } catch {
+        return [];
+      }
+    },
+
+    getGlobalNames() {
+      const th = getTH();
+      if (typeof th?.getGlobalWorldbookNames !== "function") return [];
+      try {
+        const list = th.getGlobalWorldbookNames();
+        if (!Array.isArray(list)) return [];
+        return Array.from(new Set(list.map((n) => String(n || "").trim()).filter(Boolean)));
+      } catch {
+        return [];
+      }
+    },
+
+    getAllCharacterBoundNames() {
+      const out = new Set();
+      const add = (name) => {
+        const clean = String(name || "").trim();
+        if (clean) out.add(clean);
+      };
+      try {
+        const cur = worldbook.getBoundNames();
+        if (cur?.primary) add(cur.primary);
+        for (const extra of cur?.additional || []) add(extra);
+      } catch {}
+      const st = getST();
+      const th = getTH();
+      const chars = Array.isArray(st?.characters) ? st.characters : [];
+      for (const ch of chars) {
+        if (!ch || typeof ch !== "object") continue;
+        add(ch?.data?.extensions?.world);
+        add(ch?.data?.character_book?.name);
+        add(ch?.extensions?.world);
+        if (typeof th?.getCharWorldbookNames === "function") {
+          const ref = String(ch.avatar || ch.name || "").trim();
+          if (ref) {
+            try {
+              const res = th.getCharWorldbookNames(ref);
+              if (res?.primary) add(res.primary);
+              for (const extra of res?.additional || []) add(extra);
+            } catch {}
+          }
+        }
+      }
+      return Array.from(out);
+    },
+
+    async deleteBook(bookName) {
+      const clean = String(bookName || "").trim();
+      const th = getTH();
+      if (!clean || typeof th?.deleteWorldbook !== "function") return false;
+      try {
+        return Boolean(await th.deleteWorldbook(clean));
+      } catch {
+        return false;
+      }
     }
   };
 
