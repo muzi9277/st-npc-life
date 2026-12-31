@@ -3590,6 +3590,49 @@ export function mountUi(host, engine) {
                       <option value="off" ${wb.writeTarget === "off" ? "selected" : ""}>关闭写入</option>
                     </select>`
                   })}
+                  ${
+                    wb.writeTarget !== "off"
+                      ? `${renderControlRow({
+                          title: "世界书条目插入位置",
+                          desc: "默认按系统深度插入，保住前方世界书与角色卡前缀缓存；平时更新正文不会覆盖你在酒馆里手动调过的位置",
+                          controlHtml: `<select class="nl4-input nl4-select-sm" data-wb="entryPosition">
+                            <option value="at_depth" ${(wb.entryPosition || "at_depth") === "at_depth" ? "selected" : ""}>按深度插入（@D · 推荐保缓存）</option>
+                            <option value="after_character_definition" ${wb.entryPosition === "after_character_definition" ? "selected" : ""}>角色定义后（↓Char）</option>
+                            <option value="before_character_definition" ${wb.entryPosition === "before_character_definition" ? "selected" : ""}>角色定义前（↑Char）</option>
+                            <option value="after_author_note" ${wb.entryPosition === "after_author_note" ? "selected" : ""}>作者注释后（↓AN）</option>
+                            <option value="before_author_note" ${wb.entryPosition === "before_author_note" ? "selected" : ""}>作者注释前（↑AN）</option>
+                            <option value="after_example_messages" ${wb.entryPosition === "after_example_messages" ? "selected" : ""}>示例对话后（↓EM）</option>
+                            <option value="before_example_messages" ${wb.entryPosition === "before_example_messages" ? "selected" : ""}>示例对话前（↑EM）</option>
+                            <option value="preserve" ${wb.entryPosition === "preserve" ? "selected" : ""}>仅更新正文（完全保留酒馆手动设置）</option>
+                          </select>`
+                        })}
+                        ${
+                          (wb.entryPosition || "at_depth") === "at_depth"
+                            ? `${renderControlRow({
+                                title: "世界书条目角色 / 深度 (@D)",
+                                desc: "仅按深度插入时生效；深度 0 最贴近最新对话，推荐 2~4 兼顾注意力与前缀缓存",
+                                controlHtml: `<div style="display:flex;gap:6px;align-items:center">
+                                  <select class="nl4-input nl4-select-sm" style="width:auto;min-width:96px" data-wb="entryRole">
+                                    <option value="system" ${(wb.entryRole || "system") === "system" ? "selected" : ""}>System</option>
+                                    <option value="user" ${wb.entryRole === "user" ? "selected" : ""}>User</option>
+                                    <option value="assistant" ${wb.entryRole === "assistant" ? "selected" : ""}>Assistant</option>
+                                  </select>
+                                  <input class="nl4-input nl4-num" type="number" min="0" max="999" data-wb-pos-num="entryDepth" value="${esc(wb.entryDepth ?? 3)}" title="插入深度 (0~999)">
+                                </div>`
+                              })}`
+                            : ""
+                        }
+                        ${
+                          wb.entryPosition !== "preserve"
+                            ? `${renderControlRow({
+                                title: "世界书条目插入顺序 (Order)",
+                                desc: "同位置内数字越大越靠后（0~9999，默认 100）",
+                                controlHtml: `<input class="nl4-input nl4-num" type="number" min="0" max="9999" data-wb-pos-num="entryOrder" value="${esc(wb.entryOrder ?? 100)}">`
+                              })}`
+                            : ""
+                        }`
+                      : ""
+                  }
                   ${renderToggleRow({
                     title: "无世界书时原生直注 NPC 状态表",
                     desc: "关闭世界书写入或未安装酒馆助手时，自动通过酒馆原生扩展提示词注入状态表",
@@ -5902,7 +5945,7 @@ export function mountUi(host, engine) {
     }
 
     if (act === "sync-wb") {
-      const res = await syncWorldbook(host, engine.getChatState(), engine.getSettings());
+      const res = await syncWorldbook(host, engine.getChatState(), engine.getSettings(), { applyPosition: true });
       if (res.ok) notify("success", res.removed ? "已移除世界书条目" : `已同步到「${res.bookName || "世界书"}」`);
       else notify("warn", res.reason || "同步失败");
       return;
@@ -6354,8 +6397,24 @@ export function mountUi(host, engine) {
         scheduleDeferredPersist(true);
       } else {
         engine.updateSettings(fn);
-        await engine.persistState(null, true).catch(() => {});
+        const applyPos = k === "entryPosition" || k === "entryRole";
+        await engine.persistState(null, true, applyPos ? { applyPosition: true } : null).catch(() => {});
       }
+      return;
+    }
+    if (el.dataset.wbPosNum) {
+      const k = el.dataset.wbPosNum;
+      const maxVal = k === "entryOrder" ? 9999 : 999;
+      const fallbackVal = k === "entryOrder" ? 100 : 3;
+      const rawStr = String(el.value ?? "").trim();
+      const parsedNum = rawStr !== "" ? Number(rawStr) : NaN;
+      const cleanVal = Number.isFinite(parsedNum) ? Math.max(0, Math.min(maxVal, Math.round(parsedNum))) : fallbackVal;
+      el.value = String(cleanVal);
+      updateSettingsSilently((s) => {
+        s.worldbook[k] = cleanVal;
+        return s;
+      });
+      await engine.persistState(null, true, { applyPosition: true }).catch(() => {});
       return;
     }
     if (el.dataset.wbNum) {

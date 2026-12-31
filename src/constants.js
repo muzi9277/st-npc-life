@@ -107,6 +107,18 @@ export const WB_FIELD_DEFS = [
   { key: "伤势/体力", label: "伤势 / 体力", group: "detail" }
 ];
 
+export const WB_ENTRY_POSITIONS = [
+  "at_depth",
+  "after_character_definition",
+  "before_character_definition",
+  "after_author_note",
+  "before_author_note",
+  "after_example_messages",
+  "before_example_messages",
+  "preserve"
+];
+export const WB_ENTRY_ROLES = ["system", "user", "assistant"];
+
 const DETAIL_STATUS_SET_CONST = new Set(DETAIL_STATUS_FIELDS);
 export const WB_PRESETS = {
   // Default full excludes 藏起来的打算 (anti-spoiler) and optional detail status fields (opt-in via custom checkboxes or detailStatusFields)
@@ -266,6 +278,10 @@ export function createDefaultSettings() {
     worldbook: {
       readEnabled: true,
       writeTarget: "chat", // "chat" | "primary" | "off"
+      entryPosition: "at_depth", // "at_depth" | "after_character_definition" | "before_character_definition" | ... | "preserve"
+      entryRole: "system", // "system" | "user" | "assistant" (when entryPosition === "at_depth")
+      entryDepth: 3, // 0..999 (when entryPosition === "at_depth")
+      entryOrder: 100, // 0..9999
       nativeInjectFallback: true, // If worldbook write is off or TavernHelper unavailable, inject NPC table via ST native setExtensionPrompt
       injectDepth: 3, // IN_CHAT depth for ST native setExtensionPrompt (0..10)
       excludeKeywords: [],

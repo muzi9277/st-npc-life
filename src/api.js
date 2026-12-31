@@ -22,6 +22,15 @@ export function recordDiagnostic(entry) {
   return row;
 }
 
+export function updateLatestDiagnostic(kind, patch = {}) {
+  const k = String(kind || "update");
+  const target = diagnosticLogs.find((x) => x && x.kind === k);
+  if (!target || !patch || typeof patch !== "object") return null;
+  if (patch.status != null) target.status = String(patch.status);
+  if (patch.detail != null) target.detail = String(patch.detail);
+  return target;
+}
+
 export function getDiagnosticLogs() {
   return [...diagnosticLogs];
 }
@@ -1049,7 +1058,7 @@ export function repairTruncatedJson(raw) {
 }
 
 const JSON_COT_TAGS =
-  "think_nya|think|thinking|thought|thoughts|thought_process|cot|chain_of_thought|reasoning|analysis|reflection|scratchpad|inner_thought|inner_monologue|planning|plan|director_think|director_note|思考|思考过程|思维链|推理|推理过程|构思|剧情规划|导演思考";
+  "think_nya|think|thinking|thought|thoughts|thought_process|cot|cot_block|chain_of_thought|reasoning|analysis|reflection|scratchpad|scratch|draft|drafting|pre_thought|inner_thought|inner_monologue|monologue|planning|plan|director_think|director_note|思考|思考过程|思维链|推理|推理过程|构思|构思草稿|草稿|起草|剧情规划|导演思考";
 const JSON_COT_CLOSED_RE = new RegExp(`<\\s*(${JSON_COT_TAGS})(?=[\\s>/])[^>]*>[\\s\\S]*?<\\s*\\/\\s*\\1\\s*>`, "gi");
 const JSON_COT_ORPHAN_RE = new RegExp(`^([\\s\\S]*?)<\\s*\\/\\s*(?:${JSON_COT_TAGS})\\s*>`, "i");
 
@@ -1084,11 +1093,82 @@ function escapeRawNewlinesInJsonStrings(str) {
   return out;
 }
 
+function tryParseJsonSlice(rawSlice) {
+  const base = String(rawSlice || "").trim();
+  if (!base) return null;
+  const candidateVariants = [base];
+  if (/^\{\{\s*"/.test(base)) {
+    candidateVariants.push(base.slice(1));
+  }
+  const attempts = [];
+  for (const cand of candidateVariants) {
+    const lastBrace = cand.lastIndexOf("}");
+    const lastBracket = cand.lastIndexOf("]");
+    const end = Math.max(lastBrace, lastBracket);
+    const trimmed = end > 0 ? cand.slice(0, end + 1) : cand;
+    const escapedTrimmed = escapeRawNewlinesInJsonStrings(trimmed);
+    const escapedFull = escapeRawNewlinesInJsonStrings(cand);
+    attempts.push(
+      trimmed,
+      trimmed.replace(/,\s*([}\]])/g, "$1"),
+      escapedTrimmed,
+      escapedTrimmed.replace(/,\s*([}\]])/g, "$1"),
+      repairTruncatedJson(escapedFull.replace(/,\s*([}\]])/g, "$1"))
+    );
+  }
+  for (const attempt of attempts) {
+    if (!attempt) continue;
+    try {
+      const parsed = JSON.parse(attempt);
+      if (parsed && typeof parsed === "object") {
+        return parsed;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+/**
+ * Linear string-aware scan extracting balanced top-level `{...}` blocks.
+ * Recovers valid JSON when unknown preset/CoT prose before the JSON contains stray `[` or `{`.
+ */
+function extractBalancedJsonObjects(str) {
+  const out = [];
+  let depth = 0;
+  let start = -1;
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"' && depth > 0) {
+      inStr = true;
+    } else if (ch === "{") {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth--;
+        if (depth === 0 && start >= 0) {
+          out.push(str.slice(start, i + 1));
+          start = -1;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export function parseJsonRobust(raw) {
   let text = String(raw || "").trim();
   if (!text) return { ok: false, error: "空响应" };
 
-  // Strip reasoning/CoT tags (including Chinese preset tags & prefill-orphan closings)
+  // Strip reasoning/CoT tags (including <draft>, Chinese preset tags & prefill-orphan closings)
   for (let i = 0; i < 2; i++) {
     text = text.replace(JSON_COT_CLOSED_RE, "");
   }
@@ -1111,6 +1191,8 @@ export function parseJsonRobust(raw) {
     };
   }
 
+  const fullCleanText = text;
+
   // Scan ALL closed fenced blocks and prefer the last valid JSON-like fence
   const closedFences = [...text.matchAll(/```([^\n`]*)\s*([\s\S]*?)```/gi)];
   let pickedFence = "";
@@ -1129,45 +1211,77 @@ export function parseJsonRobust(raw) {
     if (fenceOpen) text = fenceOpen[1].trim();
   }
 
+  if (!fullCleanText.includes("{") && !fullCleanText.includes("[")) {
+    return { ok: false, error: "未找到 JSON 起始符号" };
+  }
+
   const firstBrace = text.indexOf("{");
   const firstBracket = text.indexOf("[");
   let start = -1;
   if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) start = firstBrace;
   else if (firstBracket !== -1) start = firstBracket;
-  if (start === -1) return { ok: false, error: "未找到 JSON 起始符号" };
 
-  const rawSlice = text.slice(start);
-  const candidateVariants = [rawSlice];
-  if (/^\{\{\s*"/.test(rawSlice)) {
-    candidateVariants.push(rawSlice.slice(1));
+  // Fast path: standard extraction from first `{` or `[`
+  if (start !== -1) {
+    const fastParsed = tryParseJsonSlice(text.slice(start));
+    if (fastParsed) {
+      return { ok: true, data: fastParsed };
+    }
   }
 
-  const attempts = [];
-  for (const cand of candidateVariants) {
-    const lastBrace = cand.lastIndexOf("}");
-    const lastBracket = cand.lastIndexOf("]");
-    const end = Math.max(lastBrace, lastBracket);
-    const trimmed = end > 0 ? cand.slice(0, end + 1) : cand;
-    const escapedTrimmed = escapeRawNewlinesInJsonStrings(trimmed);
-    const escapedFull = escapeRawNewlinesInJsonStrings(cand);
-
-    attempts.push(
-      trimmed,
-      trimmed.replace(/,\s*([}\]])/g, "$1"),
-      escapedTrimmed,
-      escapedTrimmed.replace(/,\s*([}\]])/g, "$1"),
-      repairTruncatedJson(escapedFull.replace(/,\s*([}\]])/g, "$1"))
-    );
+  // Fallback A: unknown preset/CoT XML wrapper (e.g. <custom_cot>...</custom_cot>{...})
+  const closeTagMatches = [...fullCleanText.matchAll(/<\s*\/\s*[a-zA-Z\u4e00-\u9fff][a-zA-Z0-9_\-:\u4e00-\u9fff]*\s*>/g)];
+  for (let i = closeTagMatches.length - 1; i >= 0; i--) {
+    const m = closeTagMatches[i];
+    const tail = fullCleanText.slice(m.index + m[0].length).trim();
+    if (!tail) continue;
+    const tb = tail.indexOf("{");
+    const tbr = tail.indexOf("[");
+    const tStart = tb !== -1 && (tbr === -1 || tb < tbr) ? tb : tbr;
+    if (tStart === -1) continue;
+    const tailParsed = tryParseJsonSlice(tail.slice(tStart));
+    if (tailParsed) {
+      return { ok: true, data: tailParsed };
+    }
   }
 
-  for (const attempt of attempts) {
-    if (!attempt) continue;
-    try {
-      const parsed = JSON.parse(attempt);
-      if (parsed && typeof parsed === "object") {
+  // Fallback B: stray `[` or `{` inside preamble prose before the real JSON object
+  const balanced = extractBalancedJsonObjects(fullCleanText);
+  if (balanced.length) {
+    // Prefer the longest valid top-level object (ties broken by last occurrence)
+    const ranked = balanced
+      .map((chunk, idx) => ({ chunk, idx }))
+      .sort((a, b) => b.chunk.length - a.chunk.length || b.idx - a.idx);
+    for (const item of ranked) {
+      const parsed = tryParseJsonSlice(item.chunk);
+      if (parsed && !Array.isArray(parsed)) {
         return { ok: true, data: parsed };
       }
-    } catch {}
+    }
   }
+
+  // Fallback C: unmatched `{` in preamble broke brace balance, or trailing JSON is truncated — probe `{"` starts
+  const keyStarts = [...fullCleanText.matchAll(/\{\s*"/g)];
+  let bestFallback = null;
+  let bestScore = -1;
+  const probeList =
+    keyStarts.length <= 12
+      ? keyStarts
+      : [...keyStarts.slice(0, 6), ...keyStarts.slice(-6)];
+  for (const m of probeList) {
+    const slice = fullCleanText.slice(m.index);
+    const parsed = tryParseJsonSlice(slice);
+    if (parsed && !Array.isArray(parsed)) {
+      const score = Object.keys(parsed).length * 1000 + JSON.stringify(parsed).length;
+      if (score > bestScore) {
+        bestScore = score;
+        bestFallback = parsed;
+      }
+    }
+  }
+  if (bestFallback) {
+    return { ok: true, data: bestFallback };
+  }
+
   return { ok: false, error: "JSON 解析失败（含截断修复）" };
 }

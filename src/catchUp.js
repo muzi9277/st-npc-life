@@ -374,6 +374,7 @@ function buildIncrementalSystemPrompt() {
 3. 严禁覆写已有角色未发生变化的属性，只返回本区间确实发生变化的角色与字段。
 4. 在场NPC 严格以本区间最后一楼正文结尾为准，无人填 []。
 5. 命名规范：角色有中文译名时主名统一用中文，外文名/罗马音一律收入 aliases；已有角色必须复用原主名，严禁重复建档。
+6. 隐私隔离：主角与 NPC 独处卧房/私密亲热/不外泄的隐秘动向请不要写入公开 newEvents；确需记录时必须将 visibility 标为 "暗流"。
 
 输出 JSON 结构：
 {
@@ -406,7 +407,7 @@ function buildIncrementalSystemPrompt() {
     }
   ],
   "newEvents": [
-    { "title": "短标题", "location": "地点", "summary": "事件简述", "involvedNpcs": ["涉事角色名"] }
+    { "title": "短标题", "location": "地点", "summary": "事件简述", "visibility": "公开|传闻|暗流", "involvedNpcs": ["涉事角色名"] }
   ]
 }`;
 }
@@ -1038,6 +1039,8 @@ export function mergeIncrementalSliceToState(workingState, parsed, sliceEndFloor
     addedSet.add(rawName);
   }
 
+  const CATCHUP_PRIVATE_EVENT_RE =
+    /(破身|破膜|初夜|房事|欢好|交欢|云雨|床笫|抽送|深磨|顶入|绝顶|口舌侍奉|揉乳|穴口|柱身|龟头|高潮|私密亲热|亲密越界|独处亲昵)/;
   for (const ev of Array.isArray(parsed?.newEvents) ? parsed.newEvents : []) {
     if (!ev || typeof ev !== "object") continue;
     const summary = String(ev.summary || ev.content || ev["内容"] || "").trim();
@@ -1047,12 +1050,24 @@ export function mergeIncrementalSliceToState(workingState, parsed, sliceEndFloor
     const involved = Array.isArray(ev.involvedNpcs)
       ? ev.involvedNpcs.map((n) => findExistingKey(n)).filter(Boolean)
       : [];
+    const rawVis = String(ev.visibility || ev["可见"] || ev["可见度"] || "").trim();
+    const isPrivateEvent =
+      ev.isPrivate === true ||
+      rawVis === "暗流" ||
+      CATCHUP_PRIVATE_EVENT_RE.test(`${title} ${summary}`);
+    const visibility = isPrivateEvent
+      ? "暗流"
+      : rawVis === "传闻"
+        ? "传闻"
+        : "公开";
     upsertWorldTrend(workingState, {
       id: `tr_inc_${fastHash(`${title}|${summary}|${safeFloor}`).slice(0, 8)}`,
       title,
       location,
       stage: "尾声",
-      visibility: "公开",
+      visibility,
+      isPrivate: isPrivateEvent,
+      exposure: isPrivateEvent ? "silent" : "overt",
       origin: "catchup_inc",
       status: "settled",
       content: summary,

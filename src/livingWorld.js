@@ -1945,10 +1945,25 @@ export function upsertNpcInteraction(
   const ixText = `${cleanSummary} ${cleanFallout}`;
   let relTag = "关联";
   if (isOneWay) {
-    relTag =
-      BENEVOLENT_CARE_RE.test(ixText) && !/^(暗算|撞破|争执)$/.test(cleanKind)
-        ? "暗中照拂"
-        : "暗中掌握/盯梢";
+    if (BENEVOLENT_CARE_RE.test(ixText) && !/^(暗算|撞破|争执)$/.test(cleanKind)) {
+      relTag = "暗中照拂";
+    } else if (
+      cleanKind === "暗算" ||
+      cleanKind === "撞破" ||
+      /(偷听|偷窥|跟踪|盯梢|暗中观察|暗中监视|背地告密|偷偷潜入|暗中查探)/.test(ixText)
+    ) {
+      relTag = "暗中掌握/盯梢";
+    } else if (cleanKind === "赠物") {
+      relTag = "暗中照拂";
+    } else if (cleanKind === "争执") {
+      relTag = "戒备";
+    } else if (cleanKind === "交易") {
+      relTag = "交易往来";
+    } else if (/^(传信|求助)$/.test(cleanKind)) {
+      relTag = "往来传信";
+    } else {
+      relTag = "暗中关注";
+    }
   } else if (cleanKind === "暗算") {
     relTag = "结怨";
   } else if (cleanKind === "争执") {

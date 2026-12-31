@@ -22,7 +22,7 @@ import {
   createBlankNpcCard,
   getEnabledDetailFields
 } from "./constants.js";
-import { callSubApi, createTurnBudget, parseJsonRobust, recordDiagnostic } from "./api.js";
+import { callSubApi, createTurnBudget, parseJsonRobust, recordDiagnostic, updateLatestDiagnostic } from "./api.js";
 import {
   addClockWithRules,
   advanceFateClocks,
@@ -546,9 +546,27 @@ export function buildAdaptiveRepliesPayload(
     }
   }
 
+  const earlierCap = replyCap > 0 ? Math.min(replyCap, 1800) : 1800;
   const cleanedReplies = workingMsgs.map((m, idx) => {
-    const label = idx === workingMsgs.length - 1 ? "最新回复" : `较早回复 ${idx + 1}`;
-    const text = slim ? cleanReplyText(m?.message || "", replyCap) : String(m?.message || "");
+    const isLatest = idx === workingMsgs.length - 1;
+    const label = isLatest ? "最新回复" : `较早回复 ${idx + 1}`;
+    const rawMsg = m?.message || "";
+    let text = "";
+    if (!isLatest && slim) {
+      // Earlier floors in multi-floor recovery only provide continuity: strip heavy status bars/HTML & bound length to prevent timeout snowballs
+      const narr = extractNarrativeForPresence(rawMsg);
+      const base = narr || cleanReplyText(rawMsg, 0);
+      if (base.length > earlierCap) {
+        const head = Math.floor(earlierCap * 0.35);
+        const tail = Math.floor(earlierCap * 0.65);
+        text = `${base.slice(0, head).trimEnd()}\n…[较早楼层中段已精简]…\n${base.slice(base.length - tail).trimStart()}`;
+      } else {
+        text = base;
+      }
+    } else {
+      // Always strip CoT tags (<think>/<draft>/etc.) even when tokenSlimMode is off; only truncate when slim && replyCap > 0
+      text = cleanReplyText(rawMsg, slim ? replyCap : 0);
+    }
     return `【${label}】\n${text}`;
   });
   return {
@@ -2889,7 +2907,7 @@ export function createNpcLifeEngine(host) {
     emitChange();
   };
 
-  const persistState = async (floorId = null, shouldSyncWb = true) => {
+  const persistState = async (floorId = null, shouldSyncWb = true, syncOpts = null) => {
     if (!loadedChatId) {
       loadedChatId = String(host.chat.currentChatId?.() || "").trim();
     }
@@ -2912,7 +2930,8 @@ export function createNpcLifeEngine(host) {
         await syncWorldbook(host, chatState, effWbSettings, {
           focusNames,
           currentFloor: curFloor,
-          packOverrides: effWbSettings._packOverrides || null
+          packOverrides: effWbSettings._packOverrides || null,
+          ...(syncOpts && typeof syncOpts === "object" ? syncOpts : {})
         });
       } catch (err) {
         console.warn("[NPCLife v4] 同步世界书失败:", err);
@@ -4809,8 +4828,9 @@ export function createNpcLifeEngine(host) {
           let localParseErr = "";
           for (let attempt = 1; attempt <= maxTry; attempt++) {
             if (isTurnAborted()) return { aborted: true, parsed: null, lastRes: null, lastParseError: "" };
+            const attemptKind = attempt === 1 ? diagLabel : `${diagLabel}-retry`;
             localRes = await callSubApi(host, settings, built.messages, {
-              kind: attempt === 1 ? diagLabel : `${diagLabel}-retry`,
+              kind: attemptKind,
               budget,
               signal: turnAbortCtrl?.signal || null,
               bypassBudget: Boolean(bypassBudget || isFallback || diagLabel === "workshop-fallback"),
@@ -4831,26 +4851,40 @@ export function createNpcLifeEngine(host) {
               localParsed = tryParse.data;
               break;
             }
+            const rawPreview = String(localRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
             if (!isFallback && detectSoftRefusal(localRes.text || "").refused) {
               localParseErr = tryParse.error || "软拒答";
+              updateLatestDiagnostic(attemptKind, {
+                status: "error",
+                detail: `${localParseErr}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`
+              });
               break;
             }
             if (attempt < maxTry) {
+              updateLatestDiagnostic(attemptKind, {
+                status: "error",
+                detail: `${tryParse.error || "JSON 解析失败"}（自动重试中…）${rawPreview ? `｜返回预览：${rawPreview}` : ""}`
+              });
               try {
                 await sleepAbortable(600, turnAbortCtrl?.signal || null);
               } catch {
                 return { aborted: true, parsed: null, lastRes: localRes, lastParseError: "" };
               }
             } else {
-              const rawPreview = String(localRes.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
               localParseErr = `${tryParse.error || "JSON 解析失败"}${rawPreview ? `｜返回预览：${rawPreview}` : ""}`;
-              recordDiagnostic({
-                kind: diagLabel,
+              const patched = updateLatestDiagnostic(attemptKind, {
                 status: "error",
-                tokens: localRes.tokens,
-                model: settings.api.model,
                 detail: localParseErr
               });
+              if (!patched) {
+                recordDiagnostic({
+                  kind: diagLabel,
+                  status: "error",
+                  tokens: localRes.tokens,
+                  model: settings.api.model,
+                  detail: localParseErr
+                });
+              }
             }
           }
           return { aborted: false, parsed: localParsed, lastRes: localRes, lastParseError: localParseErr };

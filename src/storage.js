@@ -39,6 +39,8 @@ import {
   STAGE_INJECT_PACES,
   TRAIT_EVOLUTION_PACES,
   TRIGGER_WINDOWS,
+  WB_ENTRY_POSITIONS,
+  WB_ENTRY_ROLES,
   WB_PRESETS,
   WORLD_EVENT_PACES,
   WORLD_EVENT_STAGES,
@@ -246,6 +248,20 @@ function mergeSettings(raw) {
     worldbook: {
       ...base.worldbook,
       ...(raw.worldbook || {}),
+      entryPosition: WB_ENTRY_POSITIONS.includes(String(raw.worldbook?.entryPosition || "").trim())
+        ? String(raw.worldbook.entryPosition).trim()
+        : base.worldbook.entryPosition,
+      entryRole: WB_ENTRY_ROLES.includes(String(raw.worldbook?.entryRole || "").trim())
+        ? String(raw.worldbook.entryRole).trim()
+        : base.worldbook.entryRole,
+      entryDepth: (() => {
+        const d = toFiniteNumber(raw.worldbook?.entryDepth);
+        return Number.isFinite(d) ? Math.max(0, Math.min(999, Math.round(d))) : base.worldbook.entryDepth;
+      })(),
+      entryOrder: (() => {
+        const o = toFiniteNumber(raw.worldbook?.entryOrder);
+        return Number.isFinite(o) ? Math.max(0, Math.min(9999, Math.round(o))) : base.worldbook.entryOrder;
+      })(),
       excludeKeywords: Array.isArray(raw.worldbook?.excludeKeywords)
         ? raw.worldbook.excludeKeywords
         : base.worldbook.excludeKeywords,

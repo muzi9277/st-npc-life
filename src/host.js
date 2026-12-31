@@ -439,7 +439,7 @@ export function createHostAdapter(overrides = {}) {
       }
     },
 
-    async upsertEntry(bookName, matcher, entryData) {
+    async upsertEntry(bookName, matcher, entryData, opts = {}) {
       const th = getTH();
       if (!th?.updateWorldbookWith || !th?.createWorldbookEntries) {
         throw new Error("缺少世界书写入接口（请确保已安装并启用酒馆助手）");
@@ -447,8 +447,9 @@ export function createHostAdapter(overrides = {}) {
       const existing = await worldbook.getEntries(bookName);
       const found = existing.find(matcher);
       if (found) {
+        const mergeExisting = typeof opts?.mergeExisting === "function" ? opts.mergeExisting : null;
         await th.updateWorldbookWith(bookName, (entries) =>
-          entries.map((e) => (matcher(e) ? { ...e, ...entryData } : e))
+          entries.map((e) => (matcher(e) ? (mergeExisting ? mergeExisting(e, entryData) : { ...e, ...entryData }) : e))
         );
       } else {
         await th.createWorldbookEntries(bookName, [entryData]);

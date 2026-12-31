@@ -172,7 +172,7 @@ export function detectInSceneNpcs(text, npcsMap = {}) {
 }
 
 const COT_TAG_GROUP =
-  "think_nya|think|thinking|thought|thoughts|thought_process|cot|chain_of_thought|reasoning|analysis|reflection|scratchpad|inner_thought|inner_monologue|planning|plan|director_think|director_note|思考|思考过程|思维链|推理|推理过程|构思|剧情规划|导演思考|npc_life_parallel|npc_life_stage";
+  "think_nya|think|thinking|thought|thoughts|thought_process|cot|cot_block|chain_of_thought|reasoning|analysis|reflection|scratchpad|scratch|draft|drafting|pre_thought|inner_thought|inner_monologue|monologue|planning|plan|director_think|director_note|思考|思考过程|思维链|推理|推理过程|构思|构思草稿|草稿|起草|剧情规划|导演思考|npc_life_parallel|npc_life_stage";
 const COT_CLOSED_RE = new RegExp(`<\\s*(${COT_TAG_GROUP})(?=[\\s>/])[^>]*>[\\s\\S]*?<\\s*\\/\\s*\\1\\s*>`, "gi");
 const COT_ORPHAN_CLOSE_RE = new RegExp(`^([\\s\\S]*?)<\\s*\\/\\s*(?:${COT_TAG_GROUP})\\s*>`, "i");
 const COT_COMMENT_RE = /<!--\s*(?:cot|think|thinking|thought|reasoning|思考|思考过程|思维链|推理)[\s\S]*?-->/gi;

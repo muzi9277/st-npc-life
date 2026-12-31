@@ -1,4 +1,12 @@
-import { DETAIL_STATUS_FIELDS, KEYS, WB_FIELD_DEFS, WB_PRESETS, getEnabledDetailFields } from "./constants.js";
+import {
+  DETAIL_STATUS_FIELDS,
+  KEYS,
+  WB_ENTRY_POSITIONS,
+  WB_ENTRY_ROLES,
+  WB_FIELD_DEFS,
+  WB_PRESETS,
+  getEnabledDetailFields
+} from "./constants.js";
 import { slimWorldbookEntries, stripEjsTemplates, textMentionsNpc } from "./text.js";
 
 export function isOwnWorldbookEntry(entry) {
@@ -316,6 +324,29 @@ export function formatWorldbookEntry(chatState, settings, opts = {}) {
 }
 
 /**
+ * Build TavernHelper WorldbookEntry.position payload from settings.
+ * Defaults to cache-friendly at_depth (system, depth 3, order 100).
+ */
+export function buildWorldbookPosition(settings) {
+  const wb = settings?.worldbook || {};
+  const rawType = String(wb.entryPosition || "at_depth").trim();
+  const type =
+    rawType === "preserve" || !WB_ENTRY_POSITIONS.includes(rawType)
+      ? "at_depth"
+      : rawType;
+  const rawOrder = Number(wb.entryOrder);
+  const order = Number.isFinite(rawOrder) ? Math.max(0, Math.min(9999, Math.round(rawOrder))) : 100;
+  if (type === "at_depth") {
+    const rawDepth = Number(wb.entryDepth);
+    const depth = Number.isFinite(rawDepth) ? Math.max(0, Math.min(999, Math.round(rawDepth))) : 3;
+    const rawRole = String(wb.entryRole || "system").trim();
+    const role = WB_ENTRY_ROLES.includes(rawRole) ? rawRole : "system";
+    return { type: "at_depth", role, depth, order };
+  }
+  return { type, order };
+}
+
+/**
  * Sync formatted NPC status table into the configured worldbook (chat / primary / off).
  */
 export async function syncWorldbook(host, chatState, settings, opts = {}) {
@@ -361,17 +392,55 @@ export async function syncWorldbook(host, chatState, settings, opts = {}) {
     return { ok: true, empty: true, bookName };
   }
 
-  await host.worldbook.upsertEntry(bookName, isOwnWorldbookEntry, {
-    name: KEYS.WORLDBOOK_ENTRY_NAME,
-    comment: KEYS.WORLDBOOK_ENTRY_NAME,
-    content,
-    enabled: true,
-    constant: true,
-    strategy: { type: "constant", keys: [] },
-    position: { type: "before_character_definition", order: 100 },
-    recursion: { prevent_incoming: true, prevent_outgoing: true, delay_until: null },
-    extra: { npcLifeV4: true }
-  });
+  const configuredPos = buildWorldbookPosition(settings);
+  const preserveMode = settings.worldbook?.entryPosition === "preserve";
+  const forceApplyPos = Boolean(opts?.applyPosition) && !preserveMode;
+
+  await host.worldbook.upsertEntry(
+    bookName,
+    isOwnWorldbookEntry,
+    {
+      name: KEYS.WORLDBOOK_ENTRY_NAME,
+      comment: KEYS.WORLDBOOK_ENTRY_NAME,
+      content,
+      enabled: true,
+      constant: true,
+      strategy: { type: "constant", keys: [] },
+      position: configuredPos,
+      recursion: { prevent_incoming: true, prevent_outgoing: true, delay_until: null },
+      extra: { npcLifeV4: true, wbPosV2: true }
+    },
+    {
+      mergeExisting(existing, nextData) {
+        const prevExtra = existing?.extra && typeof existing.extra === "object" ? existing.extra : {};
+        const prevPosType =
+          typeof existing?.position === "object" && existing.position !== null
+            ? String(existing.position.type || "")
+            : existing?.position === 0
+              ? "before_character_definition"
+              : "";
+        const prevOrder = Number(existing?.position?.order ?? existing?.order ?? 100);
+        const isLegacyHardcodedPos =
+          !preserveMode &&
+          prevExtra.wbPosV2 !== true &&
+          prevPosType === "before_character_definition" &&
+          prevOrder === 100;
+        const shouldWritePosition = forceApplyPos || isLegacyHardcodedPos;
+
+        const merged = {
+          ...existing,
+          name: existing?.name || nextData.name,
+          comment: existing?.comment || nextData.comment,
+          content: nextData.content,
+          extra: { ...prevExtra, npcLifeV4: true, wbPosV2: true }
+        };
+        if (shouldWritePosition) {
+          merged.position = nextData.position;
+        }
+        return merged;
+      }
+    }
+  );
 
   return { ok: true, bookName, chars: content.length };
 }
