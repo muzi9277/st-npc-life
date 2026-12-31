@@ -190,9 +190,11 @@ import {
   upsertWorkshopPack
 } from "./workshop.js";
 import {
+  clearWorldbookIndexCooldown,
   getWorldbookIndexStats,
   isWorldbookIndexing,
   markWorldbookEntitiesMet,
+  mergeCommittedWorldbookIndex,
   runWorldbookIndexAsync
 } from "./worldbookIndex.js";
 import {
@@ -253,7 +255,7 @@ const COMPACT_TEMPLATE_CORE = `你是「NPC Life · 活世界」幕后状态引�
   "在场NPC": ["必返：仅实际同场正式名，无人 []"],
   "移除NPC": ["仅确认死亡"],
   "已完成导演指令": ["仅填已完全演完的临时导演id，无则省"],
-  "世界事件": [{"id":"已有填id/新建null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled填","涉事":["可选"]}],
+  "世界事件": [{"id":"已有填id/新建null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled填","涉事":["仅填本拍亲历知情者，禁填不在场/被瞒目标"],"盲区":["可选:被瞒着的对象"]}],
   "因果余响": [{"id":"已有id/新埋null","类":"world|npc","主":"NPC填名/world留空","因":"真有取舍或冲击(<=35字)","态":"当前惯性/滤镜","钥":["2~3词"],"地":"地点","态变":"dormant|deepen|skew|heal|resolve"}],
   "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["A","B"],"单向":true,"地点":"","内容":"私下事件(偷听/照拂标单向:true)","余波":"同步写回卡","传闻":"可选"}],
   "幕后支线": [{"id":"调度id","角色":"正式名","标题":"","状态":"active|done（在场交棒handover）","当前进展":"","余波":"","公开影响":"可选"}],
@@ -1276,21 +1278,9 @@ export function mergeUpdateResponse(
     }
   }
 
-  // Optional 0-extra-request Living World Events (supports both new "世界事件" & legacy "世界近况")
+  // Deferred until after NPC cards, effectiveWitnessSet, and 幕后交集 settle so epistemic resolution has full turn truth
   let worldEventHighlights = [];
   let desireSettledFromEvents = false;
-  if (!dreamMode && settings.livingWorld?.worldTrendsEnabled !== false) {
-    const evRes = applyWorldEventUpdates(chatState, parsedData["世界事件"], parsedData["世界近况"], {
-      floorId,
-      storyTime: chatState.storyTime,
-      settings,
-      createdHintSeed,
-      preset,
-      allowedCanonSet
-    });
-    worldEventHighlights = Array.isArray(evRes?.highlights) ? evRes.highlights : [];
-    desireSettledFromEvents = Boolean(evRes?.desireSettled);
-  }
 
   // Optional 0-extra-request delayed causal echoes & NPC psychological imprints
   let echoHighlights = [];
@@ -1885,6 +1875,31 @@ export function mergeUpdateResponse(
     }
   }
 
+  // Optional 0-extra-request Living World Events (runs AFTER NPC cards, effectiveWitnessSet & 幕后交集 so epistemic isolation sees full physical truth)
+  if (!dreamMode && settings.livingWorld?.worldTrendsEnabled !== false) {
+    const addedIxIdSet = new Set(addedInteractionIds);
+    const turnInteractions = (chatState.world?.interactions || []).filter(
+      (ix) => ix && addedIxIdSet.has(ix.id)
+    );
+    const evRes = applyWorldEventUpdates(chatState, parsedData["世界事件"], parsedData["世界近况"], {
+      floorId,
+      storyTime: chatState.storyTime,
+      settings,
+      createdHintSeed,
+      preset,
+      allowedCanonSet,
+      inSceneNames: Array.from(effectiveWitnessSet),
+      isOffstageArbiter: false,
+      playerName: cleanPlayer,
+      playerAliases: chatState.playerAliases || [],
+      playerLocation: chatState.playerLocation || "",
+      turnInteractions,
+      changedNpcs
+    });
+    worldEventHighlights = Array.isArray(evRes?.highlights) ? evRes.highlights : [];
+    desireSettledFromEvents = Boolean(evRes?.desireSettled);
+  }
+
   // Phase 2 Causal Firewall: strictly defensive parsing of 6 optional return fields (never throws!)
   const sanitizeStrList = (raw, maxLen = 10) =>
     Array.isArray(raw)
@@ -1925,7 +1940,18 @@ export function mergeUpdateResponse(
     }
   }
   const metEntities = !dreamMode ? sanitizeStrList(parsedData.metEntities, 10) : [];
-  const newlyMetEntities = metEntities.length ? markWorldbookEntitiesMet(chatState, metEntities, { floorId }) : [];
+  const autoMetNames = !dreamMode
+    ? Array.from(
+        new Set([
+          ...metEntities,
+          ...addedNpcs,
+          ...Array.from(reportedSet),
+          ...addedNpcs.flatMap((n) => (Array.isArray(chatState.npcs?.[n]?.aliases) ? chatState.npcs[n].aliases : [])),
+          ...Array.from(reportedSet).flatMap((n) => (Array.isArray(chatState.npcs?.[n]?.aliases) ? chatState.npcs[n].aliases : []))
+        ])
+      )
+    : [];
+  const newlyMetEntities = autoMetNames.length ? markWorldbookEntitiesMet(chatState, autoMetNames, { floorId }) : [];
 
   // Phase 3 Special Window & Overnight Backfill settlement (strictly defensive; refusal/missing fields silently skip!)
   const overnightSkip = !dreamMode && parsedData.overnightSkip === true;
@@ -1997,8 +2023,20 @@ export function createNpcLifeEngine(host) {
 
   const listeners = new Set();
   let chatEpoch = 0;
+  let wbIndexEpoch = 0;
   let activeTurnMutations = null;
   let activeUpdateFloor = -1;
+  let activeWbIndexAbortController = null;
+  const abortWorldbookIndex = ({ bumpEpoch = true } = {}) => {
+    if (bumpEpoch) wbIndexEpoch++;
+    const ctrl = activeWbIndexAbortController;
+    activeWbIndexAbortController = null;
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch {}
+    }
+  };
   const bumpChatEpoch = () => {
     chatEpoch++;
     activeTurnMutations = null;
@@ -2759,6 +2797,7 @@ export function createNpcLifeEngine(host) {
       mountedPackId = "";
     }
     bumpChatEpoch();
+    abortWorldbookIndex({ bumpEpoch: true });
     abortCurrentUpdate();
     latestWorldPulse = null;
     gmBridgeSnap = null;
@@ -2803,9 +2842,26 @@ export function createNpcLifeEngine(host) {
   };
 
   const updateSettings = (updater) => {
+    const prevEnabled = settings.enabled !== false;
+    const prevWbRead = settings.worldbook?.readEnabled !== false;
+    const prevAutoIdx = settings.worldbook?.autoExploreIndex !== false;
+    const prevMaxCalls = Number(settings.cost?.maxSubApiCallsPerTurn ?? 3);
+    const prevApiSig = `${settings.api?.apiurl || ""}|${settings.api?.model || ""}|${settings.api?.key || ""}`;
     const next = typeof updater === "function" ? updater(structuredClone(settings)) : { ...settings, ...updater };
     settings = saveSettings(host, next);
     budget.reset(budget.snapshot().turnKey, settings.cost?.maxSubApiCallsPerTurn ?? 3);
+    const nextApiSig = `${settings.api?.apiurl || ""}|${settings.api?.model || ""}|${settings.api?.key || ""}`;
+    if (nextApiSig !== prevApiSig) {
+      clearWorldbookIndexCooldown();
+    }
+    const disabledAutoIndexNow =
+      (!settings.enabled && prevEnabled) ||
+      (!settings.worldbook?.readEnabled && prevWbRead) ||
+      (settings.worldbook?.autoExploreIndex === false && prevAutoIdx) ||
+      (Number(settings.cost?.maxSubApiCallsPerTurn) === 0 && prevMaxCalls !== 0);
+    if (disabledAutoIndexNow) {
+      abortWorldbookIndex({ bumpEpoch: true });
+    }
     emitChange();
     return settings;
   };
@@ -3285,8 +3341,22 @@ export function createNpcLifeEngine(host) {
       if (rel.secretTo === oldName) rel.secretTo = cleanNew;
     }
     for (const tr of targetState.world?.trends || []) {
-      if (tr && Array.isArray(tr.involvedNpcs)) {
+      if (!tr) continue;
+      if (Array.isArray(tr.involvedNpcs)) {
         tr.involvedNpcs = tr.involvedNpcs.map((n) => (n === oldName ? cleanNew : n));
+      }
+      if (Array.isArray(tr.awareNpcs)) {
+        tr.awareNpcs = tr.awareNpcs.map((n) => (n === oldName ? cleanNew : n));
+      }
+      if (Array.isArray(tr.blindTargets)) {
+        tr.blindTargets = tr.blindTargets.map((n) => (n === oldName ? cleanNew : n));
+      }
+      if (Array.isArray(tr.beats)) {
+        for (const b of tr.beats) {
+          if (b && Array.isArray(b.witnesses)) {
+            b.witnesses = b.witnesses.map((n) => (n === oldName ? cleanNew : n));
+          }
+        }
       }
     }
     for (const ec of targetState.world?.echoes || []) {
@@ -3379,8 +3449,22 @@ export function createNpcLifeEngine(host) {
       (r) => r && (!Array.isArray(r.npcs) || !r.npcs.includes(name))
     );
     for (const tr of targetState.world.trends || []) {
-      if (tr && Array.isArray(tr.involvedNpcs)) {
+      if (!tr) continue;
+      if (Array.isArray(tr.involvedNpcs)) {
         tr.involvedNpcs = tr.involvedNpcs.filter((n) => n !== name);
+      }
+      if (Array.isArray(tr.awareNpcs)) {
+        tr.awareNpcs = tr.awareNpcs.filter((n) => n !== name);
+      }
+      if (Array.isArray(tr.blindTargets)) {
+        tr.blindTargets = tr.blindTargets.filter((n) => n !== name);
+      }
+      if (Array.isArray(tr.beats)) {
+        for (const b of tr.beats) {
+          if (b && Array.isArray(b.witnesses)) {
+            b.witnesses = b.witnesses.filter((n) => n !== name);
+          }
+        }
       }
     }
     targetState.world.echoes = (targetState.world.echoes || []).filter((ec) => !ec || ec.owner !== name);
@@ -4075,6 +4159,7 @@ export function createNpcLifeEngine(host) {
 
   const clearCurrentChat = async () => {
     bumpChatEpoch();
+    abortWorldbookIndex({ bumpEpoch: true });
     abortCurrentUpdate();
     latestWorldPulse = null;
     gmBridgeSnap = null;
@@ -4104,6 +4189,7 @@ export function createNpcLifeEngine(host) {
       throw new Error("无效的聊天档案 JSON 格式");
     }
     bumpChatEpoch();
+    abortWorldbookIndex({ bumpEpoch: true });
     abortCurrentUpdate();
     lastCatchUpUndo = null;
     lastUpdateStatus = { state: "idle", floorId: -1, error: "", at: 0 };
@@ -5267,17 +5353,20 @@ export function createNpcLifeEngine(host) {
         lastUpdateStatus = { state: "ok", floorId, error: "", at: Date.now() };
         await persistState(floorId, true);
         recordFloorHashSnap(host, floorId, latestHash, latestSwipe, chatState);
-        // Non-blocking background worldbook exploration indexing (disabled when active card pack opts out!)
+        // Non-blocking background worldbook exploration indexing (disabled when active card pack opts out, autoExploreIndex is off, or budget=0)
         if (
           !isDreamTurn &&
           !packOv?.disableWorldbookIndex &&
           settings.worldbook?.readEnabled &&
+          settings.worldbook?.autoExploreIndex !== false &&
+          Number(settings.cost?.maxSubApiCallsPerTurn) !== 0 &&
           Array.isArray(wbRes.rawEntries) &&
           wbRes.rawEntries.length > 0
         ) {
           const capturedEntries = wbRes.rawEntries;
+          const startWbEpoch = wbIndexEpoch;
           Promise.resolve()
-            .then(() => triggerBackgroundWorldbookIndex(capturedEntries, startChatId, startEpoch, { force: false }))
+            .then(() => triggerBackgroundWorldbookIndex(capturedEntries, startChatId, startWbEpoch, { force: false }))
             .catch(() => {});
         }
         return {
@@ -5383,9 +5472,16 @@ export function createNpcLifeEngine(host) {
     emitChange();
   };
 
-  const abortCurrentUpdate = () => {
+  const abortCurrentUpdate = ({ includeWorldbookIndex = true } = {}) => {
     queuedAutoUpdate = false;
-    if (!runningUpdate && !activeAbortController) return false;
+    const hadWbIdx = includeWorldbookIndex && Boolean(activeWbIndexAbortController);
+    if (hadWbIdx) {
+      abortWorldbookIndex({ bumpEpoch: true });
+    }
+    if (!runningUpdate && !activeAbortController) {
+      if (hadWbIdx) emitChange();
+      return hadWbIdx;
+    }
     try {
       activeAbortController?.abort();
     } catch {}
@@ -5396,7 +5492,7 @@ export function createNpcLifeEngine(host) {
   // --- Pre-generation Reroll Guard (called BEFORE main AI starts on Regenerate or Swipe) ---
   const prepareForFloorReroll = async (targetFloor = null, { preservePendingIfAlreadyRolledBack = false } = {}) => {
     bumpChatEpoch();
-    abortCurrentUpdate();
+    abortCurrentUpdate({ includeWorldbookIndex: false });
     const fl =
       targetFloor != null && Number.isSafeInteger(Number(targetFloor))
         ? Number(targetFloor)
@@ -5453,7 +5549,7 @@ export function createNpcLifeEngine(host) {
       return { rolledBack: false, ignoredHistorical: true, floor: chatState.lastProcessedFloor, state: chatState };
     }
     bumpChatEpoch();
-    abortCurrentUpdate();
+    abortCurrentUpdate({ includeWorldbookIndex: false });
     const rawChat = host.chat.getRawChat?.() || [];
     const rawMsg = rawChat[targetFloor] || null;
     const isGeneratingNewSwipe = Boolean(
@@ -5503,7 +5599,7 @@ export function createNpcLifeEngine(host) {
   // --- Unified Rollback on Message Delete / Swipe ---
   const handleRollback = async (maxValidFloor = null) => {
     bumpChatEpoch();
-    abortCurrentUpdate();
+    abortCurrentUpdate({ includeWorldbookIndex: false });
     pendingAmbientHint = null;
     pendingEncounterNpc = "";
     pendingTriggeredEchoIds = [];
@@ -5816,27 +5912,52 @@ export function createNpcLifeEngine(host) {
 
   const canUndoLastCatchUp = () => Boolean(lastCatchUpUndo?.preSnap);
 
-  const triggerBackgroundWorldbookIndex = async (rawEntries, startChatId, startEpoch, { force = false } = {}) => {
+  const triggerBackgroundWorldbookIndex = async (rawEntries, startChatId, startWbEpoch, { force = false } = {}) => {
     if (!settings.enabled || !settings.worldbook?.readEnabled) {
       return { ok: false, skipped: true, reason: "worldbook_disabled" };
     }
-    const res = await runWorldbookIndexAsync(host, chatState, settings, rawEntries, {
-      force,
-      budget,
-      isStillCurrent: () => host.chat.currentChatId() === startChatId && chatEpoch === startEpoch,
-      commitIndex: async (nextIndex) => {
-        if (host.chat.currentChatId() !== startChatId || chatEpoch !== startEpoch) return;
-        chatState.world.worldbookIndex = nextIndex;
-        saveChatState(host, chatState);
-        emitChange();
+    if (!force && settings.worldbook?.autoExploreIndex === false) {
+      return { ok: true, skipped: true, reason: "auto_index_disabled" };
+    }
+    if (!force && Number(settings.cost?.maxSubApiCallsPerTurn) === 0) {
+      return { ok: true, skipped: true, reason: "budget_zero" };
+    }
+    if (isWorldbookIndexing(startChatId)) {
+      return { ok: false, skipped: true, reason: "already_indexing" };
+    }
+    const idxCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    activeWbIndexAbortController = idxCtrl;
+    try {
+      const res = await runWorldbookIndexAsync(host, chatState, settings, rawEntries, {
+        force,
+        budget,
+        signal: idxCtrl?.signal || null,
+        isStillCurrent: () => host.chat.currentChatId() === startChatId && wbIndexEpoch === startWbEpoch,
+        onIndexingStateChange: () => emitChange(),
+        commitIndex: async (nextIndex) => {
+          if (host.chat.currentChatId() !== startChatId || wbIndexEpoch !== startWbEpoch) return;
+          const applyIndex = (st) => {
+            if (!st?.world) return;
+            st.world.worldbookIndex = mergeCommittedWorldbookIndex(st, nextIndex);
+          };
+          applyIndex(chatState);
+          recordInFlightMutation(applyIndex);
+          saveChatState(host, chatState);
+          emitChange();
+        }
+      });
+      return res;
+    } finally {
+      if (activeWbIndexAbortController === idxCtrl) {
+        activeWbIndexAbortController = null;
       }
-    });
-    return res;
+    }
   };
 
   const rebuildWorldbookIndexNow = async () => {
     const startChatId = host.chat.currentChatId();
-    const startEpoch = chatEpoch;
+    const startWbEpoch = wbIndexEpoch;
+    clearWorldbookIndexCooldown(startChatId);
     const prePackRes = resolvePackContext(chatState);
     if (prePackRes.pack && prePackRes.dormant) {
       const msg = `${prePackRes.pack.name || prePackRes.pack.shortName}休眠中：${prePackRes.pack.dormantReason || "等待前置条件完成"}`;
@@ -5847,7 +5968,7 @@ export function createNpcLifeEngine(host) {
     if (!wb?.rawEntries?.length) {
       return { ok: false, skipped: true, reason: "未读取到可用的世界书条目" };
     }
-    return await triggerBackgroundWorldbookIndex(wb.rawEntries, startChatId, startEpoch, { force: true });
+    return await triggerBackgroundWorldbookIndex(wb.rawEntries, startChatId, startWbEpoch, { force: true });
   };
 
   const getWorldbookIndexStatus = () => {

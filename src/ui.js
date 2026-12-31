@@ -2458,12 +2458,19 @@ export function mountUi(host, engine) {
         </div>
       </div>`;
 
-    const wbIdxStats = engine.getWorldbookIndexStatus?.() || { total: 0, unmet: 0, met: 0, anchoredCount: 0, hash: "", indexing: false };
+    const wbIdxStats = engine.getWorldbookIndexStatus?.() || { total: 0, unmet: 0, met: 0, anchoredCount: 0, hash: "", partial: false, totalCandidates: 0, scannedCandidates: 0, indexing: false };
+    const autoExploreIndexOn = settings.worldbook?.autoExploreIndex !== false;
+    const wbIdxPartialNote =
+      wbIdxStats.partial && wbIdxStats.totalCandidates > wbIdxStats.scannedCandidates
+        ? ` · 自动上限已扫 ${wbIdxStats.scannedCandidates}/${wbIdxStats.totalCandidates} 条候选`
+        : "";
     const wbIdxStatusText = wbIdxStats.indexing
-      ? "索引构建中…"
+      ? "后台索引构建中…"
       : wbIdxStats.total > 0 || wbIdxStats.hash
-        ? `已缓存 ${wbIdxStats.total} 个实体（未见锚点 ${wbIdxStats.unmet} · 已初见 ${wbIdxStats.met}${wbIdxStats.anchoredCount ? ` · 反向引流 ${wbIdxStats.anchoredCount}` : ""}）`
-        : "尚未建立探索索引（回合保存后会自动后台异步建索，也可点右侧手动重建）";
+        ? `已缓存 ${wbIdxStats.total} 个实体（未见锚点 ${wbIdxStats.unmet} · 已初见 ${wbIdxStats.met}${wbIdxStats.anchoredCount ? ` · 反向引流 ${wbIdxStats.anchoredCount}` : ""}${wbIdxPartialNote}）`
+        : autoExploreIndexOn
+          ? "尚未建立探索索引（回合保存后会自动后台异步建索，单次最多 3 批防刷爆，也可点右侧手动重建）"
+          : "自动后台建索已关闭（可点右侧按需手动重建）";
     const wbIndexBoxHtml = `
       <div class="nl4-box" id="nl4-sec-wb-index">
         <div class="nl4-card-head">
@@ -2472,6 +2479,14 @@ export function mountUi(host, engine) {
             <div class="nl4-muted" style="font-size:11.5px;margin-top:2px">${esc(wbIdxStatusText)}</div>
           </div>
           <button type="button" class="nl4-btn nl4-btn-sm" data-act="rebuild-wb-index" ${wbIdxStats.indexing || busyText ? "disabled" : ""}>🔄 重建世界书探索索引</button>
+        </div>
+        <div class="nl4-setting-list" style="margin-top:8px">
+          ${renderToggleRow({
+            title: "自动后台建立世界书探索索引",
+            desc: "仅在世界书静态内容变动时建索（单次上限 3 批，新出场 NPC 不再触发重扫）；关闭后仅在点右侧手动重建时运行",
+            attrs: 'data-wb="autoExploreIndex"',
+            checked: autoExploreIndexOn
+          })}
         </div>
       </div>`;
 
@@ -3581,6 +3596,7 @@ export function mountUi(host, engine) {
                 </div>
                 <div class="nl4-setting-list">
                   ${renderToggleRow({ title: "后台更新时读取世界书参考", desc: "按与当前 NPC 的相关度筛选设定条目喂给副 API", attrs: 'data-wb="readEnabled"', checked: wb.readEnabled !== false })}
+                  ${renderToggleRow({ title: "自动后台建立世界书探索索引", desc: "仅世界书静态内容变化时建索（单次上限 3 批，新增 NPC 不重扫）；大世界书想省额度可关闭，改在活世界页手动重建", attrs: 'data-wb="autoExploreIndex"', checked: wb.autoExploreIndex !== false })}
                   ${renderControlRow({
                     title: "世界书写入目标",
                     desc: "群聊选主世界书时会自动平滑回退到聊天世界书",
@@ -5203,9 +5219,16 @@ export function mountUi(host, engine) {
       render();
       try {
         const res = await engine.rebuildWorldbookIndexNow();
-        if (res?.ok && !res.skipped) notify("success", `世界书探索索引已更新：共 ${res.total} 个实体`);
-        else if (res?.skipped) notify("info", res.reason === "hash_unchanged" ? "世界书候选无变化，无需重跑" : res.reason === "already_indexing" ? "正在后台建索中，请稍候" : (res.reason || "暂无可索引的世界书条目"));
-        else notify("warn", res?.reason || res?.error || "重建索引失败");
+        if (res?.ok && !res.skipped) {
+          const capNote = res.partial && res.totalCandidates > res.scannedCandidates
+            ? `（已按上限扫描 ${res.scannedCandidates}/${res.totalCandidates} 条候选）`
+            : "";
+          notify("success", `世界书探索索引已更新：共 ${res.total} 个实体${capNote}`);
+        } else if (res?.skipped) {
+          notify("info", res.reason === "hash_unchanged" ? "世界书候选无变化，无需重跑" : res.reason === "already_indexing" ? "正在后台建索中，请稍候" : (res.reason || "暂无可索引的世界书条目"));
+        } else {
+          notify("warn", res?.reason || res?.error || "重建索引失败");
+        }
       } finally {
         busyText = "";
         render();
@@ -6392,9 +6415,13 @@ export function mountUi(host, engine) {
         return s;
       };
       if (el.type === "checkbox") {
-        updateSettingsSilently(fn);
-        refreshPresetCardHighlight();
-        scheduleDeferredPersist(true);
+        if (k === "autoExploreIndex") {
+          engine.updateSettings(fn);
+        } else {
+          updateSettingsSilently(fn);
+          refreshPresetCardHighlight();
+          scheduleDeferredPersist(true);
+        }
       } else {
         engine.updateSettings(fn);
         const applyPos = k === "entryPosition" || k === "entryRole";

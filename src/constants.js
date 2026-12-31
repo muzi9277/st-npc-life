@@ -277,6 +277,7 @@ export function createDefaultSettings() {
     // Worldbook read/write & export filtering (Default: full per user preference; 1-click minimal)
     worldbook: {
       readEnabled: true,
+      autoExploreIndex: true, // Auto background worldbook exploration indexing (static hash, capped batches, circuit-breaker protected)
       writeTarget: "chat", // "chat" | "primary" | "off"
       entryPosition: "at_depth", // "at_depth" | "after_character_definition" | "before_character_definition" | ... | "preserve"
       entryRole: "system", // "system" | "user" | "assistant" (when entryPosition === "at_depth")
@@ -418,7 +419,7 @@ export function createEmptyChatState() {
       highRiskNsfwCooldown: 0,
       desireCooldown: 0,
       desireHistory: [],
-      worldbookIndex: { hash: "", entities: [], updatedAt: 0 },
+      worldbookIndex: { hash: "", entities: [], updatedAt: 0, partial: false, totalCandidates: 0, scannedCandidates: 0 },
       packOverrideMode: "auto",
       packData: {},
       activePresetId: "",

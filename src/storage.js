@@ -248,6 +248,7 @@ function mergeSettings(raw) {
     worldbook: {
       ...base.worldbook,
       ...(raw.worldbook || {}),
+      autoExploreIndex: raw.worldbook?.autoExploreIndex !== false,
       entryPosition: WB_ENTRY_POSITIONS.includes(String(raw.worldbook?.entryPosition || "").trim())
         ? String(raw.worldbook.entryPosition).trim()
         : base.worldbook.entryPosition,
@@ -784,7 +785,47 @@ export function normalizeWorldTrend(raw = {}, { storyTime = "", floor = 0 } = {}
     : Array.isArray(src["涉事"])
       ? src["涉事"]
       : [];
-  const involvedNpcs = Array.from(new Set(rawInvolved.map((n) => String(n || "").trim()).filter(Boolean))).slice(0, 3);
+  const involvedNpcs = Array.from(new Set(rawInvolved.map((n) => String(n || "").trim()).filter(Boolean))).slice(0, 6);
+  const rawAware = Array.isArray(src.awareNpcs)
+    ? src.awareNpcs
+    : Array.isArray(src["知情者"])
+      ? src["知情者"]
+      : Array.isArray(src["亲历"])
+        ? src["亲历"]
+        : Array.isArray(src.witnesses)
+          ? src.witnesses
+          : [];
+  const awareNpcs = Array.from(new Set(rawAware.map((n) => String(n || "").trim()).filter(Boolean))).slice(0, 6);
+  const awareSet = new Set(awareNpcs);
+  const rawBlind = Array.isArray(src.blindTargets)
+    ? src.blindTargets
+    : Array.isArray(src["盲区"])
+      ? src["盲区"]
+      : Array.isArray(src["盲区目标"])
+        ? src["盲区目标"]
+        : Array.isArray(src["不知情"])
+          ? src["不知情"]
+          : [];
+  const blindTargets = Array.from(
+    new Set(rawBlind.map((n) => String(n || "").trim()).filter((n) => n && !awareSet.has(n)))
+  ).slice(0, 6);
+  const rawBeats = Array.isArray(src.beats) ? src.beats : [];
+  const beats = rawBeats
+    .filter((b) => b && typeof b === "object" && String(b.summary || b.content || "").trim())
+    .map((b) => ({
+      floor: Number.isSafeInteger(toSafeInt(b.floor)) ? toSafeInt(b.floor) : safeFloor,
+      storyTime: String(b.storyTime || "").trim(),
+      location: String(b.location || "").trim().slice(0, 48),
+      summary: String(b.summary || b.content || "").trim().slice(0, 140),
+      witnesses: Array.isArray(b.witnesses)
+        ? Array.from(new Set(b.witnesses.map((n) => String(n || "").trim()).filter(Boolean))).slice(0, 6)
+        : []
+    }))
+    .slice(-4);
+  const epistemicMode =
+    src.epistemicMode === "v2" || awareNpcs.length > 0 || blindTargets.length > 0 || beats.length > 0
+      ? "v2"
+      : "";
   const fallout = String(src.fallout || src["余波"] || "").trim().slice(0, 80);
 
   const id = String(src.eventId || src.id || `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`).trim();
@@ -847,6 +888,10 @@ export function normalizeWorldTrend(raw = {}, { storyTime = "", floor = 0 } = {}
     scope,
     origin,
     involvedNpcs,
+    awareNpcs,
+    blindTargets,
+    beats,
+    ...(epistemicMode ? { epistemicMode } : {}),
     fallout,
     status,
     tierCap,
@@ -1502,7 +1547,10 @@ export function normalizeChatState(raw) {
         return {
           hash: String(wi.hash || "").trim(),
           entities: Array.isArray(wi.entities) ? wi.entities : [],
-          updatedAt: Number.isFinite(Number(wi.updatedAt)) ? Number(wi.updatedAt) : 0
+          updatedAt: Number.isFinite(Number(wi.updatedAt)) ? Number(wi.updatedAt) : 0,
+          partial: Boolean(wi.partial),
+          totalCandidates: Math.max(0, Math.round(toFiniteNumber(wi.totalCandidates) || 0)),
+          scannedCandidates: Math.max(0, Math.round(toFiniteNumber(wi.scannedCandidates) || 0))
         };
       })(),
       sceneState: (() => {

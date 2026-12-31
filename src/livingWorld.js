@@ -81,6 +81,7 @@ import {
   extractLocationAnchors,
   extractNarrativeForPresence,
   fastHash,
+  findExistingNpcByNameOrAlias,
   matchNpcLocationCollision,
   measureExplicitStoryTimeGap,
   normalizeAliases,
@@ -376,7 +377,7 @@ export function knowsAppliesToNpc(k, name) {
  */
 export function recordKnows(
   chatState,
-  { npc, npcs = null, fact, source = "witness", storyTime = "", floorId = -1, rumorId = "", interactionId = "", eventId = "" } = {}
+  { npc, npcs = null, fact, source = "witness", storyTime = "", floorId = -1, rumorId = "", interactionId = "", eventId = "", isPrivate = false } = {}
 ) {
   const cleanNpcs = Array.isArray(npcs)
     ? Array.from(new Set(npcs.map((n) => String(n || "").trim()).filter((n) => n && !isDeceased(chatState, n))))
@@ -389,10 +390,26 @@ export function recordKnows(
   }
   const knows = chatState.world.ledger.knows;
   const cleanFact = String(fact).trim();
+  const cleanEventId = String(eventId || "").trim();
   const safeFloor =
     Number.isSafeInteger(Number(floorId)) && Number(floorId) >= 0
       ? Number(floorId)
       : Math.max(0, Number(chatState?.lastProcessedFloor) || 0);
+
+  // Per-(npc, eventId) witness upsert: refresh latest witnessed beat in place instead of spamming duplicate rows
+  if (cleanEventId && source === "witness") {
+    const existingEvtWitness = knows.find(
+      (k) => k && k.status !== "done" && k.npc === primaryNpc && k.source === "witness" && String(k.eventId || "") === cleanEventId
+    );
+    if (existingEvtWitness) {
+      existingEvtWitness.fact = cleanFact;
+      existingEvtWitness.lastFloor = Math.max(Number(existingEvtWitness.lastFloor) || 0, safeFloor);
+      if (storyTime) existingEvtWitness.storyTime = storyTime;
+      if (isPrivate) existingEvtWitness.isPrivate = true;
+      trimLedger(chatState, safeFloor);
+      return;
+    }
+  }
 
   const existing = knows.find(
     (k) =>
@@ -406,6 +423,7 @@ export function recordKnows(
   if (existing) {
     existing.lastFloor = Math.max(Number(existing.lastFloor) || 0, safeFloor);
     if (storyTime) existing.storyTime = storyTime;
+    if (isPrivate) existing.isPrivate = true;
     return;
   }
   const entry = {
@@ -418,7 +436,8 @@ export function recordKnows(
     floor: safeFloor,
     lastFloor: safeFloor,
     rumorId: String(rumorId || ""),
-    ...(eventId ? { eventId: String(eventId) } : {})
+    ...(cleanEventId ? { eventId: cleanEventId } : {}),
+    ...(isPrivate ? { isPrivate: true } : {})
   };
   if (cleanNpcs.length) entry.npcs = cleanNpcs;
   if (interactionId) entry.interactionId = String(interactionId);
@@ -2009,10 +2028,22 @@ export function formatRecentInteractions(chatState, limit = 3) {
   if (!list.length) return "";
   return list
     .slice(0, Math.max(1, limit))
-    .map(
-      (it) =>
-        `- [${it.kind || "互动"} · ${(it.npcs || []).join(" × ")}${it.location ? ` @${it.location}` : ""}] ${it.summary}${it.fallout ? ` → 余波：${it.fallout}` : ""}${it.storyTime ? `（${it.storyTime}）` : ""}`
-    )
+    .map((it) => {
+      const participants = Array.isArray(it.npcs) ? it.npcs.filter(Boolean) : [];
+      const isOneWay = it.visibility === "oneway";
+      const aware = Array.isArray(it.awareNpcs) && it.awareNpcs.length
+        ? it.awareNpcs.filter(Boolean)
+        : isOneWay && participants.length
+          ? [participants[0]]
+          : participants;
+      const awareSet = new Set(aware);
+      const unaware = isOneWay ? participants.filter((n) => !awareSet.has(n)) : [];
+      const epistemicTag = isOneWay
+        ? `(单向·仅${aware.join("、") || "发起方"}知情${unaware.length ? `，${unaware.join("、")}不知情` : ""})`
+        : "";
+      const pairStr = isOneWay && participants.length >= 2 ? participants.join(" → ") : participants.join(" × ");
+      return `- [${it.kind || "互动"}${epistemicTag} · ${pairStr}${it.location ? ` @${it.location}` : ""}] ${it.summary}${it.fallout ? ` → 余波：${it.fallout}` : ""}${it.storyTime ? `（${it.storyTime}）` : ""}`;
+    })
     .join("\n");
 }
 
@@ -3266,24 +3297,339 @@ export function upsertWorldTrend(chatState, rawInput = {}) {
   return norm;
 }
 
-function notifyWorldEventKnows(chatState, ev, factText, { allowPublicSpread = false } = {}) {
+/**
+ * Return NPCs genuinely aware of an event (v2 epistemic awareNpcs minus blindTargets; legacy fallback excludes blindTargets).
+ */
+export function getEventAwareNpcs(ev) {
+  if (!ev || typeof ev !== "object") return [];
+  const blindSet = new Set(Array.isArray(ev.blindTargets) ? ev.blindTargets : []);
+  const hasV2 =
+    ev.epistemicMode === "v2" ||
+    (Array.isArray(ev.awareNpcs) && ev.awareNpcs.length > 0) ||
+    blindSet.size > 0 ||
+    (Array.isArray(ev.beats) && ev.beats.length > 0);
+  const base = hasV2
+    ? Array.isArray(ev.awareNpcs) ? ev.awareNpcs : []
+    : Array.isArray(ev.involvedNpcs) ? ev.involvedNpcs : [];
+  return Array.from(new Set(base.map((n) => String(n || "").trim()).filter((n) => n && !blindSet.has(n))));
+}
+
+function locationsOverlapEpistemic(locA, locB) {
+  const a = String(locA || "").trim();
+  const b = String(locB || "").trim();
+  if (!a || !b || a === "全域" || b === "全域") return false;
+  if (a === b || (a.length >= 2 && b.includes(a)) || (b.length >= 2 && a.includes(b))) return true;
+  const ancA = extractLocationAnchors(a);
+  if (!ancA.length) return false;
+  const ancB = extractLocationAnchors(b);
+  return ancB.length > 0 && ancA.some((x) => ancB.includes(x));
+}
+
+function extractEpistemicTokens(text) {
+  const raw = String(text || "");
+  if (!raw) return [];
+  const stop = new Set(["已经", "正在", "继续", "准备", "打算", "自己", "对方", "这里", "那里", "今夜", "今晚", "明天", "明早", "主角", "事情", "暗中", "私下"]);
+  return Array.from(
+    new Set((raw.match(/[\u4e00-\u9fff]{2,4}|[A-Za-z0-9]{3,}/g) || []).filter((t) => t.length >= 2 && !stop.has(t)))
+  );
+}
+
+function escapeRegexLiteral(s) {
+  return String(s || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isBlindTargetMentionedInText(text, formalName, aliases = []) {
+  const s = String(text || "");
+  if (!s) return false;
+  const names = [formalName, ...normalizeAliases(aliases, formalName)].filter((n) => n && n.length >= 2);
+  for (const nm of names) {
+    const esc = escapeRegexLiteral(nm);
+    const beforeRe = new RegExp(
+      `(?:瞒着|背着|避开|防着|不要让|别让|不让|暗中(?:算计|处置|针对|布局|监视|调查|截杀|跟踪|防备|对付)|密谋(?:处置|对付|算计|除掉|针对|打压)|设计(?:陷害|算计|对付)).{0,8}${esc}`
+    );
+    const afterRe = new RegExp(
+      `${esc}.{0,8}(?:不知情|毫不知情|蒙在鼓里|未察觉|并未察觉|尚不知情|浑然不知|一无所知|被瞒着)`
+    );
+    if (beforeRe.test(s) || afterRe.test(s)) return true;
+  }
+  return false;
+}
+
+function npcCardReflectsEventBeat(card, norm) {
+  if (!card || !norm) return false;
+  const cardBlob = [card["当前在做"], card["藏起来的打算"], card["心事"], card["近期关键事件"]].filter(Boolean).join(" ");
+  if (!cardBlob) return false;
+  const evBlob = [norm.title, norm.content, norm.panelRecord, norm.fallout].filter(Boolean).join(" ");
+  if (!evBlob) return false;
+  if (computeTextSimilarity(cardBlob, evBlob) >= 0.14) return true;
+  const evTokens = extractEpistemicTokens(evBlob);
+  if (!evTokens.length) return false;
+  let hits = 0;
+  for (const tk of evTokens) {
+    if (cardBlob.includes(tk)) {
+      hits++;
+      if (hits >= 2) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Multi-dimensional epistemic resolver for a single world-event beat:
+ * Cross-checks turn-only reported participants against in-scene presence, physical NPC coordinates,
+ * this turn's backstage interactions (with one-way isolation), and NPC card actions.
+ * Strictly fail-closed: NEVER falls back to historical accumulated existing.involvedNpcs!
+ */
+export function resolveBeatEpistemics(chatState, rawItem = {}, norm = {}, existing = null, turnCtx = {}) {
+  const npcs = chatState?.npcs || {};
+  const resolveNpc = (raw) => {
+    const clean = String(raw || "").trim();
+    if (!clean) return "";
+    const formal = npcs[clean] ? clean : findExistingNpcByNameOrAlias(npcs, clean) || "";
+    if (!formal || !npcs[formal] || isDeceased(chatState, formal)) return "";
+    return formal;
+  };
+  const toResolvedList = (raw) =>
+    Array.isArray(raw) ? Array.from(new Set(raw.map(resolveNpc).filter(Boolean))) : [];
+
+  const explicitWitnesses = toResolvedList(
+    rawItem["亲历"] || rawItem["知情者"] || rawItem.witnesses || rawItem.awareNpcs
+  );
+  const explicitBlind = toResolvedList(
+    rawItem["盲区"] || rawItem["盲区目标"] || rawItem["不知情"] || rawItem.blindTargets
+  );
+  const turnReportedInvolved = toResolvedList(norm.involvedNpcs);
+  const explicitBlindSet = new Set(explicitBlind);
+  const candidatePool = Array.from(
+    new Set([...explicitWitnesses, ...turnReportedInvolved].filter((n) => !explicitBlindSet.has(n)))
+  );
+
+  const beatText = [norm.title, norm.content, norm.panelRecord, norm.fallout].filter(Boolean).join(" ");
+  const hasSpecificLoc = Boolean(norm.location && norm.location !== "全域");
+
+  // Mine this turn's structured backstage interactions for hard awareness & one-way blindness signals
+  const ixAwareSet = new Set();
+  const ixUnawareSet = new Set();
+  const ixDisclosedSet = new Set();
+  const relatedNpcScope = new Set([
+    ...candidatePool,
+    ...toResolvedList(existing?.involvedNpcs),
+    ...toResolvedList(existing?.awareNpcs),
+    ...toResolvedList(existing?.blindTargets)
+  ]);
+  const evTokens = extractEpistemicTokens(`${norm.title || ""} ${norm.content || ""} ${(existing?.triggers || []).join(" ")}`);
+  for (const ix of Array.isArray(turnCtx.turnInteractions) ? turnCtx.turnInteractions : []) {
+    if (!ix || typeof ix !== "object") continue;
+    const ixBlob = `${ix.summary || ""} ${ix.fallout || ""}`;
+    const ixParticipants = toResolvedList(ix.npcs);
+    const locMatch = hasSpecificLoc && locationsOverlapEpistemic(ix.location, norm.location);
+    const simMatch = computeTextSimilarity(ixBlob, `${norm.title || ""} ${norm.content || ""}`) >= 0.16;
+    const npcOverlap = ixParticipants.some((n) => relatedNpcScope.has(n));
+    const tokenOverlap = evTokens.some((tk) => ixBlob.includes(tk));
+    if (!locMatch && !simMatch && !(npcOverlap && tokenOverlap)) continue;
+
+    const ixAware = toResolvedList(ix.awareNpcs);
+    if (ix.visibility === "oneway") {
+      const actualAware = ixAware.length ? ixAware : ixParticipants.slice(0, 1);
+      const actualAwareSet = new Set(actualAware);
+      for (const n of actualAware) ixAwareSet.add(n);
+      for (const n of ixParticipants) {
+        if (!actualAwareSet.has(n)) ixUnawareSet.add(n);
+      }
+    } else {
+      const actualAware = ixAware.length ? ixAware : ixParticipants;
+      for (const n of actualAware) {
+        ixAwareSet.add(n);
+        ixDisclosedSet.add(n);
+      }
+    }
+  }
+
+  const inSceneSet = new Set(toResolvedList(turnCtx.inSceneNames));
+  const cleanPlayer = String(turnCtx.playerName || "").trim();
+  const playerAliases = Array.isArray(turnCtx.playerAliases)
+    ? turnCtx.playerAliases
+    : Array.isArray(chatState?.playerAliases)
+      ? chatState.playerAliases
+      : [];
+  const mentionsPlayer =
+    beatText.includes("主角") ||
+    (cleanPlayer.length >= 2 && beatText.includes(cleanPlayer)) ||
+    playerAliases.some((al) => al && al.length >= 2 && beatText.includes(al));
+  const locMatchesPlayer = hasSpecificLoc && locationsOverlapEpistemic(norm.location, turnCtx.playerLocation || chatState?.playerLocation);
+  const inSceneMentionedInBeat = [...inSceneSet].filter((n) => textMentionsNpc(beatText, n, npcs[n]?.aliases));
+  const inSceneAtEventLoc = [...inSceneSet].filter(
+    (n) => hasSpecificLoc && locationsOverlapEpistemic(npcs[n]?.["位置"], norm.location)
+  );
+  const isOnStageBeat = Boolean(
+    !turnCtx.isOffstageArbiter &&
+      inSceneSet.size > 0 &&
+      (locMatchesPlayer ||
+        mentionsPlayer ||
+        inSceneAtEventLoc.length > 0 ||
+        (inSceneMentionedInBeat.length > 0 && candidatePool.some((n) => inSceneSet.has(n))))
+  );
+
+  const beatWitnesses = [];
+  const blindSet = new Set([...explicitBlind, ...ixUnawareSet]);
+  const pushWitness = (n) => {
+    if (n && !beatWitnesses.includes(n)) beatWitnesses.push(n);
+  };
+
+  if (isOnStageBeat) {
+    // On-stage hard lock: ONLY currently in-scene NPCs can witness an on-stage beat
+    if (candidatePool.length > 0) {
+      for (const n of candidatePool) {
+        if (!inSceneSet.has(n)) {
+          if (isBlindTargetMentionedInText(beatText, n, npcs[n]?.aliases)) blindSet.add(n);
+          continue;
+        }
+        if (blindSet.has(n)) continue;
+        // Guard against an unrelated distant-location event accidentally copying an in-scene NPC
+        if (
+          hasSpecificLoc &&
+          !locMatchesPlayer &&
+          !mentionsPlayer &&
+          !locationsOverlapEpistemic(npcs[n]?.["位置"], norm.location) &&
+          !textMentionsNpc(beatText, n, npcs[n]?.aliases) &&
+          !explicitWitnesses.includes(n)
+        ) {
+          continue;
+        }
+        pushWitness(n);
+      }
+    } else {
+      // Sub-API omitted 涉事 on update: never read historical existing.involvedNpcs!
+      for (const n of inSceneMentionedInBeat) {
+        if (!blindSet.has(n)) pushWitness(n);
+      }
+      if (!beatWitnesses.length && mentionsPlayer && inSceneSet.size === 1) {
+        const onlyNpc = [...inSceneSet][0];
+        if (onlyNpc && !blindSet.has(onlyNpc)) pushWitness(onlyNpc);
+      }
+    }
+  } else {
+    // Pure off-stage / Arbiter beat: require physical/interaction/card evidence
+    const offstageCandidates = candidatePool.length > 0 ? candidatePool : Array.from(ixAwareSet);
+    const isDesire = norm.track === "desire" || existing?.track === "desire";
+    for (const n of offstageCandidates) {
+      if (ixUnawareSet.has(n) || explicitBlindSet.has(n)) {
+        blindSet.add(n);
+        continue;
+      }
+      const blindByText = isBlindTargetMentionedInText(beatText, n, npcs[n]?.aliases);
+      if (blindByText && !ixAwareSet.has(n)) {
+        blindSet.add(n);
+        continue;
+      }
+      const card = npcs[n];
+      const hasPhysicalEvidence =
+        ixAwareSet.has(n) ||
+        explicitWitnesses.includes(n) ||
+        isDesire ||
+        (hasSpecificLoc && locationsOverlapEpistemic(card?.["位置"], norm.location)) ||
+        (textMentionsNpc(beatText, n, card?.aliases) && npcCardReflectsEventBeat(card, norm));
+      if (hasPhysicalEvidence) {
+        pushWitness(n);
+      }
+    }
+  }
+
+  // Verified witnesses & mutual/caught disclosures are never left in blindTargets
+  for (const n of [...beatWitnesses, ...ixDisclosedSet]) {
+    blindSet.delete(n);
+  }
+
+  return {
+    beatWitnesses,
+    beatBlindTargets: Array.from(blindSet),
+    disclosedNpcs: Array.from(ixDisclosedSet),
+    isOnStageBeat
+  };
+}
+
+/**
+ * Layer 4: Automatic epistemic disclosure when mutual/exposed backstage interactions
+ * convey an existing dark/private event from an aware NPC to a blind/unaware NPC.
+ */
+function syncEpistemicDisclosureFromTurn(chatState, turnInteractions = [], touchedIds = new Set()) {
+  const trends = Array.isArray(chatState?.world?.trends) ? chatState.world.trends : [];
+  if (!trends.length || !Array.isArray(turnInteractions) || !turnInteractions.length) return;
+  const npcs = chatState?.npcs || {};
+  const resolveNpc = (raw) => {
+    const clean = String(raw || "").trim();
+    if (!clean) return "";
+    return npcs[clean] ? clean : findExistingNpcByNameOrAlias(npcs, clean) || "";
+  };
+
+  for (const ix of turnInteractions) {
+    if (!ix || typeof ix !== "object") continue;
+    const isMutualOrExposed = ix.visibility !== "oneway" || ix.kind === "撞破";
+    if (!isMutualOrExposed) continue;
+    const ixAware = Array.from(new Set((ix.awareNpcs || ix.npcs || []).map(resolveNpc).filter(Boolean)));
+    if (ixAware.length < 2) continue;
+    const ixBlob = `${ix.summary || ""} ${ix.fallout || ""}`;
+
+    for (const ev of trends) {
+      if (!ev || ev.status !== "active") continue;
+      if (ev.isPrivate !== true && ev.visibility !== "暗流") continue;
+      const aware = getEventAwareNpcs(ev);
+      if (!aware.length) continue;
+      const awareSet = new Set(aware);
+      const hasCarrier = ixAware.some((n) => awareSet.has(n));
+      const newRecipients = ixAware.filter((n) => !awareSet.has(n));
+      if (!hasCarrier || !newRecipients.length) continue;
+
+      const evTokens = extractEpistemicTokens(`${ev.title || ""} ${ev.content || ""} ${(ev.triggers || []).join(" ")}`);
+      const hitTokens = evTokens.filter((tk) => ixBlob.includes(tk));
+      const caughtAtLoc = ix.kind === "撞破" && locationsOverlapEpistemic(ix.location, ev.location);
+      const disclosed = caughtAtLoc || hitTokens.length >= 2 || computeTextSimilarity(ixBlob, `${ev.title || ""} ${ev.content || ""}`) >= 0.2;
+      if (!disclosed) continue;
+
+      ev.epistemicMode = "v2";
+      const nextAware = new Set([...(Array.isArray(ev.awareNpcs) ? ev.awareNpcs : aware), ...newRecipients]);
+      ev.awareNpcs = Array.from(nextAware).slice(0, 6);
+      if (Array.isArray(ev.blindTargets)) {
+        ev.blindTargets = ev.blindTargets.filter((n) => !nextAware.has(n));
+      }
+      if (!touchedIds.has(ev.id)) {
+        ev.involvedNpcs = Array.from(new Set([...(ev.involvedNpcs || []), ...newRecipients])).slice(0, 6);
+      }
+    }
+  }
+}
+
+function notifyWorldEventKnows(
+  chatState,
+  ev,
+  factText,
+  { allowPublicSpread = false, witnessNames = null, isPrivateFact = false, floorId = -1 } = {}
+) {
   if (!ev || !factText || !chatState?.npcs) return;
   const eventId = String(ev.eventId || ev.id || "").trim();
-  const sent = new Set();
-  // Hard Lock 1: Participants witness their own events — NEVER log involvedNpcs as source:"rumor".
-  for (const name of ev.involvedNpcs || []) {
+  const explicitWitnesses = Array.isArray(witnessNames) ? witnessNames : [];
+  // Hard Lock 1: Never broadcast historical ev.involvedNpcs as source:"witness" —
+  // only verified current-beat witnesses get witness entries, while already-aware participants are excluded from self-rumors
+  // (previously-blind targets remain eligible to hear public rumors once a secret leaks into public/rumor visibility).
+  const sent = new Set([
+    ...explicitWitnesses,
+    ...getEventAwareNpcs(ev)
+  ]);
+  for (const name of explicitWitnesses) {
     if (!name || !chatState.npcs[name] || isDeceased(chatState, name)) continue;
+    const witnessFact = factText.startsWith("听说") ? `亲见/参与：${factText.slice(2)}` : factText;
     recordKnows(chatState, {
       npc: name,
-      fact: factText,
+      fact: witnessFact,
       source: "witness",
       storyTime: chatState.storyTime || "",
-      eventId
+      floorId,
+      eventId,
+      isPrivate: Boolean(isPrivateFact || ev.isPrivate === true)
     });
-    sent.add(name);
   }
   // Hard Lock 2: Private events NEVER spread to non-involved NPCs.
-  if (ev.isPrivate === true) return;
+  if (ev.isPrivate === true || isPrivateFact) return;
   if (!allowPublicSpread || !ev.location || ev.location === "全域") return;
   const evAnchors = extractLocationAnchors(ev.location);
   let localCount = 0;
@@ -3302,6 +3648,7 @@ function notifyWorldEventKnows(chatState, ev, factText, { allowPublicSpread = fa
         fact: factText,
         source: "rumor",
         storyTime: chatState.storyTime || "",
+        floorId,
         eventId
       });
       localCount++;
@@ -3641,7 +3988,22 @@ export function applyWorldEventUpdates(
   chatState,
   rawEvents = [],
   rawLegacyTrends = [],
-  { floorId = 0, storyTime = "", settings = null, createdHintSeed = "", skipIdleAdvance = false, preset = null, allowedCanonSet = null } = {}
+  {
+    floorId = 0,
+    storyTime = "",
+    settings = null,
+    createdHintSeed = "",
+    skipIdleAdvance = false,
+    preset = null,
+    allowedCanonSet = null,
+    inSceneNames = [],
+    isOffstageArbiter = false,
+    playerName = "",
+    playerAliases = null,
+    playerLocation = "",
+    turnInteractions = [],
+    changedNpcs = []
+  } = {}
 ) {
   if (!chatState?.world) return { created: 0, updated: 0, settled: 0, desireSettled: false };
   if (!Array.isArray(chatState.world.trends)) chatState.world.trends = [];
@@ -3658,11 +4020,44 @@ export function applyWorldEventUpdates(
     ...(Array.isArray(rawLegacyTrends) ? rawLegacyTrends : [])
   ].filter((x) => x && typeof x === "object");
 
+  const turnCtx = {
+    inSceneNames: Array.isArray(inSceneNames) ? inSceneNames : [],
+    isOffstageArbiter: Boolean(isOffstageArbiter),
+    playerName: String(playerName || ""),
+    playerAliases: Array.isArray(playerAliases) ? playerAliases : chatState.playerAliases || [],
+    playerLocation: String(playerLocation || chatState.playerLocation || ""),
+    turnInteractions: Array.isArray(turnInteractions) ? turnInteractions : [],
+    changedNpcs: Array.isArray(changedNpcs) ? changedNpcs : []
+  };
+
   const touchedIds = new Set();
   const createdEvents = [];
   const progressedEvents = [];
   const settledEvents = [];
+  const turnWitnessMap = new Map();
   let desireSettled = false;
+
+  const appendEventBeat = (ev, witnesses, summaryText) => {
+    const cleanSum = String(summaryText || "").trim().slice(0, 140);
+    if (!cleanSum) return;
+    if (!Array.isArray(ev.beats)) ev.beats = [];
+    const beatObj = {
+      floor: safeFloor,
+      storyTime: String(ev.storyTime || storyTime || chatState.storyTime || "").trim(),
+      location: String(ev.location || "").trim().slice(0, 48),
+      summary: cleanSum,
+      witnesses: Array.from(new Set((witnesses || []).filter(Boolean))).slice(0, 6)
+    };
+    const last = ev.beats[ev.beats.length - 1];
+    if (last && Number(last.floor) === safeFloor && computeTextSimilarity(last.summary, cleanSum) >= 0.72) {
+      last.summary = cleanSum;
+      last.location = beatObj.location || last.location;
+      last.witnesses = Array.from(new Set([...(last.witnesses || []), ...beatObj.witnesses])).slice(0, 6);
+    } else {
+      ev.beats.push(beatObj);
+      if (ev.beats.length > 4) ev.beats = ev.beats.slice(-4);
+    }
+  };
 
   if (enabled) {
     for (const rawItem of incoming) {
@@ -3782,7 +4177,7 @@ export function applyWorldEventUpdates(
         if (rawItem.npcAvailability) existing.npcAvailability = norm.npcAvailability;
         if (rawItem.anchoredUnmetTarget !== undefined) existing.anchoredUnmetTarget = norm.anchoredUnmetTarget;
         if (norm.involvedNpcs.length) {
-          existing.involvedNpcs = Array.from(new Set([...(existing.involvedNpcs || []), ...norm.involvedNpcs])).slice(0, 3);
+          existing.involvedNpcs = Array.from(new Set([...(existing.involvedNpcs || []), ...norm.involvedNpcs])).slice(0, 6);
         }
         if (norm.fallout) existing.fallout = norm.fallout;
         existing.status = norm.status;
@@ -3794,6 +4189,28 @@ export function applyWorldEventUpdates(
         if (changedSubstantively) {
           existing.stageRounds = 0;
           existing.lastStageFloor = safeFloor;
+        }
+        // Layer 1+2 Epistemic Resolution: compute ONLY this beat's verified witnesses & blindTargets
+        const epi = resolveBeatEpistemics(chatState, rawItem, norm, existing, turnCtx);
+        existing.epistemicMode = "v2";
+        const nextAware = new Set([
+          ...(Array.isArray(existing.awareNpcs) ? existing.awareNpcs : []),
+          ...epi.beatWitnesses,
+          ...epi.disclosedNpcs
+        ]);
+        const nextBlind = new Set([
+          ...(Array.isArray(existing.blindTargets) ? existing.blindTargets : []),
+          ...epi.beatBlindTargets
+        ]);
+        for (const w of nextAware) nextBlind.delete(w);
+        existing.awareNpcs = Array.from(nextAware).slice(0, 6);
+        existing.blindTargets = Array.from(nextBlind).slice(0, 6);
+        if (epi.beatWitnesses.length) {
+          existing.involvedNpcs = Array.from(new Set([...(existing.involvedNpcs || []), ...epi.beatWitnesses])).slice(0, 6);
+        }
+        turnWitnessMap.set(existing.id, epi.beatWitnesses);
+        if (changedSubstantively || existing.status === "settled") {
+          appendEventBeat(existing, epi.beatWitnesses, existing.isPrivate ? (existing.panelRecord || existing.content) : existing.content);
         }
         // Hard Lock 5: Advancing stage resets deliveryState/deliveredCount so new beats surface cleanly.
         if (stageChanged || (prevStatus === "active" && existing.status === "settled")) {
@@ -3894,6 +4311,17 @@ export function applyWorldEventUpdates(
         norm.stageRounds = 0;
         norm.deliveryState = "pending";
         norm.deliveredCount = 0;
+        const epi = resolveBeatEpistemics(chatState, rawItem, norm, null, turnCtx);
+        norm.epistemicMode = "v2";
+        const newAware = Array.from(new Set([...epi.beatWitnesses, ...epi.disclosedNpcs])).slice(0, 6);
+        const newAwareSet = new Set(newAware);
+        norm.awareNpcs = newAware;
+        norm.blindTargets = epi.beatBlindTargets.filter((n) => !newAwareSet.has(n)).slice(0, 6);
+        if (newAware.length) {
+          norm.involvedNpcs = Array.from(new Set([...(norm.involvedNpcs || []), ...newAware])).slice(0, 6);
+        }
+        turnWitnessMap.set(norm.id, epi.beatWitnesses);
+        appendEventBeat(norm, epi.beatWitnesses, norm.isPrivate ? (norm.panelRecord || norm.content) : norm.content);
         chatState.world.trends.unshift(norm);
         touchedIds.add(norm.id);
         if (norm.status === "settled") {
@@ -3956,22 +4384,41 @@ export function applyWorldEventUpdates(
     }
   }
 
-  // Cascade effects while strictly guarding private & hidden ("暗流") events
+  // Layer 4: Automatic disclosure when mutual/exposed backstage interactions share an active dark/private event
+  syncEpistemicDisclosureFromTurn(chatState, turnCtx.turnInteractions, touchedIds);
+
+  // Cascade effects while strictly guarding private & hidden ("暗流") events via verified per-beat witnesses
   for (const ev of [...createdEvents, ...progressedEvents]) {
+    const beatWitnesses = turnWitnessMap.get(ev.id) || [];
     if (ev.isPrivate === true) {
-      notifyWorldEventKnows(chatState, ev, `亲见/参与私密动向「${ev.title}」：${ev.panelRecord || ev.content}`, { allowPublicSpread: false });
+      if (beatWitnesses.length) {
+        notifyWorldEventKnows(chatState, ev, `亲见/参与私密动向「${ev.title}」：${ev.panelRecord || ev.content}`, {
+          allowPublicSpread: false,
+          witnessNames: beatWitnesses,
+          isPrivateFact: true,
+          floorId: safeFloor
+        });
+      }
       continue;
     }
     if (ev.visibility === "暗流") {
-      notifyWorldEventKnows(chatState, ev, `亲见/参与暗中动静「${ev.title}」：${ev.content}`, { allowPublicSpread: false });
+      if (beatWitnesses.length) {
+        notifyWorldEventKnows(chatState, ev, `亲见/参与暗中动静「${ev.title}」：${ev.content}`, {
+          allowPublicSpread: false,
+          witnessNames: beatWitnesses,
+          isPrivateFact: false,
+          floorId: safeFloor
+        });
+      }
       continue;
     }
     if (ev.stage === "发酵" || ev.stage === "高潮") {
       const locPrefix = ev.location && ev.location !== "全域" ? `${ev.location}那边` : "";
       const msg = `${locPrefix}${ev.title ? `「${ev.title}」：` : ""}${ev.content}`;
+      const rumorExcludeAware = Array.from(new Set([...beatWitnesses, ...getEventAwareNpcs(ev)]));
       pushRumor(chatState, {
-        originNpc: ev.involvedNpcs?.[0] || "",
-        involvedNpcs: ev.involvedNpcs || [],
+        originNpc: beatWitnesses[0] || rumorExcludeAware[0] || "",
+        involvedNpcs: rumorExcludeAware,
         eventId: ev.eventId || ev.id || "",
         isPrivate: ev.isPrivate === true,
         location: ev.location || "",
@@ -3981,17 +4428,24 @@ export function applyWorldEventUpdates(
         isSecret: false,
         originType: "world_event"
       });
-      notifyWorldEventKnows(chatState, ev, `听说${msg}`, { allowPublicSpread: true });
+      notifyWorldEventKnows(chatState, ev, `听说${msg}`, {
+        allowPublicSpread: true,
+        witnessNames: beatWitnesses,
+        isPrivateFact: false,
+        floorId: safeFloor
+      });
     }
   }
 
   for (const ev of settledEvents) {
     if (ev.isPrivate === true || ev.visibility === "暗流") continue;
+    const beatWitnesses = turnWitnessMap.get(ev.id) || [];
+    const rumorExcludeAware = Array.from(new Set([...beatWitnesses, ...getEventAwareNpcs(ev)]));
     const summary = ev.fallout || ev.content;
     const msg = `先前「${ev.title || "那件事"}」已了结：${summary}`;
     pushRumor(chatState, {
-      originNpc: ev.involvedNpcs?.[0] || "",
-      involvedNpcs: ev.involvedNpcs || [],
+      originNpc: beatWitnesses[0] || rumorExcludeAware[0] || "",
+      involvedNpcs: rumorExcludeAware,
       eventId: ev.eventId || ev.id || "",
       isPrivate: ev.isPrivate === true,
       location: ev.location || "",
@@ -4001,7 +4455,12 @@ export function applyWorldEventUpdates(
       isSecret: false,
       originType: "world_event_fallout"
     });
-    notifyWorldEventKnows(chatState, ev, `听说${msg}`, { allowPublicSpread: true });
+    notifyWorldEventKnows(chatState, ev, `听说${msg}`, {
+      allowPublicSpread: true,
+      witnessNames: beatWitnesses,
+      isPrivateFact: false,
+      floorId: safeFloor
+    });
   }
 
   // Three-track cap: world/L3 <= 1, world/L1L2 <= MAX_L1_L2_ACTIVE_EVENTS, desire <= MAX_DESIRE_ACTIVE_EVENTS
@@ -4284,8 +4743,28 @@ export function formatActiveWorldTrends(chatState) {
   return active
     .slice(0, 3)
     .map((t) => {
-      const inv = Array.isArray(t.involvedNpcs) && t.involvedNpcs.length ? `（牵涉:${t.involvedNpcs.join("、")}）` : "";
-      return `- [${t.id}] [${t.stage || "发酵"}·${t.visibility || t.scope || "公开"}·${t.location || "全域"}]「${t.title || t.content.slice(0, 12)}」${t.content}${inv}`;
+      const isHiddenOrPriv = t.isPrivate === true || t.visibility === "暗流";
+      const aware = getEventAwareNpcs(t);
+      const blind = Array.isArray(t.blindTargets) ? t.blindTargets.filter(Boolean) : [];
+      const latestBeat = Array.isArray(t.beats) && t.beats.length ? t.beats[t.beats.length - 1] : null;
+      const metaParts = [];
+      if (isHiddenOrPriv || t.epistemicMode === "v2") {
+        if (aware.length) metaParts.push(`知情:${aware.join("、")}`);
+        if (blind.length) metaParts.push(`盲区/不知情:${blind.join("、")}`);
+        if (isHiddenOrPriv && latestBeat) {
+          metaParts.push(
+            latestBeat.witnesses?.length
+              ? `最新一拍仅亲历:${latestBeat.witnesses.join("、")}`
+              : "最新一拍无已追踪角色亲历"
+          );
+        } else if (!aware.length && Array.isArray(t.involvedNpcs) && t.involvedNpcs.length) {
+          metaParts.push(`牵涉:${t.involvedNpcs.join("、")}`);
+        }
+      } else if (Array.isArray(t.involvedNpcs) && t.involvedNpcs.length) {
+        metaParts.push(`牵涉:${t.involvedNpcs.join("、")}`);
+      }
+      const suffix = metaParts.length ? `（${metaParts.join("｜")}）` : "";
+      return `- [${t.id}] [${t.stage || "发酵"}·${t.visibility || t.scope || "公开"}·${t.location || "全域"}]「${t.title || t.content.slice(0, 12)}」${t.content}${suffix}`;
     })
     .join("\n");
 }
@@ -6367,7 +6846,8 @@ export function buildLivingWorldContextBlock(chatState, settings, context = {}) 
       if (isRestrained && t.tierCap !== "L3") continue;
       const symptom = String(t.visibleSymptom || "").trim();
       if (!symptom) continue;
-      const actor = Array.isArray(t.involvedNpcs) ? t.involvedNpcs.find((n) => inSceneSet.has(n)) : "";
+      const awareList = getEventAwareNpcs(t);
+      const actor = awareList.find((n) => inSceneSet.has(n)) || "";
       if (!actor) continue;
       covertSymptoms.push({ id: t.eventId || t.id, npc: actor, text: `${actor}：${symptom}（仅流露表象，勿直接道破内情）` });
     }
@@ -6396,11 +6876,11 @@ export function buildLivingWorldContextBlock(chatState, settings, context = {}) 
       if (!t || t.status !== "active" || t.mutedInMainChat) continue;
       const trigs = Array.isArray(t.triggers) ? t.triggers.filter((k) => k && k.length >= 2) : [];
       const kwHit = trigs.some((kw) => probeBlob.includes(kw));
+      const awareList = getEventAwareNpcs(t);
       const inSceneCovertHit =
         hasGenericInquiry &&
         t.exposure === "covert" &&
-        Array.isArray(t.involvedNpcs) &&
-        t.involvedNpcs.some((n) => inSceneSet.has(n));
+        awareList.some((n) => inSceneSet.has(n));
       if (!kwHit && !inSceneCovertHit) continue;
       const anchor = t.revealAnchor || "被追问或撞破时按性格表露瞬间反应，严禁全知坦白无关机密";
       greenlightUnlocked.push({
@@ -6433,6 +6913,7 @@ export function buildLivingWorldContextBlock(chatState, settings, context = {}) 
           k &&
           knowsAppliesToNpc(k, npc) &&
           k.status !== "done" &&
+          k.isPrivate !== true &&
           !(k.interactionId && dedupInteractionIds.has(k.interactionId)) &&
           !(k.eventId && privateIds.has(String(k.eventId))) &&
           !(isAnimal && k.source === "rumor") &&
@@ -8288,7 +8769,7 @@ export const ARBITER_TEMPLATE = `你是「NPC Life · 活世界」的冷静客�
   },
   "幕后交集": [{"类型":"交易|赠物|合作|争执|暗算|求助|结盟|撞破|传信","参与":["角色A","角色B"],"单向":false,"地点":"地点","内容":"真实事件经过","余波":"实质后果"}],
   "幕后支线": [{"id":"原id","角色":"正式名","标题":"...","状态":"active|done","当前进展":"...","余波":"收束时填"}],
-  "世界事件": [{"id":"已有填原id，新建填null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled时填","涉事":["可选"]}],
+  "世界事件": [{"id":"已有填原id，新建填null","标题":"","地点":"","阶段":"萌芽|发酵|高潮|尾声","可见":"暗流|传闻|公开","状态":"active|settled","进展":"","余波":"settled时填","涉事":["仅填本拍亲历知情者，禁填不在场/被瞒目标"],"盲区":["可选:被瞒着的对象"]}],
   "因果余响": [{"id":"已有填原id，新埋填null","类":"world|npc","主":"仅NPC旧印填正式名，世界填world留空","因":"大事/取舍起因(<=35字)","态":"当前心理惯性/滤镜形态","钥":["触发词"],"地":"地点","态变":"dormant|deepen|skew|heal|resolve"}],
   "传闻": [{"发起":"角色名","地点":"地点","内容":"外头隐约传开的半真半假消息/八卦"}],
   "大方向进展": [{"id":"原id","痕迹":"<=30字本轮自然进展","达成":false}],
@@ -8741,6 +9222,10 @@ export async function runBackstageArbiter(
   // Merge world events & delayed echoes/imprints & rumors
   let worldEventHighlights = [];
   if (settings.livingWorld?.worldTrendsEnabled !== false) {
+    const addedIxIdSet = new Set(addedIxIds);
+    const arbiterTurnInteractions = (chatState.world?.interactions || []).filter(
+      (ix) => ix && addedIxIdSet.has(ix.id)
+    );
     const evRes = applyWorldEventUpdates(chatState, data["世界事件"], data["世界近况"], {
       floorId: safeFloor,
       storyTime: chatState.storyTime || "",
@@ -8748,7 +9233,14 @@ export async function runBackstageArbiter(
       createdHintSeed: arbiterWorldPlan.seed || "",
       skipIdleAdvance: Boolean(skipEventAdvance),
       preset,
-      allowedCanonSet
+      allowedCanonSet,
+      inSceneNames: [],
+      isOffstageArbiter: true,
+      playerName: String(playerName || ""),
+      playerAliases: chatState.playerAliases || [],
+      playerLocation: chatState.playerLocation || "",
+      turnInteractions: arbiterTurnInteractions,
+      changedNpcs
     });
     worldEventHighlights = Array.isArray(evRes?.highlights) ? evRes.highlights : [];
   }
