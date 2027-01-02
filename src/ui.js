@@ -2015,8 +2015,13 @@ export function mountUi(host, engine) {
               const nu = describeRelationshipNuance(card);
               const bgMode = settings.livingWorld?.bondGrowthMode || "show";
               const bg = card.bondGrowth && typeof card.bondGrowth === "object" ? card.bondGrowth : null;
-              const isCore = resolveNpcTier(card) === "core" && card.entityKind !== "animal" && !deadInfo;
-              const showLockInline = bgMode !== "off" && isCore && (!bg || (Number(bg.stage) || 0) === 0);
+              const canBondGrow =
+                (settings.livingWorld?.llmFirstMode === true
+                  ? resolveNpcTier(card) !== "minor"
+                  : resolveNpcTier(card) === "core") &&
+                card.entityKind !== "animal" &&
+                !deadInfo;
+              const showLockInline = bgMode !== "off" && canBondGrow && (!bg || (Number(bg.stage) || 0) === 0);
               const parts = [bk, nu.label].filter(Boolean).join(" · ");
               const mainLine =
                 bk || nu.label || showLockInline
@@ -4116,6 +4121,66 @@ export function mountUi(host, engine) {
       </div>`;
     })();
 
+    const llmFirstOn = settings.livingWorld?.llmFirstMode === true;
+    const relJudgeMode = settings.livingWorld?.relationJudgmentMode === "follow_prose" ? "follow_prose" : "independent";
+    const auditOn = settings.livingWorld?.dedicatedEpistemicAudit === true;
+    const egStat = chatState.world?.epistemicGuard || {};
+    const auditStatusLine =
+      Number(egStat.lastAuditFloor) >= 0 && egStat.lastSummary
+        ? `最近精审：#${egStat.lastAuditFloor}楼 · ${egStat.lastSummary}`
+        : auditOn
+          ? "已就绪：每轮主推演完成后串行追加 1 次防全知精审"
+          : "未开启：仍正常使用基础四层认知隔离（0 额外请求）";
+    const llmFirstCardHtml = `
+      <div class="nl4-box" id="nl4-sec-llm-first">
+        <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+          <div class="nl4-row-gap">
+            <h3 class="nl4-h3">🧪 纯粹 LLM 驱动模式</h3>
+            <span class="nl4-badge ${llmFirstOn ? "nl4-badge-scene" : ""}">${llmFirstOn ? "● 已开启" : "实验开关 · 默认关"}</span>
+          </div>
+          <label class="nl4-switch" title="开启后切换为纯 LLM 驱动机制，关闭立即还原现行机制">
+            <input type="checkbox" data-lw="llmFirstMode" ${llmFirstOn ? "checked" : ""}>
+            <span class="nl4-slider"></span>
+          </label>
+        </div>
+        <div class="nl4-muted" style="font-size:11.5px;margin-top:6px;line-height:1.55">
+          关闭时 100% 保持现行机制；开启后即时生效（零存档改动，随时可关回原版，由模型结合多轮上下文与玩家手动编辑自主判断语义）：
+          <div style="margin-top:4px">① <b>后台去多余事后正则</b>：跳过衣着/伤势、网文风头词库与情绪词复核，信任副 API 判断与在场名单，并按需返回「势力警觉」。</div>
+          <div>② <b>关系词池清空 + 强转折豁免</b>：日常移除固定关系词池；在「独立演化」下统一由 <code>bondGrowth</code> 结合主观小记低频推进，遇「心理击穿/彻底折服」或「彻底决裂」直接豁免滞回；也可切为「顺从正文与状态栏」。</div>
+          <div>③ <b>前台 Depth 1 改吐冷事实素材</b>：顶部保留 2 句极简总则（OOC、禁穿墙、单向知情、动物红线），其余模块吐纯客观事实，不与主预设抢方向盘。</div>
+        </div>
+        <div class="nl4-setting-list" style="margin-top:8px">
+          ${renderControlRow({
+            title: "关系判定模式（不与世界阻力绑定）",
+            desc: llmFirstOn
+              ? "「独立演化」保留防洗白滞回并带强转折豁免阀；「顺从正文与状态栏」关闭立场与关系拦截，直接以正文与状态栏为准"
+              : "开启上方「纯粹 LLM 驱动模式」后生效",
+            controlHtml: `<select class="nl4-input nl4-select-sm" data-lw="relationJudgmentMode" ${llmFirstOn ? "" : "disabled"}>
+              <option value="independent" ${relJudgeMode === "independent" ? "selected" : ""}>独立演化（默认 · 含强转折豁免）</option>
+              <option value="follow_prose" ${relJudgeMode === "follow_prose" ? "selected" : ""}>顺从正文与状态栏（关拦截直读）</option>
+            </select>`
+          })}
+        </div>
+      </div>
+      <div class="nl4-box" id="nl4-sec-epistemic-audit">
+        <div class="nl4-card-head" style="flex-wrap:wrap;gap:6px">
+          <div class="nl4-row-gap">
+            <h3 class="nl4-h3">🛡️ 专职防全知与认知精审</h3>
+            <span class="nl4-badge ${auditOn ? "nl4-badge-scene" : ""}">${auditOn ? "● 已开启（+1 串行副 API）" : "实验开关 · 默认关"}</span>
+          </div>
+          <label class="nl4-switch" title="独立强弱开关：关闭不影响正常使用，开启后每轮串行追加 1 次轻量精审">
+            <input type="checkbox" data-lw="dedicatedEpistemicAudit" ${auditOn ? "checked" : ""}>
+            <span class="nl4-slider"></span>
+          </label>
+        </div>
+        <div class="nl4-muted" style="font-size:11.5px;margin-top:6px;line-height:1.55">
+          与上方开关完全独立，<b>开与关都不影响正常使用（仅控制防全知强弱）</b>。开启后<b>严格串行轮流请求（绝不并行）</b>：等主推演与双锅全部结束、间隔约 1 秒后，再单独发 1 次极轻量副 API，结合多轮上下文、事件账本与玩家手动编辑复核：
+          <div style="margin-top:4px">• 检查刚生成的回复有无盲区角色越权泄密或偷听玩家未说出口的内心独白；抓到严重穿帮即阻断传染，并在刷卡/下轮附极简纠偏提醒。</div>
+          <div>• 专心校准谁在场、谁新知情、谁仍在盲区，顺手补结易漏的场外线索落地；若偶发超时或预算不足则静默跳过，绝不损坏主存档。</div>
+          <div style="margin-top:4px;opacity:0.9">${esc(auditStatusLine)}</div>
+        </div>
+      </div>`;
+
     return `
       <div class="nl4-section nl4-ws-root">
         <div class="nl4-box nl4-ws-status-bar${wsFlashCls}">
@@ -4139,6 +4204,8 @@ export function mountUi(host, engine) {
           ${hasCustomSysPrompt ? `<div class="nl4-ws-custom-warn">⚠️ 当前已启用高级自定义系统提示词（可在「设置 → 高级」查看）。</div>` : ""}
           ${ws.active && ws.featureToggles?.length ? renderPackToggleListHtml(ws.id, ws.featureToggles) : ""}
         </div>
+
+        ${llmFirstCardHtml}
 
         ${renderBackstageDirectorSection(settings, chatState)}
 
@@ -6366,7 +6433,7 @@ export function mountUi(host, engine) {
         return s;
       };
       if (el.type === "checkbox") {
-        if (k === "godView" || k === "stageInjectEnabled" || k === "privateFacetEnabled" || k === "desireTrackEnabled") {
+        if (k === "godView" || k === "stageInjectEnabled" || k === "privateFacetEnabled" || k === "desireTrackEnabled" || k === "llmFirstMode" || k === "dedicatedEpistemicAudit") {
           engine.updateSettings(fn);
           scheduleDeferredPersist(false);
         } else {

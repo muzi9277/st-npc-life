@@ -176,6 +176,12 @@ export function normalizeInteractionSignal(raw) {
   const clean = String(raw || "").trim();
   if (!clean || /^(无|未变|没有|普通|日常|暂无|none|neutral|null)$/i.test(clean)) return "";
   if (NPC_INTERACTION_SIGNALS.includes(clean)) return clean;
+  if (/(心理击穿|彻底折服|防线崩塌|心理防线崩塌|彻底臣服|彻底屈服|完全折服|生死相托|死心塌地)/.test(clean)) {
+    return "心理击穿/彻底折服";
+  }
+  if (/(彻底决裂|彻底翻脸|不死不休|反目成仇|恩断义绝|撕破脸决裂)/.test(clean)) {
+    return "彻底决裂";
+  }
   if (/(冲突|敌对|背叛|交恶|翻脸|敌意|威胁|决裂|撕破脸)/.test(clean)) return "冲突敌对";
   if (/(拒斥|冷淡|疏离|拒绝|推开|冷漠|回避|厌烦)/.test(clean)) return "冷淡拒斥";
   if (/(亲密|升温|暧昧|心动|告白|表白|亲吻|依偎|情愫)/.test(clean)) return "亲密升温";
@@ -389,7 +395,9 @@ export function updateNpcRelationshipProfile(
     currentFloor = 0,
     effectiveStance = "中立",
     interactionSignal = "",
-    proseText = ""
+    proseText = "",
+    llmFirstMode = false,
+    followProseRelation = false
   } = {}
 ) {
   if (!card || typeof card !== "object") return null;
@@ -413,7 +421,7 @@ export function updateNpcRelationshipProfile(
     const proseProvided = Boolean(String(proseText || "").trim());
     const hasProseRomance = hasExplicitRomanceProseEvidence(proseText, name, card.aliases);
     const gateBlockedByProse =
-      proseProvided && !isRomanticBondLabel(card["关系性质"]) && rp.romance < 18 && !hasProseRomance;
+      !llmFirstMode && proseProvided && !isRomanticBondLabel(card["关系性质"]) && rp.romance < 18 && !hasProseRomance;
 
     if (sig === "亲密升温" && effectiveStance !== "敌对") {
       if ((isPlatonicOrKin && !BOND_ROMANTIC_RE.test(anchorBlob)) || card.nonRomanticLock || gateBlockedByProse) {
@@ -462,6 +470,19 @@ export function updateNpcRelationshipProfile(
       rp.tension = clamp100(rp.tension + 6);
       rp.romance = clamp100(rp.romance - 4);
       pushEvidenceTag(rp, "冷淡疏离");
+    } else if (sig === "心理击穿/彻底折服") {
+      rp.trust = clamp100(rp.trust + 24);
+      rp.deference = clamp100(rp.deference + 20);
+      rp.tension = clamp100(rp.tension - 35);
+      card.bondScore = clamp100((Number(card.bondScore) || 0) + 18);
+      card.hostilityScore = clamp100((Number(card.hostilityScore) || 0) - 30);
+      pushEvidenceTag(rp, "防线崩塌");
+    } else if (sig === "彻底决裂") {
+      rp.tension = clamp100(rp.tension + 45);
+      rp.trust = clamp100(rp.trust - 30);
+      rp.romance = clamp100(rp.romance - 20);
+      card.hostilityScore = clamp100((Number(card.hostilityScore) || 0) + 30);
+      pushEvidenceTag(rp, "彻底决裂");
     } else if (sig === "冲突敌对") {
       rp.tension = clamp100(rp.tension + 16);
       rp.trust = clamp100(rp.trust - 12);
@@ -546,24 +567,24 @@ export function updateNpcRelationshipProfile(
     }
   }
 
-  // 5. Organic Code-Led Stance Nudge (respects manual edits)
-  if (!isStanceManuallyLockedRecently(card, currentFloor)) {
+  // 5. Organic Code-Led Stance Nudge (respects manual edits; skipped in followProseRelation; in llmFirstMode acts strictly as hostile/wary brake pad)
+  if (!followProseRelation && !isStanceManuallyLockedRecently(card, currentFloor)) {
     const curStance = NPC_STANCES.includes(card["对主角立场"]) ? card["对主角立场"] : "";
     let nudged = "";
     if (curStance === "中立" || !curStance) {
-      if ((rp.trust >= 24 || rp.camaraderie >= 24 || rp.romance >= 20 || rp.deference >= 24) && rp.tension < 18) {
+      if (!llmFirstMode && (rp.trust >= 24 || rp.camaraderie >= 24 || rp.romance >= 20 || rp.deference >= 24) && rp.tension < 18) {
         nudged = "友善";
       } else if (rp.tension >= 42 && rp.trust < 18) {
         nudged = "戒备";
       }
     } else if (curStance === "友善") {
-      if (rp.trust >= 40 && (rp.romance >= 30 || rp.camaraderie >= 36 || rp.deference >= 36) && rp.tension < 15) {
+      if (!llmFirstMode && rp.trust >= 40 && (rp.romance >= 30 || rp.camaraderie >= 36 || rp.deference >= 36) && rp.tension < 15) {
         nudged = "亲密";
       } else if (rp.tension >= 42 && rp.trust < 18) {
         nudged = "戒备";
       }
     } else if (curStance === "戒备") {
-      if (rp.trust >= 32 && rp.tension < 20) {
+      if (!llmFirstMode && rp.trust >= 32 && rp.tension < 20) {
         nudged = "中立";
       } else if (rp.tension >= 65 && rp.trust < 10) {
         nudged = "敌对";
@@ -581,7 +602,12 @@ export function updateNpcRelationshipProfile(
 /**
  * Reconcile a sub-API's proposed stance against manual-edit locks, accumulated behavioral profile, and 2-turn hostile hysteresis.
  */
-export function reconcileSubApiStance(card, proposedStance, currentFloor = 0, { allowDirectiveShift = false } = {}) {
+export function reconcileSubApiStance(
+  card,
+  proposedStance,
+  currentFloor = 0,
+  { allowDirectiveShift = false, allowBreakthroughExempt = false, bypassAllGuards = false } = {}
+) {
   if (!card || typeof card !== "object") return;
   const nextStance = String(proposedStance || "").trim();
   if (!NPC_STANCES.includes(nextStance)) return;
@@ -592,7 +618,7 @@ export function reconcileSubApiStance(card, proposedStance, currentFloor = 0, { 
   const curIdx = NPC_STANCES.indexOf(card["对主角立场"]);
   const nextIdx = NPC_STANCES.indexOf(nextStance);
 
-  if (curIdx === -1 || allowDirectiveShift) {
+  if (curIdx === -1 || allowDirectiveShift || allowBreakthroughExempt || bypassAllGuards) {
     card["对主角立场"] = nextStance;
     delete card.stanceSoftenStreak;
   } else if (nextIdx > curIdx) {

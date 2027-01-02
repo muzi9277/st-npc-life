@@ -155,8 +155,12 @@ export const NPC_INTERACTION_SIGNALS = [
   "正式归顺",
   "缓和破冰",
   "冷淡拒斥",
-  "冲突敌对"
+  "冲突敌对",
+  "心理击穿/彻底折服",
+  "彻底决裂"
 ];
+export const NPC_BREAKTHROUGH_SIGNALS = ["心理击穿/彻底折服", "彻底决裂"];
+export const RELATION_JUDGMENT_MODES = ["independent", "follow_prose"];
 export const NPC_TIERS = ["core", "normal", "minor"];
 export const NPC_ENTITY_KINDS = ["normal", "animal"];
 export const PLAYER_ROLES = ["auto", "villain"];
@@ -333,7 +337,10 @@ export function createDefaultSettings() {
       adultIntimacyBoundary: "strict", // "strict" | "harem" | "open"
       desireTrackEnabled: true, // Unified desire track inside world.trends[] (default ON, forced isPrivate=true)
       desireCooldownTurns: 5, // Cooldown turns after a desire event settles
-      desireAllowOverpower: true // Allow clash/coop escalation or overpower ambush
+      desireAllowOverpower: true, // Allow clash/coop escalation or overpower ambush
+      llmFirstMode: false, // Lab experimental: pure LLM-driven mode (skip redundant post-turn regexes, unified bondGrowth relation output, cold-fact Depth 1 stage)
+      relationJudgmentMode: "independent", // Lab llmFirstMode sub-mode: "independent" (hysteresis + breakthrough valve) | "follow_prose" (defer to prose & card status bar)
+      dedicatedEpistemicAudit: false // Lab experimental: +1 serial lightweight sub-API call strictly for anti-omniscience & cognitive auditing (OFF = normal, ON = stronger)
     },
 
     // Cost control & token slimming
@@ -432,6 +439,13 @@ export function createEmptyChatState() {
         doorLocked: false,
         floor: -1,
         raw: ""
+      },
+      epistemicGuard: {
+        lastAuditFloor: -1,
+        lastStatus: "",
+        lastSummary: "",
+        correctionFloor: -1,
+        correctionRules: []
       }
     }
   };

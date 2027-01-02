@@ -978,3 +978,82 @@ export function measureExplicitStoryTimeGap(prevTime, nextTime, prose = "") {
   }
   return { minutes: maxMin, explicit };
 }
+
+const USER_INNER_THOUGHT_HINT_RE =
+  /(?:心中暗想|心想|心里想|心里暗暗|心里暗想|心里默念|心里却|暗自思忖|暗暗想到|内心独白|心道|腹诽|默念道|暗忖|心下盘算|thought to (?:myself|himself|herself)|mentally)/i;
+const USER_SPOKEN_RESUME_RE =
+  /(?:随后|接着|然后|随即|又|转头|抬头|开口|连忙|故意|大声|低声|冷笑|微笑)?(?:说道|说|喊道|喊|道|问道|问|答道|回道|叫道|低语|笑说|冷声说|开口说)\s*[:：]?\s*(?=[“"「『])/;
+
+/**
+ * Quote-aware zero-cost extractor for unspoken player inner thoughts inside user input.
+ * Avoids slicing inside spoken dialogue quotes so only genuinely unspoken thoughts are flagged.
+ */
+export function extractUserInnerThoughts(rawText = "") {
+  const text = String(rawText || "").trim();
+  if (!text || text.length < 4) return { hasInner: false, snippets: [] };
+
+  const openToClose = { "“": "”", "「": "」", "『": "』" };
+  const closeSet = new Set(["”", "」", "』"]);
+  const findOutsideQuotes = (str, re, startFrom = 0) => {
+    const outside = new Uint8Array(str.length);
+    const stack = [];
+    let asciiOpen = false;
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      outside[i] = stack.length === 0 && !asciiOpen ? 1 : 0;
+      if (ch === '"') asciiOpen = !asciiOpen;
+      else if (openToClose[ch]) stack.push(openToClose[ch]);
+      else if (closeSet.has(ch) && stack.length > 0 && stack[stack.length - 1] === ch) stack.pop();
+    }
+    const gRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+    gRe.lastIndex = Math.max(0, startFrom);
+    let m;
+    while ((m = gRe.exec(str)) !== null) {
+      if (outside[m.index] === 1) return m;
+      if (m.index === gRe.lastIndex) gRe.lastIndex += 1;
+    }
+    return null;
+  };
+
+  const skipQuotedSpan = (str, startIdx) => {
+    let i = startIdx;
+    while (i < str.length && /[\s:：]/.test(str[i])) i++;
+    const ch = str[i];
+    if (!ch) return startIdx;
+    if (ch === '"') {
+      const end = str.indexOf('"', i + 1);
+      return end >= 0 ? end + 1 : str.length;
+    }
+    if (openToClose[ch]) {
+      const closeCh = openToClose[ch];
+      let depth = 1;
+      for (let k = i + 1; k < str.length; k++) {
+        if (str[k] === ch) depth++;
+        else if (str[k] === closeCh) {
+          depth--;
+          if (depth === 0) return k + 1;
+        }
+      }
+      return str.length;
+    }
+    return startIdx;
+  };
+
+  const snippets = [];
+  const lines = text.split(/\r?\n+/).map((x) => x.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (/^\s*(?:\(|\[|（)?\s*OOC\b/i.test(line)) continue;
+    const hit = findOutsideQuotes(line, USER_INNER_THOUGHT_HINT_RE, 0);
+    if (!hit) continue;
+    const afterHint = hit.index + hit[0].length;
+    const afterInnerQuote = skipQuotedSpan(line, afterHint);
+    const resume = findOutsideQuotes(line, USER_SPOKEN_RESUME_RE, Math.max(afterHint, afterInnerQuote));
+    const endIdx = resume && resume.index > hit.index ? resume.index : line.length;
+    const frag = line.slice(hit.index, endIdx).replace(/[，,；;\s]+$/, "").trim();
+    if (frag.length >= 4) {
+      snippets.push(frag.slice(0, 120));
+      if (snippets.length >= 4) break;
+    }
+  }
+  return { hasInner: snippets.length > 0, snippets };
+}

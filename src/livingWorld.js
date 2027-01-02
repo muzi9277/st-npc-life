@@ -80,6 +80,7 @@ import {
   estimateStoryTimeGapMinutes,
   extractLocationAnchors,
   extractNarrativeForPresence,
+  extractUserInnerThoughts,
   fastHash,
   findExistingNpcByNameOrAlias,
   matchNpcLocationCollision,
@@ -1283,12 +1284,16 @@ export function updatePresenceAndSnapshots(
         meta.naturalLeaveDeferUntil[name] = computeNaturalLeaveDeferUntil(name, safeFloor);
       }
 
+      const llmFirstOn = settings?.livingWorld?.llmFirstMode === true;
+      const followProseRelOn = llmFirstOn && settings?.livingWorld?.relationJudgmentMode === "follow_prose";
       updateNpcRelationshipProfile(chatState, name, card, {
         inScene: true,
         currentFloor: safeFloor,
         effectiveStance: stance,
         interactionSignal: interactionSignals?.[name] || "",
-        proseText: narrativeText
+        proseText: narrativeText,
+        llmFirstMode: llmFirstOn,
+        followProseRelation: followProseRelOn
       });
 
       const plan = String(card["藏起来的打算"] || "").trim();
@@ -1360,10 +1365,13 @@ export function updatePresenceAndSnapshots(
           (chatState.world?.echoes || []).some((e) => e && e.kind === "npc" && e.owner === name)
       );
       if (hasCrossSignals) {
+        const llmFirstOff = settings?.livingWorld?.llmFirstMode === true;
         updateNpcRelationshipProfile(chatState, name, card, {
           inScene: false,
           currentFloor: safeFloor,
-          effectiveStance: resolveNpcStance(card)
+          effectiveStance: resolveNpcStance(card),
+          llmFirstMode: llmFirstOff,
+          followProseRelation: llmFirstOff && settings?.livingWorld?.relationJudgmentMode === "follow_prose"
         });
       }
       delete meta.inSceneStreak[name];
@@ -1373,6 +1381,7 @@ export function updatePresenceAndSnapshots(
     }
   }
 
+  const llmFirstMode = settings?.livingWorld?.llmFirstMode === true;
   for (const [name, card] of Object.entries(chatState.npcs || {})) {
     if (!card || card.tracked === false || isDeceased(chatState, name) || inSceneSet.has(name)) continue;
     if (!isBossAntagonist(card)) continue;
@@ -1380,7 +1389,7 @@ export function updatePresenceAndSnapshots(
     if (
       prevPressure >= bossThreshold &&
       (hostileMinionArrived ||
-        (narrativeText && TROUBLE_CUE_RE.test(narrativeText)) ||
+        (!llmFirstMode && narrativeText && TROUBLE_CUE_RE.test(narrativeText)) ||
         (card.bossPeakFloor != null && safeFloor - card.bossPeakFloor >= 2))
     ) {
       card.bossPressure = Math.round(prevPressure * 0.25);
@@ -1388,14 +1397,14 @@ export function updatePresenceAndSnapshots(
       delete card.bossPeakFloor;
     } else if (prevPressure >= bossThreshold && card.bossPeakFloor == null) {
       card.bossPeakFloor = safeFloor;
-    } else if (narrativeText && PROTAGONIST_RISE_RE.test(narrativeText)) {
+    } else if (!llmFirstMode && narrativeText && PROTAGONIST_RISE_RE.test(narrativeText)) {
       const touched = textMentionsNpc(narrativeText, name, card.aliases);
       const nextPressure = Math.min(100, prevPressure + (touched ? 20 : 12));
       card.bossPressure = nextPressure;
       if (nextPressure >= bossThreshold && card.bossPeakFloor == null) {
         card.bossPeakFloor = safeFloor;
       }
-    } else if (narrativeText && PROTAGONIST_LOW_RE.test(narrativeText) && prevPressure > 0) {
+    } else if (!llmFirstMode && narrativeText && PROTAGONIST_LOW_RE.test(narrativeText) && prevPressure > 0) {
       card.bossPressure = Math.max(0, prevPressure - 4);
     }
   }
@@ -7615,6 +7624,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   const playerName = String(context.playerName || "");
   const isContinue = Boolean(context.isContinue);
   const playerRole = settings.livingWorld?.playerRole === "villain" ? "villain" : "auto";
+  const llmFirstMode = settings?.livingWorld?.llmFirstMode === true;
 
   const inScene = resolveEffectiveInScene(chatState, recentReply, {
     latestUserText,
@@ -7661,7 +7671,14 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       const directiveYield = hasDir
         ? "若与下方玩家嘱咐方向冲突，优先顺玩家嘱咐自然过渡。"
         : "";
-      if (stance === "敌对") {
+      if (llmFirstMode) {
+        const shortNuance = nuance.label ? `；${nuance.label}` : "";
+        if (stance === "敌对") {
+          stanceLockLines.push(`- [立场] ${name}：敌对（防备未消，无明确筹码或转折不轻易松口${shortNuance}）`);
+        } else if (stance === "戒备") {
+          stanceLockLines.push(`- [立场] ${name}：戒备（保持警惕与分寸${shortNuance}）`);
+        }
+      } else if (stance === "敌对") {
         stanceLockLines.push(
           `- 【${name} · 敌对立场】${nuanceSuffix}：保留原本的敌意与防备底色，不因廉价几句空话凭空洗白；若其档案中已有明确认输、妥协、权宜配合或新打算，则按其自身性格与处境演出，勿机械死扛。${directiveYield}`
         );
@@ -7719,15 +7736,24 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       if (mRep && mRep.hash === fastHash(mind) && mRep.count >= 2) continue;
       const outer = String(card["当前状态"] || "").trim();
       const freshEdited = isRecentlyStoryEdited(card, currentFloor, 10);
-      if (!freshEdited && !SOCIAL_EMOTION_LOAD_RE.test(`${mind} ${outer}`)) continue;
-      const animalCue = isAnimalCompanion(card)
-        ? "（动物伙伴：仅通过蹭腿、摇尾、低吼、炸毛、叼物或拉扯衣角示警表现，严禁开口说人话）"
-        : "";
-      spotlightCandidates.push({
-        priority: freshEdited ? 94 : 64,
-        npc: name,
-        text: `- [心绪层次] ${name}（此刻：${sceneLabel}｜外显：${outer || "暂维持常态"}｜真实心绪：${mind}；${sceneBehaviorVerdict}）${animalCue}`
-      });
+      if (!llmFirstMode && !freshEdited && !SOCIAL_EMOTION_LOAD_RE.test(`${mind} ${outer}`)) continue;
+      if (llmFirstMode) {
+        const shortAnimal = isAnimalCompanion(card) ? "（动物，仅肢体）" : "";
+        spotlightCandidates.push({
+          priority: freshEdited ? 94 : 64,
+          npc: name,
+          text: `- [表里] ${name}（${sceneLabel}）：表面「${outer || "常态"}」｜内心「${mind}」${shortAnimal}`
+        });
+      } else {
+        const animalCue = isAnimalCompanion(card)
+          ? "（动物伙伴：仅通过蹭腿、摇尾、低吼、炸毛、叼物或拉扯衣角示警表现，严禁开口说人话）"
+          : "";
+        spotlightCandidates.push({
+          priority: freshEdited ? 94 : 64,
+          npc: name,
+          text: `- [心绪层次] ${name}（此刻：${sceneLabel}｜外显：${outer || "暂维持常态"}｜真实心绪：${mind}；${sceneBehaviorVerdict}）${animalCue}`
+        });
+      }
     }
   }
 
@@ -7787,13 +7813,17 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
         if (adultBackstageOn && isPrivateHabit) {
           privateHabitNotesByNpc.set(name, `${h.label}${h.trigger ? `（${h.trigger}）` : ""}`);
         }
-        const animalHabitCue = isAnimalCompanion(card)
-          ? "（动物伙伴：仅肢体本能，严禁开口说人话）"
-          : "（新核心已确立，仅骤惊瞬间偶发轻微旧习惯残影随即拉回）";
+        const animalHabitCue = llmFirstMode
+          ? (isAnimalCompanion(card) ? "（动物，仅肢体）" : "")
+          : isAnimalCompanion(card)
+            ? "（动物伙伴：仅肢体本能，严禁开口说人话）"
+            : "（新核心已确立，仅骤惊瞬间偶发轻微旧习惯残影随即拉回）";
         spotlightCandidates.push({
           priority: h.locked ? 90 : adultBackstageOn && isPrivateHabit ? 89 : 86,
           npc: name,
-          text: `- [已成习惯] ${name}：「${h.label}」${h.trigger ? `（触发场合：${h.trigger}）` : ""}${animalHabitCue}`
+          text: llmFirstMode
+            ? `- [习惯] ${name}：「${h.label}」${h.trigger ? `（${h.trigger}）` : ""}${animalHabitCue}`
+            : `- [已成习惯] ${name}：「${h.label}」${h.trigger ? `（触发场合：${h.trigger}）` : ""}${animalHabitCue}`
         });
         break;
       }
@@ -7856,7 +7886,9 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
         spotlightCandidates.push({
           priority: 84,
           npc: name,
-          text: `- [生活节奏] ${name} 已同场多轮且自己还有「${task}」要办，话题告一段落请自然找借口告辞去忙自己的事，不必像木头一样硬陪。`
+          text: llmFirstMode
+            ? `- [日程] ${name} 还有「${task}」要办，眼下已耽搁许久。`
+            : `- [生活节奏] ${name} 已同场多轮且自己还有「${task}」要办，话题告一段落请自然找借口告辞去忙自己的事，不必像木头一样硬陪。`
         });
         break;
       }
@@ -7873,7 +7905,9 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       spotlightCandidates.push({
         priority: 105,
         npc: name,
-        text: `- [玩家嘱咐 · 最高优先] ${name}：${directive}（本轮优先顺此方向自然演绎与过渡，若与旧心事/旧打算冲突以本条为准，勿生硬机械秒变）`
+        text: llmFirstMode
+          ? `- [玩家嘱咐 · 优先] ${name}：${directive}`
+          : `- [玩家嘱咐 · 最高优先] ${name}：${directive}（本轮优先顺此方向自然演绎与过渡，若与旧心事/旧打算冲突以本条为准，勿生硬机械秒变）`
       });
     }
   }
@@ -7894,7 +7928,9 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
         priority: 87,
         npc: name,
         bondGrowthSurfaceNpc: name,
-        text: `- [心态微变] ${name} 近来对主角的心态已悄悄变成「${curBond}」，请借 1 处细节自然流露，禁止旁白报幕。`
+        text: llmFirstMode
+          ? `- [关系变化] ${name} 近来对主角的关系已演变为「${curBond}」。`
+          : `- [心态微变] ${name} 近来对主角的心态已悄悄变成「${curBond}」，请借 1 处细节自然流露，禁止旁白报幕。`
       });
     }
   }
@@ -7903,7 +7939,8 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       if (bondGrowthSurfacedSet.has(name)) continue;
       const card = chatState.npcs?.[name];
       if (!card || card.tracked === false || isDeceased(chatState, name)) continue;
-      if (resolveNpcTier(card) !== "core") continue;
+      if (!llmFirstMode && resolveNpcTier(card) !== "core") continue;
+      if (llmFirstMode && resolveNpcTier(card) === "minor") continue;
       const curBond = String(card["关系性质"] || "").trim();
       const isPlayerAuthored = Boolean(card.bondKindLocked || card.bondGrowth?.baseSource === "player");
       if (!isPlayerAuthored || curBond.length < 8) continue;
@@ -7926,9 +7963,11 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       const rep = meta.secretRepeat?.[name];
       if (rep && rep.hash === fastHash(plan) && rep.count >= 3) continue;
       secretEmittedNpcs.add(name);
-      const animalCue = isAnimalCompanion(card)
-        ? "（动物伙伴：仅肢体本能，严禁开口说人话）"
-        : "（分步试探，勿自爆）";
+      const animalCue = llmFirstMode
+        ? (isAnimalCompanion(card) ? "（动物，仅肢体）" : "（未公开）")
+        : isAnimalCompanion(card)
+          ? "（动物伙伴：仅肢体本能，严禁开口说人话）"
+          : "（分步试探，勿自爆）";
       spotlightCandidates.push({
         priority: isRecentlyStoryEdited(card, currentFloor, 10) ? 96 : 80,
         npc: name,
@@ -8003,12 +8042,16 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
         const sig = [a, b].sort().join("|");
         seenPair.add(sig);
         const secretNote = rel.secretTo
-          ? `（仅「${rel.secretTo}」单向知情，另一方毫不知情，严禁不知情方提前警觉！）`
+          ? llmFirstMode
+            ? `（仅「${rel.secretTo}」单向知情）`
+            : `（仅「${rel.secretTo}」单向知情，另一方毫不知情，严禁不知情方提前警觉！）`
           : "";
         spotlightCandidates.push({
           priority: 72,
           npc: a,
-          text: `- [关系暗流] ${a} × ${b} [${rel.tag || "关联"}]：${rel.note || "彼此有暗流"}${secretNote}（按此张力同场演出，严禁无故亲如一家）`
+          text: llmFirstMode
+            ? `- [关系] ${a} × ${b} [${rel.tag || "关联"}]：${rel.note || "存在暗流"}${secretNote}`
+            : `- [关系暗流] ${a} × ${b} [${rel.tag || "关联"}]：${rel.note || "彼此有暗流"}${secretNote}（按此张力同场演出，严禁无故亲如一家）`
         });
       }
     }
@@ -8030,7 +8073,9 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
           spotlightCandidates.push({
             priority: 70,
             npc: aName,
-            text: `- [提及第三方态度] 对话提及「${bName}」，而「${aName}」对其存有[${rel.tag || "关联"}${rel.note ? `：${rel.note}` : ""}]，神色与措辞自然带出该态度`
+            text: llmFirstMode
+              ? `- [提及${bName}] ${aName}对其态度：[${rel.tag || "关联"}${rel.note ? `：${rel.note}` : ""}]`
+              : `- [提及第三方态度] 对话提及「${bName}」，而「${aName}」对其存有[${rel.tag || "关联"}${rel.note ? `：${rel.note}` : ""}]，神色与措辞自然带出该态度`
           });
         }
       }
@@ -8184,6 +8229,30 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
       : rawAmbientHint;
 
   const { stagePlotBlock } = buildDirectorMainPromptBlocks(chatState);
+  const epistemicGuardLines = [];
+  if (!isContinue && !hasOoc) {
+    const eg = chatState?.world?.epistemicGuard;
+    if (
+      eg &&
+      Number.isSafeInteger(Number(eg.correctionFloor)) &&
+      Number(eg.correctionFloor) >= 0 &&
+      currentFloor <= Number(eg.correctionFloor) + 1 &&
+      Array.isArray(eg.correctionRules) &&
+      eg.correctionRules.length > 0
+    ) {
+      for (const rule of eg.correctionRules.slice(0, 3)) {
+        const cleanRule = String(rule || "").trim();
+        if (cleanRule) epistemicGuardLines.push(`- ${cleanRule}`);
+      }
+    }
+    if (
+      (llmFirstMode || settings?.livingWorld?.dedicatedEpistemicAudit === true) &&
+      latestUserText &&
+      extractUserInnerThoughts(latestUserText).hasInner
+    ) {
+      epistemicGuardLines.push("- [心理边界] 玩家本轮未说出口的内心暗想，在场角色听不见，不可据此回应或点破。");
+    }
+  }
   if (
     !stanceLockLines.length &&
     !pickedSpotlight.length &&
@@ -8192,7 +8261,8 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     !ambientHint &&
     !lwCtxBlock.text &&
     !dirHints.doorwayLine &&
-    !stagePlotBlock
+    !stagePlotBlock &&
+    !epistemicGuardLines.length
   ) {
     return {
       text: "",
@@ -8203,27 +8273,39 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     };
   }
 
-  // Slot 1: Minimal Baseline (OOC #1 locked as immutable skeleton; #2 driven by `stage_landing` slot)
-  const ruleLines = [
-    "1. 若玩家最新输入含 OOC 指令，无条件优先服从 OOC，本段让路。",
-    `2. ${resolveSlotText("stage_landing", context.preset || null)}`
-  ];
+  // Slot 1: Minimal Baseline (OOC #1 locked as immutable skeleton; in llmFirstMode consolidated into 2 concise cold-fact ground rules)
+  const ruleLines = llmFirstMode
+    ? [
+        "1. 若玩家最新输入含 OOC 指令，无条件优先服从 OOC，本段让路。",
+        "2. 以下为当前客观状态与信息差素材，请顺各角色人设与预设文风自然融入正文（禁旁白报幕；反锁禁穿墙；单向知情禁透视；动物伙伴不说人话）。"
+      ]
+    : [
+        "1. 若玩家最新输入含 OOC 指令，无条件优先服从 OOC，本段让路。",
+        `2. ${resolveSlotText("stage_landing", context.preset || null)}`
+      ];
   if (playerRole === "villain") {
     ruleLines.push(
-      "3. 当前为主角反派/恶役视角：受制或弱势者常表面顺从或敷衍讨好，暗地保留怨恨、逃脱/求援或留把柄之心（不降智送死，也不瞬间变死忠）。"
+      llmFirstMode
+        ? "3. 主角处于反派/强势高位，受制或弱势者常表面顺从、暗留顾忌或退路。"
+        : "3. 当前为主角反派/恶役视角：受制或弱势者常表面顺从或敷衍讨好，暗地保留怨恨、逃脱/求援或留把柄之心（不降智送死，也不瞬间变死忠）。"
     );
   }
   if (hasFormedInScene.length) {
     ruleLines.push(
-      `${ruleLines.length + 1}. 真实演化优先（${hasFormedInScene.join("、")}）：若角色已有已成型的习惯/演化特质与初始角色卡或世界书旧人设冲突，一律以当前演化特质为准，严禁强行拽回初设。`
+      llmFirstMode
+        ? `${ruleLines.length + 1}. 演化特质优先于旧初设（${hasFormedInScene.join("、")}）。`
+        : `${ruleLines.length + 1}. 真实演化优先（${hasFormedInScene.join("、")}）：若角色已有已成型的习惯/演化特质与初始角色卡或世界书旧人设冲突，一律以当前演化特质为准，严禁强行拽回初设。`
     );
   }
   const slot1Lines = [
-    "【本轮即时演出准则（低于 OOC，高于老好人惯性）】",
+    llmFirstMode ? "【本轮场景客观素材（低于 OOC）】" : "【本轮即时演出准则（低于 OOC，高于老好人惯性）】",
     ...ruleLines,
     ...stanceLockLines
   ];
   const blocks = [slot1Lines.join("\n")];
+  if (epistemicGuardLines.length) {
+    blocks.push(`【防全知边界提醒】\n${epistemicGuardLines.join("\n")}`);
+  }
   if (stagePlotBlock) {
     blocks.push(stagePlotBlock);
   }
@@ -8231,7 +8313,7 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   // Slot 2: In-Scene Character Spotlight (max 2)
   if (pickedSpotlight.length) {
     blocks.push(
-      "【本轮在场焦点】\n" +
+      (llmFirstMode ? "【在场状态与暗流】\n" : "【本轮在场焦点】\n") +
         pickedSpotlight.map((x) => x.text).join("\n")
     );
   }
@@ -8241,7 +8323,34 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
   if (encounter) {
     const deltaNote = encounter.reunion?.compactText ? `（${encounter.reunion.compactText}）` : "";
     const hostileTag = encounter.stance === "敌对" ? "（注意该角色当前对主角持「敌对」立场，绝不热络寒暄！）" : "";
-    if (encounter.kind === "pinned") {
+    if (llmFirstMode) {
+      const locTag = encounter.location ? `（@${encounter.location}）` : "";
+      const lockTag = encounter.doorLocked ? "（门已反锁，仅限门外动静）" : "";
+      const shortHostile = encounter.stance === "敌对" ? "（敌对立场）" : "";
+      const arrivalShort = encounter.travelArrived ? "（刚从远处赶到附近）" : "";
+      let factLine = "";
+      let factHeader = "【场外动向】";
+      if (encounter.kind === "pinned") {
+        factHeader = "【玩家指定动向】";
+        factLine = `- [动向] ${encounter.npc}${locTag}：玩家指定本轮照面或现身${deltaNote}${shortHostile}${lockTag}。`;
+      } else if (encounter.kind === "homecoming") {
+        factLine = `- [动向] ${encounter.npc}${locTag}：正处于此处${deltaNote}${shortHostile}（若主角进门/回家即碰面）。`;
+      } else if (encounter.kind === "same_place") {
+        factLine = `- [动向] ${encounter.npc}${locTag}：与主角同处一地${deltaNote}${shortHostile}${lockTag}。`;
+      } else if (encounter.kind === "same_area") {
+        factLine = `- [动向] ${encounter.npc}${locTag}：与主角同在「${chatState.playerLocation || encounter.matchedAnchor}」一带${deltaNote}${shortHostile}${lockTag}。`;
+      } else if (encounter.kind === "boss_dispatch") {
+        factHeader = "【势力动向】";
+        const actor = encounter.minionNpc
+          ? `「${encounter.bossNpc}」派手下「${encounter.minionNpc}」带人`
+          : `「${encounter.bossNpc}」派手下/眼线`;
+        factLine = `- [动向] ${actor}在附近查探施压（${encounter.reason}；首脑未亲自现身）${lockTag}。`;
+      } else {
+        const reasonTxt = encounter.reason || "刚巧来到附近";
+        factLine = `- [动向] ${encounter.npc}${locTag}：${reasonTxt}${deltaNote}${arrivalShort}${shortHostile}${lockTag}。`;
+      }
+      blocks.push(`${factHeader}\n${factLine}`);
+    } else if (encounter.kind === "pinned") {
       blocks.push(
         "【玩家指定本轮偶遇（高优先自然切入）】\n" +
           `- 请在本轮顺着当前剧情节奏自然安排「${encounter.npc}」${encounter.location ? `（@${encounter.location}）` : ""}登场或照面${deltaNote}${hostileTag}；仅当玩家 OOC 明确禁止时才跳过。`
@@ -8354,13 +8463,13 @@ export function buildStagePromptInjectionDetailed(chatState, settings, context =
     }
   } else if (useUrgentClockSlot) {
     blocks.push(
-      "【世界命运钟临近（绷紧氛围，顺剧情兑现）】\n" +
+      (llmFirstMode ? "【命运钟临近】\n" : "【世界命运钟临近（绷紧氛围，顺剧情兑现）】\n") +
         urgentClockLines.slice(0, 2).join("\n")
     );
   } else if (ambientHint) {
     emittedAmbient = ambientHint;
     blocks.push(
-      "【本轮必带出的场外动静】\n" +
+      (llmFirstMode ? "【场外风声】\n" : "【本轮必带出的场外动静】\n") +
         `- ${ambientHint.text}`
     );
   } else if (dirHints.doorwayLine) {
@@ -8921,7 +9030,9 @@ export async function runBackstageArbiter(
     isTinyTimeGap: isArbTinyGap,
     candidateNames: offstageCandidates
   });
-  const arbiterBondGrowthBlock = buildBondGrowthPromptBlock(arbiterBondGrowthCue);
+  const arbiterBondGrowthBlock = buildBondGrowthPromptBlock(arbiterBondGrowthCue, {
+    llmFirstMode: settings?.livingWorld?.llmFirstMode === true
+  });
   const arbiterAdultCue = planAdultBackstageDirective(chatState, settings, {
     offstagePool: offstageCandidates.map((name) => ({ name, card: npcs[name] })),
     safeFloor,

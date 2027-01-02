@@ -14,6 +14,7 @@ import {
   MAX_WORLD_DIRECTIONS,
   NPC_ACTIVITY_MODES,
   NPC_BOND_KINDS,
+  NPC_BREAKTHROUGH_SIGNALS,
   NPC_STANCES,
   NPC_TIERS,
   PLACEHOLDER_NPC_NAMES,
@@ -57,6 +58,7 @@ import {
   formatWorldFlavorBlock,
   getEffectiveArbiterPrompt,
   isAnimalCompanion,
+  isBossAntagonist,
   isHighBondNpc,
   knowsAppliesToNpc,
   planDirectorDirectives,
@@ -197,6 +199,7 @@ import {
   mergeCommittedWorldbookIndex,
   runWorldbookIndexAsync
 } from "./worldbookIndex.js";
+import { runDedicatedEpistemicAudit } from "./epistemicAudit.js";
 import {
   buildNpcLifeBridgeSnapshot,
   evaluateGmYield,
@@ -304,7 +307,51 @@ export const FULL_SYSTEM_PROMPT = renderPromptTemplate(FULL_TEMPLATE, null);
 export function getEffectiveSystemPrompt(settings, preset = null) {
   const custom = String(settings?.customSystemPrompt || "").trim();
   if (custom) return custom;
-  const tpl = settings?.compactPrompt !== false ? COMPACT_TEMPLATE : FULL_TEMPLATE;
+  let tpl = settings?.compactPrompt !== false ? COMPACT_TEMPLATE : FULL_TEMPLATE;
+  if (settings?.livingWorld?.llmFirstMode === true) {
+    const followProse = settings?.livingWorld?.relationJudgmentMode === "follow_prose";
+    if (followProse) {
+      tpl = tpl
+        .replace(
+          '    "对主角立场": "亲密|友善|中立|戒备|敌对",\n',
+          '    "对主角立场": "结合多轮上下文、正文事实、角色卡状态栏与玩家编辑直接判断（亲密|友善|中立|戒备|敌对），未变可省",\n'
+        )
+        .replace(
+          /^\s*"关系性质":[^\n]*\n/m,
+          '    "关系性质": "结合上下文、正文事实、角色卡状态栏与玩家编辑，用一句简洁自然人话概括当前关系（禁套词池，未变可省）",\n'
+        )
+        .replace(
+          '    "主观小记": ["核心/常驻有触动写1条<=35字第一人称，难忘加★"],',
+          '    "主观小记": ["重要角色有触动写1条<=35字第一人称，难忘加★（无触动省略）"],'
+        )
+        .replace(
+          "输出 JSON 结构：",
+          "7. 顺从正文与状态栏：关系与立场判定直接结合多轮上下文、正文事实、角色卡自带状态栏与玩家手动编辑如实同步，不做额外延迟滞回。\n\n输出 JSON 结构："
+        );
+    } else {
+      tpl = tpl
+        .replace(
+          '    "对主角立场": "亲密|友善|中立|戒备|敌对",\n',
+          '    "对主角立场": "仅结合上下文出现明显翻脸/背叛/重大信任转折、强转折豁免或初次建档时填（亲密|友善|中立|戒备|敌对），常态直接省略",\n'
+        )
+        .replace(
+          '    "互动信号": "亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对（仅在场填1；日常聊天并肩禁亲密升温）",\n',
+          '    "互动信号": "亲密升温|并肩相助|照拂关怀|暂且合作|正式归顺|缓和破冰|冷淡拒斥|冲突敌对|心理击穿/彻底折服|彻底决裂（仅在场填1；后两项仅在结合上下文与玩家编辑确已出现明确防线崩塌/生死质变或彻底翻脸时填写）",\n'
+        )
+        .replace(
+          /^\s*"关系性质":[^\n]*\n/m,
+          ""
+        )
+        .replace(
+          '    "主观小记": ["核心/常驻有触动写1条<=35字第一人称，难忘加★"],',
+          '    "主观小记": ["重要角色有触动写1条<=35字第一人称，难忘加★（无触动省略）"],'
+        )
+        .replace(
+          "输出 JSON 结构：",
+          "7. 关系锁死与强转折豁免：日常更新严禁输出「关系性质」（统一由低频「关系悄然演变」结合事实与主观小记推进）；「对主角立场」仅作重大转折刹车片，日常省略；若结合上下文确已出现明确防线崩塌/彻底折服或彻底决裂，在「互动信号」填对应强信号并直接给出目标立场。\n\n输出 JSON 结构："
+        );
+    }
+  }
   return renderPromptTemplate(tpl, preset);
 }
 
@@ -888,6 +935,17 @@ export function buildUpdateMessages({
       ? `【特殊窗口与多回合结算（可选，无则省）】"overnightSkip":false, "inProgressEventIds":[""], "escalatedToOverpowerIds":[""], "overnightBackfills":[{"eventId":"","backfillRecord":"02:35..."}]`
       : "";
 
+  const llmFirstMode = settings?.livingWorld?.llmFirstMode === true;
+  const bossVigilanceHint = (() => {
+    if (!llmFirstMode || dreamMode) return "";
+    const bosses = Object.entries(chatState?.npcs || {})
+      .filter(([nm, card]) => card && card.tracked !== false && !isDeceased(chatState, nm) && isBossAntagonist(card))
+      .map(([nm]) => nm)
+      .slice(0, 6);
+    if (!bosses.length) return "";
+    return `【势力警觉（可选，无则省）】若本轮主角动静足以惊动下列幕后首脑/对立势力（${bosses.join("、")}），在顶层附 "势力警觉":["首脑名"]。`;
+  })();
+
   const effectiveBondGrowthCue = dreamMode
     ? null
     : bondGrowthCue !== undefined
@@ -899,7 +957,7 @@ export function buildUpdateMessages({
           isTinyTimeGap,
           candidateNames: Object.keys(currentCards || {})
         });
-  const bondGrowthBlock = buildBondGrowthPromptBlock(effectiveBondGrowthCue);
+  const bondGrowthBlock = buildBondGrowthPromptBlock(effectiveBondGrowthCue, { llmFirstMode });
 
   const userBody = stripEjsTemplates(
     [
@@ -917,6 +975,7 @@ export function buildUpdateMessages({
       crossingHint,
       pendingItemsBlock,
       causalFirewallHint,
+      bossVigilanceHint,
       desireSettlementHint,
       dreamMode
         ? "【梦境防入真账铁律（本楼疑似梦境/夜梦/幻境）】严禁将梦中发生之事写入「近期关键事件 / 未完成事项 / 传闻 / 世界事件 / 幕后交集 / 命运钟 / 新建NPC / 移除NPC」；严禁改动剧情时间、位置、衣着、伤势或立场；最多仅允许对已建档在场角色在「心事」或「当前状态」里留 1 句带余韵的轻量感受。"
@@ -1206,13 +1265,30 @@ export function mergeUpdateResponse(
         ? new Set(ignoreNpcNames.map((n) => String(n || "").trim()).filter(Boolean))
         : null;
 
+  const llmFirstMode = settings?.livingWorld?.llmFirstMode === true;
+  const relationMode = settings?.livingWorld?.relationJudgmentMode === "follow_prose" ? "follow_prose" : "independent";
+  const followProseRelation = llmFirstMode && relationMode === "follow_prose";
   const enabledDetailSet = new Set(getEnabledDetailFields(settings));
   const allowDetailFields = enabledDetailSet.size > 0;
   const narrativeForEvidence = String(latestNarrativeText || "").trim();
-  const earlyInSceneSet = new Set(Array.isArray(inSceneNames) ? inSceneNames : []);
+  const hasExplicitReportedInScene =
+    Array.isArray(parsedData["在场NPC"]) &&
+    parsedData["在场NPC"].every((x) => typeof x === "string");
+  const earlyInSceneSet = new Set(
+    llmFirstMode && hasExplicitReportedInScene
+      ? []
+      : Array.isArray(inSceneNames)
+        ? inSceneNames
+        : []
+  );
   if (Array.isArray(parsedData["在场NPC"])) {
     for (const nm of parsedData["在场NPC"]) {
-      if (typeof nm === "string" && nm.trim()) earlyInSceneSet.add(nm.trim());
+      if (typeof nm === "string" && nm.trim()) {
+        const cleanNm = nm.trim();
+        earlyInSceneSet.add(cleanNm);
+        const resolvedEarly = findExistingNpcByNameOrAlias(chatState.npcs, cleanNm);
+        if (resolvedEarly) earlyInSceneSet.add(resolvedEarly);
+      }
     }
   }
 
@@ -1428,7 +1504,7 @@ export function mergeUpdateResponse(
         Object.entries(val).filter(([k]) => !DETAIL_STATUS_SET.has(k) || enabledDetailSet.has(k))
       );
       const newCard = sanitizeNpcCard(key, sanitizedIncoming);
-      if (allowDetailFields && narrativeForEvidence && earlyInSceneSet.has(key)) {
+      if (!llmFirstMode && allowDetailFields && narrativeForEvidence && earlyInSceneSet.has(key)) {
         if (enabledDetailSet.has("衣物/随身物") && newCard["衣物/随身物"] && !OUTFIT_EVIDENCE_RE.test(narrativeForEvidence)) {
           newCard["衣物/随身物"] = "";
         }
@@ -1445,6 +1521,8 @@ export function mergeUpdateResponse(
       dedupeOverlappingMindFields(newCard, null, newIncomingMind);
       if (settings.livingWorld?.subjectiveMemoryEnabled === false || resolveNpcTier(newCard) === "minor") {
         newCard["主观小记"] = [];
+      } else if (Array.isArray(newCard["主观小记"]) && newCard["主观小记"].length) {
+        addedNotesByNpc.set(key, newCard["主观小记"].map((n) => (typeof n === "string" ? n : n?.text || "")).filter(Boolean));
       }
       chatState.npcs[key] = newCard;
       const newHabitRaw = val["习惯倾向"] ?? val.habitTendency;
@@ -1458,21 +1536,29 @@ export function mergeUpdateResponse(
       }
       const normNewSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
       if (normNewSig) interactionSignals[key] = normNewSig;
-      const newBondProposed = String(val["关系性质"] || val.bondKind || "").trim();
-      if (newBondProposed) {
+      if (followProseRelation) {
+        const directNewBond = String(val["关系性质"] || val.bondKind || "").trim().slice(0, 80);
+        newCard["关系性质"] = directNewBond && !(newCard.nonRomanticLock && isRomanticBondLabel(directNewBond)) ? directNewBond : "";
+      } else if (llmFirstMode) {
+        // In llmFirstMode (independent), daily turns never populate 关系性质 from word pools; bondGrowth is the sole automatic writer
         newCard["关系性质"] = "";
-        const bondRes = reconcileSubApiBondKind(newCard, newBondProposed, {
-          interactionSignal: normNewSig,
-          proseText: narrativeForEvidence,
-          npcName: key
-        });
-        if (bondRes.intercepted) {
-          recordDiagnostic({
-            kind: "relation-guard",
-            status: "skipped",
-            tokens: 0,
-            detail: `已拦截「${key}」关系性质「${newBondProposed}」→「${bondRes.label}」（${bondRes.reason}）`
+      } else {
+        const newBondProposed = String(val["关系性质"] || val.bondKind || "").trim();
+        if (newBondProposed) {
+          newCard["关系性质"] = "";
+          const bondRes = reconcileSubApiBondKind(newCard, newBondProposed, {
+            interactionSignal: normNewSig,
+            proseText: narrativeForEvidence,
+            npcName: key
           });
+          if (bondRes.intercepted) {
+            recordDiagnostic({
+              kind: "relation-guard",
+              status: "skipped",
+              tokens: 0,
+              detail: `已拦截「${key}」关系性质「${newBondProposed}」→「${bondRes.label}」（${bondRes.reason}）`
+            });
+          }
         }
       }
       if (!dreamMode && earlyInSceneSet.has(key)) {
@@ -1548,23 +1634,31 @@ export function mergeUpdateResponse(
       const hasDirectorTarget = activeDirectorPlotTargets.has(existingName);
       const dirStanceLocked = !hasDirective && !hasDirectorTarget && isDirectionStanceLocked(chatState, existingName);
       const normSig = normalizeInteractionSignal(val["互动信号"] ?? val.interactionSignal ?? "");
-      const nextBondKind = String(val["关系性质"] || val.bondKind || "").trim();
-      if (nextBondKind && !card.bondKindLocked) {
-        const rushedBond =
-          dirStanceLocked && (nextBondKind === "随从部下" || isRomanticBondLabel(nextBondKind));
-        if (!rushedBond) {
-          const bondRes = reconcileSubApiBondKind(card, nextBondKind, {
-            interactionSignal: normSig,
-            proseText: narrativeForEvidence,
-            npcName: existingName
-          });
-          if (bondRes.intercepted) {
-            recordDiagnostic({
-              kind: "relation-guard",
-              status: "skipped",
-              tokens: 0,
-              detail: `已拦截「${existingName}」关系性质「${nextBondKind}」→「${bondRes.label}」（${bondRes.reason}）`
+      const isBreakthroughExempt = llmFirstMode && !followProseRelation && NPC_BREAKTHROUGH_SIGNALS.includes(normSig);
+      if (followProseRelation) {
+        const directBond = String(val["关系性质"] || val.bondKind || "").trim().slice(0, 80);
+        if (directBond && !card.bondKindLocked && !(card.nonRomanticLock && isRomanticBondLabel(directBond))) {
+          card["关系性质"] = directBond;
+        }
+      } else if (!llmFirstMode) {
+        const nextBondKind = String(val["关系性质"] || val.bondKind || "").trim();
+        if (nextBondKind && !card.bondKindLocked) {
+          const rushedBond =
+            dirStanceLocked && (nextBondKind === "随从部下" || isRomanticBondLabel(nextBondKind));
+          if (!rushedBond) {
+            const bondRes = reconcileSubApiBondKind(card, nextBondKind, {
+              interactionSignal: normSig,
+              proseText: narrativeForEvidence,
+              npcName: existingName
             });
+            if (bondRes.intercepted) {
+              recordDiagnostic({
+                kind: "relation-guard",
+                status: "skipped",
+                tokens: 0,
+                detail: `已拦截「${existingName}」关系性质「${nextBondKind}」→「${bondRes.label}」（${bondRes.reason}）`
+              });
+            }
           }
         }
       }
@@ -1579,7 +1673,10 @@ export function mergeUpdateResponse(
       // Code-level Stance Anti-Sycophancy Hysteresis & behavioral evidence reconciliation
       const prevStanceBeforeMerge = String(card["对主角立场"] || "").trim();
       let nextStance = String(val["对主角立场"] || val["对主角态度"] || val.stance || "").trim();
-      if (dirStanceLocked && nextStance) {
+      if (!nextStance && isBreakthroughExempt && normSig === "彻底决裂") {
+        nextStance = "敌对";
+      }
+      if (!followProseRelation && !isBreakthroughExempt && dirStanceLocked && nextStance) {
         const prevStance = String(card["对主角立场"] || "中立").trim();
         if (prevStance === "敌对" && (nextStance === "亲密" || nextStance === "友善" || nextStance === "中立")) {
           nextStance = "戒备";
@@ -1589,7 +1686,11 @@ export function mergeUpdateResponse(
           nextStance = "友善";
         }
       }
-      reconcileSubApiStance(card, nextStance, floorId, { allowDirectiveShift: hasDirective || hasDirectorTarget });
+      reconcileSubApiStance(card, nextStance, floorId, {
+        allowDirectiveShift: hasDirective || hasDirectorTarget,
+        allowBreakthroughExempt: isBreakthroughExempt,
+        bypassAllGuards: followProseRelation
+      });
       if (prevStanceBeforeMerge && card["对主角立场"] && card["对主角立场"] !== prevStanceBeforeMerge) {
         stanceShiftByNpc.set(existingName, `${prevStanceBeforeMerge}->${card["对主角立场"]}`);
       }
@@ -1601,8 +1702,8 @@ export function mergeUpdateResponse(
           if (clearableFields.has(f) && (!trimmed || clearSentinelRe.test(trimmed))) {
             card[f] = "";
           } else if (trimmed) {
-            // In-scene prose-evidence guard for outfit & injury mutations when detailStatusFields is enabled
-            if (isInSceneNpc && narrativeForEvidence && trimmed !== String(card[f] || "").trim()) {
+            // In-scene prose-evidence guard for outfit & injury mutations when detailStatusFields is enabled (skipped in llmFirstMode)
+            if (!llmFirstMode && isInSceneNpc && narrativeForEvidence && trimmed !== String(card[f] || "").trim()) {
               if (f === "衣物/随身物" && !OUTFIT_EVIDENCE_RE.test(narrativeForEvidence)) continue;
               if (f === "伤势/体力" && !INJURY_EVIDENCE_RE.test(narrativeForEvidence)) continue;
             }
@@ -5116,7 +5217,8 @@ export function createNpcLifeEngine(host) {
           surfacedBondGrowthNpcs: pendingSurfacedBondGrowthNpcs,
           floorId
         });
-        const ticketRes = commitDeliveredTickets(workingState, pendingDeliveredMeta.items, {
+        const pendingDeliveredSnapshot = Array.isArray(pendingDeliveredMeta.items) ? [...pendingDeliveredMeta.items] : [];
+        const ticketRes = commitDeliveredTickets(workingState, pendingDeliveredSnapshot, {
           landedIds: merged.landedIds || [],
           playerIgnoredIds: merged.playerIgnoredIds || [],
           inProgressEventIds: merged.inProgressEventIds || [],
@@ -5261,6 +5363,52 @@ export function createNpcLifeEngine(host) {
           }
         }
 
+        // Lab optional: +1 strictly SERIAL dedicated anti-omniscience & cognitive audit (NEVER parallel; OFF=normal, ON=stronger)
+        let epistemicAuditRes = null;
+        if (!isDreamTurn && settings.livingWorld?.dedicatedEpistemicAudit === true && !isTurnAborted()) {
+          try {
+            await sleepAbortable(dualPotDelayMs, turnAbortCtrl?.signal || null);
+          } catch (waitErr) {
+            if (waitErr?.isUserAbort || isTurnAborted()) return restoreCleanStateOnAbort(floorId);
+          }
+          if (isTurnAborted()) return restoreCleanStateOnAbort(floorId);
+          const rawRecentForAudit = typeof host.chat.getMessages === "function"
+            ? host.chat.getMessages(Math.max(0, floorId - 6), floorId)
+            : [];
+          const auditRecentMsgs = (Array.isArray(rawRecentForAudit) ? rawRecentForAudit : []).map((m) => ({
+            floor: m?.message_id ?? m?.id,
+            is_user: Boolean(m?.is_user),
+            text: cleanReplyText(m?.message ?? m?.mes ?? "", 0)
+          }));
+          epistemicAuditRes = await runDedicatedEpistemicAudit(host, workingState, settings, {
+            recentMessages: auditRecentMsgs,
+            latestNarrative: narrativeLatest,
+            latestUserText,
+            inSceneNames: effectiveInScene,
+            floorId,
+            playerName: playerInfo.name || "",
+            pendingDeliveredItems: pendingDeliveredSnapshot,
+            budget,
+            bypassBudget: Boolean(bypassBudget),
+            signal: turnAbortCtrl?.signal || null
+          });
+          if (epistemicAuditRes?.aborted || isTurnAborted()) return restoreCleanStateOnAbort(floorId);
+          if (
+            epistemicAuditRes?.ok &&
+            Array.isArray(epistemicAuditRes.landedIds) &&
+            epistemicAuditRes.landedIds.length &&
+            pendingDeliveredSnapshot.length
+          ) {
+            commitDeliveredTickets(workingState, pendingDeliveredSnapshot, {
+              landedIds: epistemicAuditRes.landedIds,
+              playerIgnoredIds: [],
+              inProgressEventIds: [],
+              settings,
+              floorId
+            });
+          }
+        }
+
         // Diffuse rumors & refresh queue ONCE after both main update and arbiter finish
         if (!isDreamTurn) {
           const nextPlayerLoc = String(workingState.playerLocation || "").trim();
@@ -5375,10 +5523,12 @@ export function createNpcLifeEngine(host) {
           changedNpcs: merged.changedNpcs,
           addedNpcs: merged.addedNpcs,
           truncated: Boolean(lastRes?.truncated),
-          tokens: (lastRes?.tokens || 0) + (pot2ResInfo?.tokens || 0),
+          tokens: (lastRes?.tokens || 0) + (pot2ResInfo?.tokens || 0) + (epistemicAuditRes?.tokens || 0),
           dualPot: isDualPot,
           dualPotPot2Ran,
-          dualPotPot2Ok: pot2ResInfo ? Boolean(pot2ResInfo.ok) : null
+          dualPotPot2Ok: pot2ResInfo ? Boolean(pot2ResInfo.ok) : null,
+          epistemicAuditRan: Boolean(epistemicAuditRes && !epistemicAuditRes.skipped),
+          epistemicAuditLeaks: Number(epistemicAuditRes?.severeLeaks) || 0
         };
       } finally {
         if (activeTurnMutations === turnMutations) {

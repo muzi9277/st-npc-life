@@ -35,6 +35,7 @@ import {
   NPC_TIERS,
   PACK_OVERRIDE_MODES,
   REASONING_EFFORT_LEVELS,
+  RELATION_JUDGMENT_MODES,
   SCENE_PERMEABILITIES,
   STAGE_INJECT_PACES,
   TRAIT_EVOLUTION_PACES,
@@ -217,7 +218,12 @@ function mergeSettings(raw) {
       const dc = toFiniteNumber(lwRaw.desireCooldownTurns);
       return Number.isFinite(dc) ? Math.max(0, Math.min(20, Math.round(dc))) : 5;
     })(),
-    desireAllowOverpower: lwRaw.desireAllowOverpower !== false
+    desireAllowOverpower: lwRaw.desireAllowOverpower !== false,
+    llmFirstMode: lwRaw.llmFirstMode === true,
+    relationJudgmentMode: RELATION_JUDGMENT_MODES.includes(lwRaw.relationJudgmentMode)
+      ? lwRaw.relationJudgmentMode
+      : "independent",
+    dedicatedEpistemicAudit: lwRaw.dedicatedEpistemicAudit === true
   };
   delete mergedLivingWorld.worldEventsEnabled;
   delete mergedLivingWorld.isolatedMode;
@@ -1562,6 +1568,19 @@ export function normalizeChatState(raw) {
           visibility: MASK_VISIBILITIES.includes(vis) ? vis : "",
           floor: Number.isSafeInteger(toSafeInt(ss.floor)) ? toSafeInt(ss.floor) : -1,
           raw: String(ss.raw || "").trim().slice(0, 24)
+        };
+      })(),
+      epistemicGuard: (() => {
+        const eg = w.epistemicGuard && typeof w.epistemicGuard === "object" ? w.epistemicGuard : {};
+        const rules = Array.isArray(eg.correctionRules)
+          ? eg.correctionRules.map((x) => String(x || "").trim().slice(0, 120)).filter(Boolean).slice(0, 3)
+          : [];
+        return {
+          lastAuditFloor: Number.isSafeInteger(toSafeInt(eg.lastAuditFloor)) ? toSafeInt(eg.lastAuditFloor) : -1,
+          lastStatus: String(eg.lastStatus || "").trim().slice(0, 24),
+          lastSummary: String(eg.lastSummary || "").trim().slice(0, 80),
+          correctionFloor: Number.isSafeInteger(toSafeInt(eg.correctionFloor)) ? toSafeInt(eg.correctionFloor) : -1,
+          correctionRules: rules
         };
       })()
     }

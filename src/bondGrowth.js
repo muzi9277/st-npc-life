@@ -77,6 +77,10 @@ export function isBondGrowthEligible(card, chatState, name, { settings = null } 
   if (card.entityKind === "animal") return false;
   if (name && isDeceased(chatState, name)) return false;
   if (card.bondGrowth?.mode === "lock") return false;
+  // In experimental llmFirstMode, bondGrowth is the SOLE automatic relationship outlet for ALL important NPCs (core + normal, excluding minor)
+  if (settings?.livingWorld?.llmFirstMode === true) {
+    return card.tier !== "minor";
+  }
   return isCoreCardForGrowth(card);
 }
 
@@ -158,7 +162,11 @@ export function accumulateBondGrowth(
   const signals = [];
 
   const sig = String(interactionSignal || "").trim();
-  if (WARM_SIGNALS.has(sig)) {
+  if (sig === "心理击穿/彻底折服") {
+    signals.push({ dir: "warm", delta: 65, tag: "强转折豁免", note: "心理防线崩塌/彻底折服" });
+  } else if (sig === "彻底决裂") {
+    signals.push({ dir: "cool", delta: 70, tag: "强转折豁免", note: "彻底决裂翻脸" });
+  } else if (WARM_SIGNALS.has(sig)) {
     signals.push({ dir: "warm", delta: 12, tag: sig, note: sig });
   } else if (COOL_SIGNALS.has(sig)) {
     signals.push({ dir: "cool", delta: 14, tag: sig, note: sig });
@@ -206,6 +214,7 @@ export function accumulateBondGrowth(
     }
   }
 
+  const llmFirstMode = settings?.livingWorld?.llmFirstMode === true;
   const noteList = Array.isArray(newNote) ? newNote : newNote ? [newNote] : [];
   for (const rawN of noteList) {
     const nTxt = typeof rawN === "string" ? rawN.trim() : String(rawN?.text || "").trim();
@@ -214,6 +223,14 @@ export function accumulateBondGrowth(
       signals.push({ dir: "warm", delta: 8, tag: "主观小记", note: nTxt.slice(0, 40) });
     } else if (DIARY_WARY_RE.test(nTxt)) {
       signals.push({ dir: "cool", delta: 8, tag: "主观小记", note: nTxt.slice(0, 40) });
+    } else if (llmFirstMode) {
+      // In llmFirstMode, do NOT drop subtle/cross-genre subjective notes that don't hit modern keyword regexes
+      const inferredDir = WARM_SIGNALS.has(sig)
+        ? "warm"
+        : COOL_SIGNALS.has(sig)
+          ? "cool"
+          : card.bondGrowth?.direction || "bend";
+      signals.push({ dir: inferredDir, delta: 8, tag: "主观小记", note: nTxt.slice(0, 40) });
     }
   }
 
@@ -293,6 +310,10 @@ export function pickBondGrowthCue(
       (pressure === best.pressure && inScene === best.inScene && name.localeCompare(best.npc) < 0)
     ) {
       const curText = String(card["关系性质"] || "").trim();
+      const recentNotes = (Array.isArray(card["主观小记"]) ? card["主观小记"] : [])
+        .slice(-3)
+        .map((n) => (typeof n === "string" ? n.trim() : String(n?.text || "").trim()))
+        .filter(Boolean);
       best = {
         npc: name,
         stage: (Number(bg.stage) || 0) + 1,
@@ -303,6 +324,7 @@ export function pickBondGrowthCue(
         baseText: bg.baseText || curText,
         currentText: curText || bg.baseText || "",
         evidence: Array.isArray(bg.evidence) ? bg.evidence.slice(-4) : [],
+        recentNotes,
         alignDirectionHint: Boolean(dirTargets.has(name) || directorTargets.has(name))
       };
     }
@@ -318,7 +340,7 @@ export function markBondGrowthCueSent(card, floorId = 0) {
   bg.pendingMissed = 0;
 }
 
-export function buildBondGrowthPromptBlock(cueInfo) {
+export function buildBondGrowthPromptBlock(cueInfo, { llmFirstMode = false } = {}) {
   if (!cueInfo || !cueInfo.npc) return "";
   const dirLabel = BOND_GROWTH_DIR_LABELS[cueInfo.direction] || "演变";
   const evText = (Array.isArray(cueInfo.evidence) ? cueInfo.evidence : [])
@@ -326,6 +348,10 @@ export function buildBondGrowthPromptBlock(cueInfo) {
     .map((e) => e.note || e.tag)
     .filter(Boolean)
     .join("、") || "近期多次互动积累";
+  const recentNotesText = (Array.isArray(cueInfo.recentNotes) ? cueInfo.recentNotes : [])
+    .slice(-3)
+    .map((x) => `「${x}」`)
+    .join(" / ");
   const stageRule =
     (Number(cueInfo.stage) || 1) <= 1
       ? "第1次仅允许微调语气与程度，严禁推翻底稿核心"
@@ -335,8 +361,21 @@ export function buildBondGrowthPromptBlock(cueInfo) {
     ? `，底稿中 ${protectedList.join("、")} 必须一字不改原样保留`
     : "，底稿中【】内原句必须原样保留";
   const alignHint = cueInfo.alignDirectionHint ? "（请与当前大方向/后台导演保持一致）" : "";
-  const baseDisplay = cueInfo.baseText || "（自动初设）";
+  const baseDisplay = cueInfo.baseText || "（尚未确立关系描写）";
   const curDisplay = cueInfo.currentText || baseDisplay;
+
+  if (llmFirstMode) {
+    return [
+      "【关系悄然演变（唯一关系出口 · 低频结算）】",
+      `- ${cueInfo.npc} · 第${cueInfo.stage}次 · 方向[${dirLabel}] · 近期事实依据：${evText}${alignHint}`,
+      recentNotesText ? `  近期主观小记：${recentNotesText}` : "",
+      `  底稿：「${baseDisplay}」`,
+      `  当前：「${curDisplay}」`,
+      `请结合以上事实与主观小记，若确有真实推进，在顶层返回 "关系演变":{"${cueInfo.npc}":{"新描述":"≤80字，用一句自然人话把关系往前挪半步，禁套模板词库或一步登天，${stageRule}${protectedHint}","依据":"≤30字，引用正文或小记里的真实事件"}}；若仍不到火候就整段省略。`
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
 
   return [
     "【关系悄然演变（可选 · 仅下列核心角色）】",
@@ -394,39 +433,42 @@ export function applyBondGrowthResult(
     }
   }
 
-  // Gate 4: Reuse reconcileSubApiBondKind guards (nonRomanticLock, prose romance evidence, dark-side gate)
+  // Gate 4: Hard nonRomanticLock always applies; modern prose-keyword regex gates are skipped in experimental llmFirstMode
+  const llmFirstMode = settings?.livingWorld?.llmFirstMode === true;
   if (card.nonRomanticLock && isRomanticBondLabel(nextDesc)) {
     return reject("non_romantic_lock", "已锁定非恋爱线，禁止出现恋爱词");
   }
-  const probeCard = {
-    ...card,
-    bondKindLocked: false,
-    relProfile: card.relProfile ? { ...card.relProfile } : undefined
-  };
-  const guardRes = reconcileSubApiBondKind(probeCard, nextDesc, {
-    interactionSignal: "",
-    proseText: String(proseText || ""),
-    npcName: name
-  });
-  if (guardRes.intercepted) {
-    return reject(guardRes.reason || "bond_guard", `触发关系门禁（${guardRes.reason}）`);
-  }
-  const romVal = Number(card.relProfile?.romance) || 0;
-  if (
-    /(?:恋人|伴侣)/.test(nextDesc) &&
-    !isRomanticBondLabel(curText) &&
-    romVal < 20 &&
-    !EXPLICIT_CONFESSION_OR_COMMIT_RE.test(String(proseText || ""))
-  ) {
-    return reject("step_cap_to_ambiguous", "正文无明确表白或确认关系证据，禁止直接跳到恋人/伴侣");
-  }
-  if (
-    DARK_SIDE_CUE_RE.test(nextDesc) &&
-    !DARK_SIDE_CUE_RE.test(curText) &&
-    !DARK_SIDE_CUE_RE.test(bg.baseText || "") &&
-    !hasActiveDarkSideForBond(card)
-  ) {
-    return reject("no_dark_side", "缺乏深羁绊与活跃暗面，禁止写入暗面纠葛描写");
+  if (!llmFirstMode) {
+    const probeCard = {
+      ...card,
+      bondKindLocked: false,
+      relProfile: card.relProfile ? { ...card.relProfile } : undefined
+    };
+    const guardRes = reconcileSubApiBondKind(probeCard, nextDesc, {
+      interactionSignal: "",
+      proseText: String(proseText || ""),
+      npcName: name
+    });
+    if (guardRes.intercepted) {
+      return reject(guardRes.reason || "bond_guard", `触发关系门禁（${guardRes.reason}）`);
+    }
+    const romVal = Number(card.relProfile?.romance) || 0;
+    if (
+      /(?:恋人|伴侣)/.test(nextDesc) &&
+      !isRomanticBondLabel(curText) &&
+      romVal < 20 &&
+      !EXPLICIT_CONFESSION_OR_COMMIT_RE.test(String(proseText || ""))
+    ) {
+      return reject("step_cap_to_ambiguous", "正文无明确表白或确认关系证据，禁止直接跳到恋人/伴侣");
+    }
+    if (
+      DARK_SIDE_CUE_RE.test(nextDesc) &&
+      !DARK_SIDE_CUE_RE.test(curText) &&
+      !DARK_SIDE_CUE_RE.test(bg.baseText || "") &&
+      !hasActiveDarkSideForBond(card)
+    ) {
+      return reject("no_dark_side", "缺乏深羁绊与活跃暗面，禁止写入暗面纠葛描写");
+    }
   }
 
   // Gate 5: Direction consistency
